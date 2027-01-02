@@ -319,13 +319,15 @@ impl WorkspaceIndex {
                 crate::SnapshotDocumentation::Collected,
             ),
             (&|| false, &|| false),
+            &|_| Ok(()),
         )
     }
 
     /// Builds the tree one Git source state holds - a commit, or the index's unconflicted
     /// entries - using an existing content cache. Each file is named by the blob its entry
     /// records, so no file content is hashed to identify it. The index holds the
-    /// documentation `documentation` names.
+    /// documentation `documentation` names. Expanding sparse directories charges
+    /// the caller's listing reservation before retaining each entry.
     ///
     /// # Errors
     /// Returns an error for invalid owner, paths, configuration, bounds, or Git objects.
@@ -346,10 +348,17 @@ impl WorkspaceIndex {
         read: &mut CommittedBytes<'_>,
         (cache, documentation): (crate::WorkspaceContentCache, crate::SnapshotDocumentation),
         signals: BuildSignals<'_>,
+        listing: &dyn Fn(usize) -> Result<(), RiftError>,
     ) -> Result<Self, RiftError> {
         refuse_cancelled(signals.0)?;
         let selected = Repository::open(repository.root())?.select_source(state.clone(), None)?;
-        let listed = selected.files(&|path| visible.includes(path))?;
+        let (listed, _) = selected.inventory_with(&|path| visible.includes(path), &|bytes| {
+            refuse_cancelled(signals.0)?;
+            if bytes > 0 {
+                listing(bytes)?;
+            }
+            Ok(())
+        })?;
         Self::from_git_files(
             (selected.repository(), owner),
             // The listing holds every file the policy keeps. No other file is looked up, so a
@@ -941,6 +950,77 @@ mod tests {
     }
 
     #[test]
+    fn staged_preparation_checks_sparse_growth_before_reading_blobs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_history::fixture::git;
+        use std::cell::Cell;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        fs::create_dir(root.join("visible"))?;
+        fs::write(root.join("visible/kept.rs"), "fn kept() {}")?;
+        fs::create_dir(root.join("hidden"))?;
+        for name in ["amber", "beacon"] {
+            fs::write(
+                root.join(format!("hidden/{name}.rs")),
+                format!("fn {name}() {{}}"),
+            )?;
+        }
+        commit_all(root, "sparse files");
+        git(
+            root,
+            &[
+                "sparse-checkout",
+                "set",
+                "--cone",
+                "--sparse-index",
+                "visible",
+            ],
+        );
+        let repository = Repository::open(root)?;
+        let visible = RevisionPaths::build(root, &SourceVisibility::default())?;
+        let charged = Cell::new(false);
+        for cancel in [false, true] {
+            charged.set(false);
+            let built = WorkspaceIndex::at_revision_with_owner_and_cache(
+                (&repository, rift_protocol::identity::SymbolNamespace::Local),
+                &rift_history::GitSourceState::Index,
+                WorkspaceIndexLimits::default(),
+                &visible,
+                (
+                    &rift_core::TextFileInclusion::default(),
+                    &rift_core::LanguageFileSelections::default(),
+                ),
+                &|_| true,
+                &mut |_, _| panic!("the listing must stop before reading a blob"),
+                (
+                    crate::WorkspaceContentCache::default(),
+                    crate::SnapshotDocumentation::LeftOut,
+                ),
+                (&|| cancel && charged.get(), &|| false),
+                &|bytes| {
+                    assert!(bytes > 0);
+                    assert!(!charged.replace(true), "cancel before the second entry");
+                    if cancel {
+                        Ok(())
+                    } else {
+                        errors::core::server_memory_limit().fail()
+                    }
+                },
+            );
+            let expected = if cancel {
+                errors::index::workspace_cancelled::SLUG
+            } else {
+                errors::core::server_memory_limit::SLUG
+            };
+            assert_eq!(built.expect_err("listing refused").slug(), expected);
+            assert!(charged.get());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn revision_preparation_counts_files_and_observes_its_signals()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -975,6 +1055,7 @@ mod tests {
                 crate::SnapshotDocumentation::LeftOut,
             ),
             (&cancelled, &cancelled),
+            &|_| Ok(()),
         );
         assert_eq!(
             built.expect_err("one file cancels the build").slug(),
@@ -1023,6 +1104,7 @@ mod tests {
                 &mut |file, bytes_max| repository.blob_bytes(file, bytes_max).map(Some),
                 (crate::WorkspaceContentCache::default(), documentation),
                 (&|| false, &|| false),
+                &|_| Ok(()),
             )
         };
         let whole = built(SnapshotDocumentation::Collected)?;

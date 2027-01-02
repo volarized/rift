@@ -10,12 +10,12 @@ use crate::sparql::{
     RevisionIri, SolutionTable, SymbolNode, SymbolRelation,
 };
 
-fn symbol(name: &str) -> SymbolAddress {
+pub(super) fn symbol(name: &str) -> SymbolAddress {
     let id = format!("rift://symbol/typescript/demo/file#{name}");
     SymbolAddress::parse(&id).expect("canonical symbol address")
 }
 
-fn candidate(owner: &SymbolAddress, member: &str) -> OccurrenceCandidate {
+pub(super) fn candidate(owner: &SymbolAddress, member: &str) -> OccurrenceCandidate {
     OccurrenceCandidate {
         owner: owner.clone(),
         binding: SymbolBinding::new(BTreeMap::new()).expect("no resolver facts"),
@@ -27,8 +27,14 @@ fn candidate(owner: &SymbolAddress, member: &str) -> OccurrenceCandidate {
 /// `count` functions, each with a constant and a property of the returned object at one address
 /// `f{n}/d`. The function refers to both, the constant refers to `g`, the property to the
 /// constant of the next function.
-fn functions(count: usize, resolutions_max: u64) -> Result<GraphDataset, RiftError> {
-    let limits = GraphLimits::default().with_resolutions_max(resolutions_max);
+pub(super) fn functions(count: usize, resolutions_max: u64) -> Result<GraphDataset, RiftError> {
+    functions_with_limits(
+        count,
+        GraphLimits::default().with_resolutions_max(resolutions_max),
+    )
+}
+
+fn functions_with_limits(count: usize, limits: GraphLimits) -> Result<GraphDataset, RiftError> {
     let mut graph = GraphDataset::builder(limits);
     let language = Language {
         name: "typescript".to_owned(),
@@ -74,12 +80,12 @@ fn functions(count: usize, resolutions_max: u64) -> Result<GraphDataset, RiftErr
 
 type Outcome = Result<GraphAnswer, SymbolUnavailableReason>;
 
-fn outcome(dataset: &GraphDataset, text: &str) -> Result<Outcome, RiftError> {
+pub(super) fn outcome(dataset: &GraphDataset, text: &str) -> Result<Outcome, RiftError> {
     let query = GraphQuery::parse(text, dataset.limits())?;
     dataset.evaluate(&query, &QueryCancellation::new())
 }
 
-fn solutions(dataset: &GraphDataset, text: &str) -> Result<SolutionTable, RiftError> {
+pub(super) fn solutions(dataset: &GraphDataset, text: &str) -> Result<SolutionTable, RiftError> {
     match outcome(dataset, text)? {
         Ok(GraphAnswer::Solutions(table)) => Ok(table),
         other => panic!("{text}: {other:?}"),
@@ -87,7 +93,7 @@ fn solutions(dataset: &GraphDataset, text: &str) -> Result<SolutionTable, RiftEr
 }
 
 /// The names behind `#` of every row.
-fn names(table: &SolutionTable) -> Vec<Vec<String>> {
+pub(super) fn names(table: &SolutionTable) -> Vec<Vec<String>> {
     let name = |term: &Option<GraphTerm>| match term {
         Some(GraphTerm::Iri(iri)) => iri.rsplit('#').next().unwrap_or_default().to_owned(),
         Some(GraphTerm::Literal { value, .. }) => value.clone(),
@@ -105,6 +111,24 @@ fn all_references_of_many_shared_addresses_answer() -> Result<(), RiftError> {
     assert_eq!(table.rows.len(), 120);
     let of_one = "SELECT ?b { ?a :name 'd'; :kind 'variable'; :references ?b }";
     assert_eq!(names(&solutions(&dataset, of_one)?), vec![["g"]; 40]);
+    Ok(())
+}
+
+/// The input and a single scan fit. The join needs both distinct rows and, even
+/// when projecting only the target, independent constraints for each caller pair.
+#[test]
+fn a_slice_still_charges_the_join_before_projection() -> Result<(), RiftError> {
+    let limits = GraphLimits::builder()
+        .computed_bytes_max(1024 * 1024)
+        .build()?;
+    let dataset = functions_with_limits(24, limits)?;
+    let scan = "SELECT ?a { ?a :references ?t } LIMIT 1";
+    assert_eq!(solutions(&dataset, scan)?.rows.len(), 1);
+    for columns in ["?a ?b", "?t"] {
+        let text = format!("SELECT {columns} {{ ?a :references ?t . ?b :references ?t }} LIMIT 1");
+        let error = outcome(&dataset, &text).expect_err("the join exceeds the byte bound");
+        assert_eq!(error.slug(), errors::search::query_answer_limit::SLUG);
+    }
     Ok(())
 }
 
@@ -145,21 +169,15 @@ fn rows_equal_those_of_every_resolution() -> Result<(), RiftError> {
     Ok(())
 }
 
-/// The forms that must hold in every resolution are refused past the bound as before.
+/// Candidate-dependent absence is decided per left row without a whole-project product.
 #[test]
-fn other_forms_keep_the_bound_of_whole_resolutions() -> Result<(), RiftError> {
+fn absence_forms_do_not_combine_independent_addresses() -> Result<(), RiftError> {
     let dataset = functions(7, 64)?;
-    for text in [
-        "SELECT (COUNT(?s) AS ?n) { ?s :kind ?k }",
-        "ASK { ?s :kind 'variable' }",
-        "SELECT ?s { ?s :kind ?k OPTIONAL { ?s :references ?t } }",
-    ] {
-        assert_eq!(
-            outcome(&dataset, text)?,
-            Err(SymbolUnavailableReason::ResultBound),
-            "{text}"
-        );
-    }
+    let text = "SELECT ?s { ?s :kind ?k OPTIONAL { ?s :references ?t } }";
+    assert_eq!(solutions(&dataset, text)?.rows.len(), 7);
+    let error = outcome(&dataset, "ASK { ?s :kind 'variable' }")
+        .expect_err("presence depends on the definitions");
+    assert!(error.to_string().contains(symbol("f0/d").as_str()));
     Ok(())
 }
 
@@ -215,8 +233,8 @@ fn patterns_on_one_address_are_checked_at_each_join() -> Result<(), RiftError> {
     Ok(())
 }
 
-/// A form that needs whole resolutions is refused before the facts are listed, so also when the
-/// read is cancelled; the list of a plain query ends there.
+/// Unsupported forms retain the whole-resolution refusal. Candidate discovery
+/// itself is cancellable before either plan is reached.
 #[test]
 fn the_form_is_checked_before_the_facts_are_listed() -> Result<(), RiftError> {
     let dataset = functions(40, 64)?;
@@ -231,7 +249,14 @@ fn the_form_is_checked_before_the_facts_are_listed() -> Result<(), RiftError> {
         "SELECT ?a { ?a :kind ?k { SELECT ?a { ?a :references ?b } } }",
         "SELECT ?a { ?a :kind ?k { ?a :references ?b } UNION { ?a :name ?b } }",
     ] {
-        let refused = evaluated(text)?.expect_err("more resolutions than one read evaluates");
+        let refused =
+            outcome(&dataset, text)?.expect_err("more resolutions than one read evaluates");
+        let stopped = evaluated(text).expect_err("cancelled during discovery");
+        assert_eq!(
+            stopped.slug(),
+            errors::search::query_cancelled::SLUG,
+            "{text}"
+        );
         assert_eq!(refused, SymbolUnavailableReason::ResultBound, "{text}");
     }
     let error = evaluated("SELECT ?a ?b { ?a :references ?b }").expect_err("a cancelled read");
@@ -260,5 +285,23 @@ fn a_row_past_the_bound_names_its_addresses() -> Result<(), RiftError> {
     }
     let one = "SELECT ?s { ?s :calls ?c; :kind 'kind7' } ORDER BY ?s";
     assert_eq!(names(&solutions(&dataset, one)?), [["first"], ["second"]]);
+    Ok(())
+}
+
+#[test]
+fn a_count_does_not_combine_independent_candidate_addresses() -> Result<(), RiftError> {
+    let dataset = functions(7, 64)?;
+    let text = "SELECT (COUNT(?s) AS ?n) { ?s :kind ?k }";
+    assert_eq!(names(&solutions(&dataset, text)?), [["7"]]);
+    Ok(())
+}
+
+#[test]
+fn ask_uses_candidate_witnesses_without_a_global_product() -> Result<(), RiftError> {
+    let dataset = functions(7, 64)?;
+    assert_eq!(
+        outcome(&dataset, "ASK { ?s :kind ?k }")?,
+        Ok(GraphAnswer::Boolean(true))
+    );
     Ok(())
 }

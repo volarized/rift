@@ -854,7 +854,7 @@ fn log_unread_object_format(root: &Path, error: &gix::Error) {
 }
 
 /// Looks through folders alone: a gitlink belongs to another object store.
-fn entry_named(tree: &gix::Tree<'_>, path: &str) -> gix::Result<Option<StoredEntry>> {
+pub(crate) fn entry_named(tree: &gix::Tree<'_>, path: &str) -> gix::Result<Option<StoredEntry>> {
     let mut tree = tree.clone();
     let mut stored = String::new();
     let mut names = path.split('/').peekable();

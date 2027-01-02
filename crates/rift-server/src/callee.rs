@@ -705,8 +705,14 @@ pub struct PackageCallee {
     position: Position,
     encoding: PositionEncoding,
     name: String,
-    captured_source: Option<Arc<str>>,
+    captured_source: Option<Arc<CapturedStub>>,
     document: Option<Arc<Uri>>,
+}
+
+#[derive(Debug, PartialEq)]
+struct CapturedStub {
+    source: Arc<str>,
+    environments: BTreeMap<PathBuf, PathBuf>,
 }
 
 /// The declaration the global API named at one package callee's position.
@@ -742,7 +748,20 @@ impl PackageCallee {
             rift_protocol::retained_bytes([&self.caller]),
             self.name.capacity(),
             self.path.as_str().len(),
-            self.captured_source.as_ref().map_or(0, |text| text.len()),
+            self.captured_source.as_ref().map_or(0, |stub| {
+                stub.environments.iter().fold(
+                    stub.source.len()
+                        + std::mem::size_of::<CapturedStub>()
+                        + rift_protocol::btree_material_bytes::<PathBuf, PathBuf>(
+                            stub.environments.len(),
+                        ),
+                    |bytes, (root, environment)| {
+                        bytes
+                            .saturating_add(root.capacity())
+                            .saturating_add(environment.capacity())
+                    },
+                )
+            }),
             self.document.as_ref().map_or(0, |uri| uri.as_str().len()),
         ]
         .into_iter()
@@ -764,8 +783,37 @@ impl PackageCallee {
     /// Complete embedded stub bytes held with the observed runtime owner.
     #[must_use]
     pub fn captured_source(&self) -> Option<&str> {
-        self.captured_source.as_deref()
+        self.captured_source
+            .as_ref()
+            .map(|stub| stub.source.as_ref())
     }
+
+    /// The environment that supplied this tree's captured Python stub.
+    #[must_use]
+    pub fn captured_environment(&self, tree: &Path) -> Option<&Path> {
+        self.captured_source
+            .as_ref()?
+            .environments
+            .get(tree)
+            .map(PathBuf::as_path)
+    }
+
+    /// Whether the project's selected Python runtime still names this embedded stub.
+    /// The stub is immutable during a server process. The environment can change between reads.
+    #[must_use]
+    pub fn captured_source_is_current(&self, tree: &Path) -> bool {
+        let (Some(environment), CalleePackage::Runtime(expected)) =
+            (self.captured_environment(tree), self.package())
+        else {
+            return false;
+        };
+        let mut inputs = crate::dependency::FilesystemInputs::new(
+            crate::dependency::ResolutionPolicy::default(),
+        );
+        rift_dependency::python_environment_runtime(environment, &mut inputs).as_ref()
+            == Some(expected)
+    }
+
     /// The package holding the callee.
     #[must_use]
     pub const fn package(&self) -> &CalleePackage {
@@ -928,16 +976,25 @@ pub(crate) fn callee_file(
     };
     if let Some(stub) = call.uri.as_str().strip_prefix(VENDORED_STDLIB_PREFIX) {
         if let Ok(path) = ProjectPath::new(stub) {
-            let mut captures = trees
-                .iter()
-                .filter_map(|root| crate::embedded::python_standard_library(root, &path));
-            if let Some((runtime, source)) = captures.next() {
-                if captures.any(|other| other != (runtime.clone(), Arc::clone(&source))) {
-                    return Ok(CalleeFile::Unaddressed);
+            let mut captures = trees.iter().filter_map(|root| {
+                let (runtime, source, environment) =
+                    crate::embedded::python_standard_library(root, &path)?;
+                Some((runtime, source, (*root).to_path_buf(), environment))
+            });
+            if let Some((runtime, source, root, environment)) = captures.next() {
+                let mut environments = BTreeMap::from([(root, environment)]);
+                for (other, text, root, environment) in captures {
+                    if other != runtime || text != source {
+                        return Ok(CalleeFile::Unaddressed);
+                    }
+                    environments.insert(root, environment);
                 }
                 if let CalleeFile::Package(mut callee) = held(CalleePackage::Runtime(runtime), path)
                 {
-                    callee.captured_source = Some(source);
+                    callee.captured_source = Some(Arc::new(CapturedStub {
+                        source,
+                        environments,
+                    }));
                     return Ok(CalleeFile::Package(callee));
                 }
             }

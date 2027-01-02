@@ -241,8 +241,17 @@ impl RiftMcp {
     ) -> Vec<Result<(bool, ProviderClaims), RiftError>> {
         let reads = &resolved.published.reads;
         let mut answers = Vec::new();
-        answers.push(
-            Box::pin(rift_server::graph_calls(
+        answers.push(match direction {
+            TraversalDirection::Out => Box::pin(self.inventory_for_kind(
+                resolved,
+                EdgeKind::Calls,
+                (fqdn, direction),
+                None,
+                end,
+            ))
+            .await
+            .map(|inventory| inventory_rows(&inventory, EdgeKind::Calls, fqdn, direction)),
+            TraversalDirection::In => Box::pin(rift_server::graph_calls(
                 reads, engines, roots, fqdn, direction, end,
             ))
             .await
@@ -255,7 +264,7 @@ impl RiftMcp {
                     },
                 )
             }),
-        );
+        });
         answers.push(match direction {
             TraversalDirection::In => Box::pin(rift_server::graph_references(
                 reads,
@@ -307,9 +316,14 @@ fn inventory_rows(
     fqdn: &SymbolAddress,
     direction: TraversalDirection,
 ) -> (bool, ProviderClaims) {
+    let calls = inventory
+        .calls
+        .get(fqdn)
+        .filter(|_| kind == EdgeKind::Calls);
     let rows = inventory
         .edge_facts
         .iter()
+        .chain(calls.into_iter().flat_map(|calls| &calls.edges))
         .filter(|edge| {
             edge.kinds.contains(&kind)
                 && match direction {
@@ -320,7 +334,7 @@ fn inventory_rows(
         .cloned()
         .collect();
     (
-        !inventory.partial,
+        !inventory.partial && calls.is_none_or(|calls| calls.complete),
         ProviderClaims {
             refusals: inventory
                 .warnings

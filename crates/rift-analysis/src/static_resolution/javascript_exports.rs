@@ -259,6 +259,43 @@ impl<'source> Exports<'_, 'source> {
         path_file(self.files, self.modes, from, &path, loader, work)
     }
 
+    /// A comment import selects types with the reading file's conditions. The target's
+    /// runtime format cannot refuse a type, including a package declaration file.
+    pub(super) fn imported_type(
+        &self,
+        from: &File<'source>,
+        module: &str,
+        work: &mut Work,
+    ) -> Option<&File<'source>> {
+        if let Some(mapped) = mapped_file(self.files, self.modes, from, module) {
+            return Some(mapped);
+        }
+        if module.starts_with('#') {
+            return package_import_file(
+                self.files,
+                self.modes,
+                from,
+                module,
+                ImportKind::Type,
+                work,
+            );
+        }
+        if let Some(imported) =
+            package_module_file(self.files, self.modes, from, module, ImportKind::Type, work)
+        {
+            return Some(imported);
+        }
+        let path = relative_path(from.document.path.as_str(), module, work)?;
+        declared_file(
+            self.files,
+            self.modes,
+            &path,
+            Spelling::Relative,
+            ImportKind::Type.loader(self.modes, from.document.path.as_str()),
+        )
+        .or_else(|| module_file(self.files, self.modes, &path, false))
+    }
+
     /// The module an ES import or export names: by the manifests of the project, by a path, or
     /// as a private import.
     pub(super) fn imported_module(
@@ -593,9 +630,18 @@ impl<'source> Exports<'_, 'source> {
                 continue;
             }
             record_slot(file.document.path.as_str(), name, mode);
-            if !self.accepts(file, mode, work) {
-                continue;
-            }
+            let mode = if role == rift_core::ReferenceRole::Type {
+                if file.facts.has_javascript_module_syntax() {
+                    ModuleMode::Esm
+                } else {
+                    ModuleMode::CommonJs
+                }
+            } else {
+                if !self.accepts(file, mode, work) {
+                    continue;
+                }
+                mode
+            };
             let (direct, stars) = self.export_candidates(file, name, mode, role, work)?;
             let Some(export) = direct else {
                 let default = match name {
@@ -1248,8 +1294,9 @@ pub(super) fn package_import_file<'index, 'source>(
     if let Some(mapped) = mapped_file(files, modes, from, specifier) {
         return Some(mapped);
     }
-    let typescript = ShippedLanguage::of(from.document.facts.language())
-        .is_some_and(ShippedLanguage::is_typescript);
+    let typescript = kind == ImportKind::Type
+        || ShippedLanguage::of(from.document.facts.language())
+            .is_some_and(ShippedLanguage::is_typescript);
     let current = from.document.path.as_str();
     if !typescript && kind.is_refused(modes, current, work) {
         return None;
@@ -1458,8 +1505,9 @@ pub(super) fn package_module_file<'index, 'source>(
         return Some(mapped);
     }
     let current = from.document.path.as_str();
-    let typescript = ShippedLanguage::of(from.document.facts.language())
-        .is_some_and(ShippedLanguage::is_typescript);
+    let typescript = kind == ImportKind::Type
+        || ShippedLanguage::of(from.document.facts.language())
+            .is_some_and(ShippedLanguage::is_typescript);
     let reader = kind.reader(modes, current, typescript)?;
     let place = modes.package_place(current, specifier, reader, work)?;
     if !typescript && kind.is_refused(modes, current, work) {
@@ -1501,8 +1549,9 @@ fn placed_file<'index, 'source>(
     work: &mut Work,
 ) -> Option<&'index File<'source>> {
     let current = from.document.path.as_str();
-    let typescript = ShippedLanguage::of(from.document.facts.language())
-        .is_some_and(ShippedLanguage::is_typescript);
+    let typescript = kind == ImportKind::Type
+        || ShippedLanguage::of(from.document.facts.language())
+            .is_some_and(ShippedLanguage::is_typescript);
     match place {
         PackagePlace::Redirected { paths } => paths.iter().find_map(|path| {
             files
@@ -2248,10 +2297,23 @@ impl<'source> File<'source> {
         let mut repeated = BTreeMap::new();
         for &range in self.facts.assignments() {
             work.charge();
-            if self.text(range)?.contains('\\') {
+            let member = self.members.get(&range).copied().flatten();
+            let written = member
+                .and_then(|member| member.member)
+                .and_then(|key| self.text(key));
+            let key = written.and_then(rift_syntax::ecmascript_property_name);
+            if self.text(range)?.contains('\\')
+                && !member.is_some_and(|member| {
+                    key.is_some()
+                        && written.is_some_and(|name| name.starts_with(['\'', '"']))
+                        && self
+                            .text(member.receiver)
+                            .is_some_and(|text| !text.contains('\\'))
+                })
+            {
                 self.unknown_member_writes.insert(None);
             }
-            let Some(member) = self.members.get(&range).copied().flatten() else {
+            let Some(member) = member else {
                 continue;
             };
             let mut member = *member;
@@ -2269,13 +2331,13 @@ impl<'source> File<'source> {
                 work.charge();
                 member.receiver = value.value;
             }
-            if let Some(key) = member.member.and_then(|key| self.text(key)) {
+            if let Some(key) = &key {
                 let receiver = self.text(member.receiver)?;
-                self.assignments.members.insert((receiver, key));
+                self.assignments.members.insert((receiver, key.clone()));
             }
             let member = &member;
-            self.index_javascript_object_write(member, work);
-            self.index_exported_object_write(member, &mut declared, work);
+            self.index_javascript_object_write(member, key.clone(), work);
+            self.index_exported_object_write(member, key, &mut declared, work);
             let Some((receiver, slot)) = self.javascript_export_slot(member) else {
                 continue;
             };
@@ -2508,6 +2570,7 @@ impl<'source> File<'source> {
     fn index_exported_object_write(
         &mut self,
         member: &rift_syntax::StaticMember,
+        written: Option<Cow<'source, str>>,
         declared: &mut Option<BTreeMap<&'source str, Option<rift_syntax::ByteRange>>>,
         work: &mut Work,
     ) {
@@ -2530,7 +2593,6 @@ impl<'source> File<'source> {
         };
         // An export declared twice is stable for no call.
         if let Some(Some(declaration)) = declared.get(name) {
-            let written = member.member.and_then(|range| self.text(range));
             self.member_writes
                 .entry((*declaration, written))
                 .and_modify(|position| *position = None)
@@ -2658,7 +2720,7 @@ impl<'source> File<'source> {
             !self.member_writes.contains_key(&(name, None))
                 && !self
                     .member_writes
-                    .contains_key(&(name, Some(property.symbol.name.as_str())))
+                    .contains_key(&(name, Some(Cow::Borrowed(property.symbol.name.as_str()))))
         });
         self.text(literal)
             .is_some_and(|value| value.starts_with('{'))
@@ -2852,7 +2914,7 @@ impl<'source> File<'source> {
         !self.member_writes.contains_key(&(alias.name, None))
             && self
                 .member_writes
-                .get(&(alias.name, Some(name)))
+                .get(&(alias.name, Some(Cow::Borrowed(name))))
                 .is_some_and(Option::is_some)
     }
 

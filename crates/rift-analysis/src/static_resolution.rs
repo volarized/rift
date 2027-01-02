@@ -1340,7 +1340,7 @@ struct FileTables<'source> {
     export_keys: Vec<(&'source str, u64)>,
     /// The file's export bindings by exported name; absent for facts without bindings.
     exports: Option<javascript_exports::ExportBindings<'source>>,
-    member_writes: BTreeMap<(ByteRange, Option<&'source str>), Option<u64>>,
+    member_writes: MemberWrites<'source>,
     unknown_member_writes: BTreeSet<Option<&'source str>>,
     conditions: Conditions,
     /// The places of the heritage edges in the file, in the order of the declarations the
@@ -1348,12 +1348,16 @@ struct FileTables<'source> {
     heritage: OnceLock<Vec<usize>>,
 }
 
+/// A computed key has no name. Literal keys use the same property value as calls.
+type MemberWrites<'source> =
+    BTreeMap<(ByteRange, Option<std::borrow::Cow<'source, str>>), Option<u64>>;
+
 #[derive(Default)]
 struct AssignmentTargets<'source> {
     names: BTreeSet<&'source str>,
     /// Start offsets of the writes to each plain name.
     name_writes: BTreeMap<&'source str, Vec<u64>>,
-    members: BTreeSet<(&'source str, &'source str)>,
+    members: BTreeSet<(&'source str, std::borrow::Cow<'source, str>)>,
     /// Named writes by property and then assignment ordinal. A write to
     /// the constructor or prototype matters to every property and sorts first.
     member_writes: Vec<(Option<&'source str>, usize)>,
@@ -1378,7 +1382,8 @@ impl<'source> AssignmentTargets<'source> {
             return;
         };
         if let Some(first) = path.split('.').map(str::trim).next() {
-            self.members.insert((receiver.trim(), first));
+            self.members
+                .insert((receiver.trim(), std::borrow::Cow::Borrowed(first)));
         }
     }
 

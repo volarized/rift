@@ -87,6 +87,7 @@ pub(crate) use commonjs::commonjs_class_export_initializations;
 mod conditional_type_members;
 mod inline_import_types;
 pub(crate) use inline_import_types::{documented_type_parser, parse_documented_type};
+mod keys;
 mod members;
 mod overload_parameters;
 mod property_selectors;
@@ -103,6 +104,7 @@ mod wrapped_parameters;
 pub(crate) use conditional_type_members::check as checked_conditional_type_members;
 pub use inline_import_types::CheckedInlineTypeImport;
 pub(crate) use inline_import_types::check as checked_inline_import_types;
+pub use keys::{ecmascript_property_name, ecmascript_qualified_name};
 pub use property_selectors::{CheckedKeyofBound, CheckedPropertySelector};
 pub(crate) use property_selectors::{check as checked_property_selectors, closed_keyof_members};
 pub use text::{
@@ -1527,24 +1529,27 @@ pub(crate) struct EcmaScriptRules<'text> {
     limits: SyntaxLimits,
 }
 
-/// One unescaped written property name, excluding its quote delimiters.
+/// A literal key, retaining its wrapper when decoding changes its spelling or it has a dot.
 pub(crate) fn literal_property_fragment<'tree>(
     key: Node<'tree>,
     [string, fragment]: [u16; 2],
     source: &str,
 ) -> Option<Node<'tree>> {
-    if key.kind_id() != string || key.has_error() || key.named_child_count() != 1 {
+    if key.kind_id() != string || key.has_error() {
         return None;
     }
-    let name = key
-        .named_child(0)
-        .filter(|node| node.kind_id() == fragment)?;
-    let value = source.get(name.byte_range())?;
-    (!value.is_empty()
-        && value.trim() == value
-        && !value.contains('.')
-        && !value.chars().any(char::is_control))
-    .then_some(name)
+    let written = source.get(key.byte_range())?;
+    ecmascript_property_name(written)?;
+    // A plain identifier fragment is also used by call and binding lookups.
+    // Keep the entire token whenever another decode could change the key.
+    let inner = written.get(1..written.len().checked_sub(1)?)?;
+    if !inner.contains(['\\', '.', '\'', '"'])
+        && !inner.starts_with(|c: char| c.is_ascii_digit())
+        && key.named_child_count() == 1
+    {
+        return key.named_child(0).filter(|node| node.kind_id() == fragment);
+    }
+    Some(key)
 }
 
 impl EcmaScriptRules<'_> {
@@ -1853,16 +1858,24 @@ impl EcmaScriptRules<'_> {
         if kind == EcmaScriptSymbolKind::Variable && name.kind_id() != self.kinds.identifier {
             return None;
         }
-        if matches!(
-            kind,
-            EcmaScriptSymbolKind::ClassProperty
-                | EcmaScriptSymbolKind::Method
-                | EcmaScriptSymbolKind::Property
-        ) && let Some(name) = literal_property_fragment(name, self.kinds.literal_property, text)
+        let written = text.get(name.byte_range())?;
+        if (name.kind_id() == self.kinds.literal_property[0]
+            || EcmaScriptNodeKind::Number.matches(name.kind()))
+            && matches!(
+                kind,
+                EcmaScriptSymbolKind::ClassProperty
+                    | EcmaScriptSymbolKind::Method
+                    | EcmaScriptSymbolKind::Property
+                    | EcmaScriptSymbolKind::EnumMember
+            )
         {
-            return text.get(name.byte_range()).map(Into::into);
+            return Some(
+                ecmascript_property_name(written)
+                    .filter(|key| rift_core::is_portable_name(key))
+                    .map_or_else(|| written.to_owned(), std::borrow::Cow::into_owned),
+            );
         }
-        text.get(name.byte_range()).map(Into::into)
+        Some(written.to_owned())
     }
 
     fn parameter_syntax<'tree>(
@@ -2443,17 +2456,17 @@ impl GrammarRules for EcmaScriptRules<'_> {
         if self.kinds.is_global_augmentation(syntax_element) {
             return Some(GLOBAL_AUGMENTATION_NAME.to_owned());
         }
-        self.container_name(syntax_element, text)
-            .map(|name| extract::qualify(self.qualification_separator(), parent, &name))
+        let name = self.container_name(syntax_element, text)?;
+        if self.exports.shadowing.contains(&syntax_element.id()) {
+            let exports = self.qualified_name(parent, EXPORTS_NAME);
+            return Some(self.qualified_name(&exports, &name));
+        }
+        Some(self.qualified_name(parent, &name))
     }
 
     fn container_name(&self, syntax_element: Node<'_>, text: &str) -> Option<String> {
         if let Some((name, _, _)) = self.assigned_export(syntax_element, text) {
-            return Some(if self.exports.shadowing.contains(&syntax_element.id()) {
-                extract::qualify(self.qualification_separator(), EXPORTS_NAME, name)
-            } else {
-                name.to_owned()
-            });
+            return Some(name.to_owned());
         }
         if self.exports.objects.contains(&syntax_element.id()) {
             return Some(DEFAULT_EXPORT_NAME.to_owned());
@@ -2510,6 +2523,10 @@ impl GrammarRules for EcmaScriptRules<'_> {
         self.jsdoc_run(statement, text)
             .last()
             .map_or(statement.syntax_element().start_byte(), Node::start_byte)
+    }
+
+    fn qualified_name(&self, parent: &str, name: &str) -> String {
+        ecmascript_qualified_name(parent, name)
     }
 
     fn qualification_separator(&self) -> &'static str {

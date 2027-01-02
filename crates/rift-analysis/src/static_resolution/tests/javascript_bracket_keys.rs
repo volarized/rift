@@ -165,6 +165,51 @@ fn a_method_called_by_a_literal_key_is_the_method_called_with_a_dot() {
 }
 
 #[test]
+fn literal_calls_use_the_same_narrowed_receiver_as_dot_calls() {
+    let source = r#"class Base { pulse() {} } class Bus extends Base { pulse() {} }
+        const x: Base = new Bus();
+        if (x instanceof Bus) { x.pulse(); x['pulse'](); x['pu\x6cse'](); }
+        x["pulse"]();"#;
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
+    let found = written(&result, "main.ts", source);
+    for site in ["x.pulse()", "x['pulse']()", r"x['pu\x6cse']()"] {
+        assert_eq!(
+            call_target(&found, site).as_deref(),
+            Some("rift://symbol/typescript/main#Bus/pulse"),
+            "{site}: {found:?}"
+        );
+    }
+    assert_eq!(
+        call_target(&found, r#"x["pulse"]()"#).as_deref(),
+        Some("rift://symbol/typescript/main#Base/pulse"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn member_writes_and_calls_share_decoded_keys() {
+    for key in ["'404'", "0x194", r"'4\x304'"] {
+        let source = format!(
+            "const jobs = {{ 404() {{}}, '0x194'() {{}} }};
+             function replacement() {{}}
+             jobs[{key}] = replacement;
+             export function run() {{ jobs[404](); jobs['0x194'](); }}"
+        );
+        let result = resolution("javascript", &[("main.mjs", &source)], &[]);
+        let found = written(&result, "main.mjs", &source);
+        assert!(
+            call_target(&found, "jobs[404]()").is_none(),
+            "{key}: {found:?}"
+        );
+        assert_eq!(
+            call_target(&found, "jobs['0x194']()").as_deref(),
+            Some("rift://symbol/javascript/main#jobs/0x194"),
+            "{key}: {found:?}"
+        );
+    }
+}
+
+#[test]
 fn bracket_key_edits_replace_only_the_written_target() {
     use super::{parse_sources, resolution_from_parsed, resolve_unshared};
     let mut previous: Option<std::sync::Arc<crate::static_resolution::StaticReplay>> = None;
@@ -203,6 +248,38 @@ fn bracket_key_edits_replace_only_the_written_target() {
                     && *role == ReferenceRole::Read
                     && target.ends_with(&format!("#options/{key}"))),
             "{found:?}"
+        );
+    }
+}
+
+#[test]
+fn bracket_keys_stay_distinct_through_the_next_member() {
+    let source = r#"const o = { x: { y: { z: 1 } }, '"x"': 2, 'x.y': { z: 3 } };
+        const a = { STATUS: { 0x194: 'number', '0x194': 'string' } };
+        export function read() {
+            o['x']; o['"x"']; o['x.y'].z; o.x.y.z;
+            a.STATUS[0x194]; a.STATUS[404]; a.STATUS['0x194'];
+        }"#;
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
+    let found = written(&result, "main.ts", source);
+    for (site, suffix) in [
+        ("o['x']", "#o/x"),
+        (r#"o['"x"']"#, "#o/%22x%22"),
+        ("o['x.y'].z", "#o/x.y/z"),
+        ("o.x.y.z", "#o/x/y/z"),
+        ("a.STATUS[0x194]", "#a/STATUS/404"),
+        ("a.STATUS[404]", "#a/STATUS/404"),
+        ("a.STATUS['0x194']", "#a/STATUS/0x194"),
+    ] {
+        let targets = found
+            .iter()
+            .filter(|(text, role, _)| *text == site && *role == ReferenceRole::Read)
+            .map(|(_, _, target)| target.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            targets,
+            [format!("rift://symbol/typescript/main{suffix}")],
+            "{site}: {found:?}"
         );
     }
 }

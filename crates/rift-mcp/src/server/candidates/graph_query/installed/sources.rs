@@ -299,13 +299,14 @@ impl Sources {
             return None;
         }
         let paths = self.files.keys().chain(self.context.keys());
-        let files = if callee.captured_source().is_some() {
-            Vec::new()
-        } else {
-            roots.package_file_stats(callee, &[tree], paths).ok()?
-        };
+        if callee.captured_source().is_some() {
+            self.verify(callee, roots, tree).ok()?;
+            return InstalledRecords::of_file(callee, roots, tree).map(Arc::new);
+        }
+        let files = roots.package_file_stats(callee, &[tree], paths).ok()?;
         self.verify(callee, roots, tree).ok()?;
         Some(Arc::new(InstalledRecords {
+            embedded: None,
             files,
             absent: self
                 .absent
@@ -313,11 +314,7 @@ impl Sources {
                 .iter()
                 .filter_map(|path| self.root.as_ref().map(|root| root.join(path)))
                 .collect(),
-            roots: if callee.captured_source().is_some() {
-                CalleeRoots::default()
-            } else {
-                roots.target_roots(callee, &[tree]).ok()?
-            },
+            roots: roots.target_roots(callee, &[tree]).ok()?,
         }))
     }
 
@@ -669,6 +666,7 @@ mod tests {
         sources.absent.note(&text);
         assert_grown(&held, "place without a file");
         held.stats = Some(Arc::new(InstalledRecords {
+            embedded: None,
             files: vec![(PathBuf::from("src/lib.rs"), stat); TEXT_BYTES],
             absent: Vec::new(),
             roots: CalleeRoots::default(),

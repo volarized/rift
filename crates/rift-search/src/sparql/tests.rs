@@ -1088,10 +1088,22 @@ fn test_graph_dataset_evaluate_refuses_computed_strings_past_total_bound() {
         "SELECT ?y {{ VALUES ?v {{ {} }} BIND(CONCAT(?v, ?v) AS ?y) }}",
         rows_of_ten[..3].join(" ")
     );
-    assert_eq!(
-        rows(&dataset, &few).len(),
-        3,
-        "three values of twenty bytes fit"
+    // The single resolution fits. Forcing the row plan also charges its
+    // retained join rows, which cannot fit alongside those sixty bytes.
+    let query = GraphQuery::parse(&few, dataset.limits()).expect("query");
+    let answer = dataset
+        .evaluate(&query, &QueryCancellation::new())
+        .expect("three values of twenty bytes fit")
+        .expect("one resolution");
+    let GraphAnswer::Solutions(table) = &answer else {
+        panic!("SELECT must return solutions");
+    };
+    assert_eq!(table.rows.len(), 3);
+    let error = matches_by_row(&dataset, &query, &answer).expect_err("retained rows exceed 64");
+    assert_eq!(error.slug(), errors::search::query_answer_limit::SLUG);
+    assert!(
+        error.to_string().contains("computed string bytes"),
+        "{error}"
     );
 }
 

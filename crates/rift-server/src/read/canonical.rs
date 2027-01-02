@@ -199,8 +199,23 @@ impl LocalSymbolViewInput {
             rows: pagination.total,
             keep_pages: pagination.pages > 1,
             parts: Vec::new(),
+            witnesses: None,
         });
         self.expires = expires;
+        self
+    }
+
+    /// Attaches witnesses needed when later pages print engine targets. Their full retained
+    /// size is charged to the view's existing byte bound.
+    #[must_use]
+    pub fn with_query_witnesses<T: std::any::Any + Send + Sync>(
+        mut self,
+        value: Arc<T>,
+        bytes: usize,
+    ) -> Self {
+        if let Some(query) = &mut self.query {
+            query.witnesses = Some(QueryWitnesses { value, bytes });
+        }
         self
     }
 
@@ -694,6 +709,23 @@ struct HeldQuery {
     /// A reader can still ask for a later page or a part of this view.
     keep_pages: bool,
     parts: Vec<(u64, std::ops::Range<usize>)>,
+    witnesses: Option<QueryWitnesses>,
+}
+
+type QueryCapture<T> = (CapturedView, Arc<[u8]>, Option<Arc<T>>);
+
+struct QueryWitnesses {
+    value: Arc<dyn std::any::Any + Send + Sync>,
+    bytes: usize,
+}
+
+impl std::fmt::Debug for QueryWitnesses {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("QueryWitnesses")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HeldQuery {
@@ -729,6 +761,7 @@ impl HeldView {
                 .key
                 .capacity()
                 .saturating_add(query.bytes.len())
+                .saturating_add(query.witnesses.as_ref().map_or(0, |held| held.bytes))
                 .saturating_add(
                     query.parts.capacity() * std::mem::size_of::<(u64, std::ops::Range<usize>)>(),
                 )
@@ -1242,12 +1275,33 @@ impl LocalSymbolViews {
             .saturating_add(after);
     }
 
+    /// Takes the answer and its witnesses under the same lock. Eviction after
+    /// this lookup does not affect a page already being decoded.
+    #[must_use]
+    pub fn query_with_witnesses<T: std::any::Any + Send + Sync>(
+        &self,
+        key: &[u8],
+        max_results: u64,
+    ) -> Option<QueryCapture<T>> {
+        self.lookup_query(key, max_results, SystemTime::now())
+    }
+
     fn query_at(
         &self,
         key: &[u8],
         max_results: u64,
         now: SystemTime,
     ) -> Option<(CapturedView, Arc<[u8]>)> {
+        self.lookup_query::<()>(key, max_results, now)
+            .map(|(view, bytes, _)| (view, bytes))
+    }
+
+    fn lookup_query<T: std::any::Any + Send + Sync>(
+        &self,
+        key: &[u8],
+        max_results: u64,
+        now: SystemTime,
+    ) -> Option<QueryCapture<T>> {
         let mut state = self
             .state
             .lock()
@@ -1270,7 +1324,11 @@ impl LocalSymbolViews {
         held.used = used;
         let query = held.query.as_mut()?;
         query.keep_pages |= query.rows > max_results;
-        Some((held.view.clone(), Arc::clone(&query.bytes)))
+        let witnesses = query
+            .witnesses
+            .as_ref()
+            .and_then(|held| Arc::clone(&held.value).downcast().ok());
+        Some((held.view.clone(), Arc::clone(&query.bytes), witnesses))
     }
 
     /// Inserts `held` under `id`, releasing least recently used views past either bound.
@@ -1394,6 +1452,7 @@ fn encoded_query_parts(key: Vec<u8>, parts: Vec<(u64, Vec<u8>)>) -> HeldQuery {
         rows: 0,
         keep_pages: !ranges.is_empty(),
         parts: ranges,
+        witnesses: None,
     }
 }
 

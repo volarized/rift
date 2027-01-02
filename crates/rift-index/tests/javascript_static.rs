@@ -4762,3 +4762,106 @@ fn a_rejected_header_keeps_member_rows_and_unrelated_symbols_readable() {
         );
     }
 }
+
+#[test]
+fn typescript_literal_keys_keep_decoded_addresses_after_each_file_edit() {
+    const DECLARED: &str = r"export enum E { 'b-c' = 1 }
+export const a = { STATUS: { 404: 'gone' } };
+export const words = { x: { y: 0 }, 'x.y': 1, 'x\x2ey': 2, 'z\x2ey': 3 };
+export function stable() {}";
+    const USING: &str = r"import { E, a, words, stable } from './middle';
+export function read() {
+    E['b-c']; a.STATUS[404]; a.STATUS[0x194]; words['x.y']; words['x\x2ey']; words['z.y']; words.x.y; stable();
+}";
+    let (directory, mut index) = workspace_with_manifest(
+        &[
+            ("declared.ts", DECLARED),
+            ("middle.ts", "export * from './declared';"),
+            ("using.ts", USING),
+        ],
+        module_manifest(),
+    );
+    assert_literal_key_edges(&index, USING);
+    for (path, source) in [
+        ("declared.ts", DECLARED),
+        ("using.ts", USING),
+        ("middle.ts", "export * from './declared';"),
+    ] {
+        std::fs::write(
+            directory.path().join(path),
+            format!("{source}\n// changed\n"),
+        )
+        .expect("edit source");
+        index = index
+            .rescanned(&SourceVisibility::default())
+            .expect("incremental index");
+        let cold = WorkspaceIndex::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("cold index");
+        for checked in [&index, &cold] {
+            assert_literal_key_edges(checked, USING);
+        }
+        // Each admission has its own provider revision. Check the revision
+        // against its publication before comparing the two sets of facts.
+        let syntax = rift_core::ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID).expect("provider");
+        let revision = |view: &WorkspaceIndex| {
+            view.own_graph()
+                .publications()
+                .provider(&syntax)
+                .expect("syntax publication")
+                .revision()
+                .get()
+        };
+        let incremental_revision = revision(&index);
+        let cold_revision = revision(&cold);
+        assert_ne!(incremental_revision, cold_revision);
+        let incremental = owned_occurrences(&index);
+        let mut rebuilt = owned_occurrences(&cold);
+        for edge in &incremental {
+            assert_eq!(edge.provider_revision, incremental_revision);
+        }
+        for edge in &mut rebuilt {
+            assert_eq!(edge.provider_revision, cold_revision);
+            edge.provider_revision = incremental_revision;
+        }
+        assert_eq!(incremental, rebuilt);
+    }
+}
+
+fn assert_literal_key_edges(index: &WorkspaceIndex, source: &str) {
+    for (site, member) in [
+        ("E['b-c']", "E/b-c"),
+        ("a.STATUS[404]", "a/STATUS/404"),
+        ("a.STATUS[0x194]", "a/STATUS/404"),
+        ("words['x.y']", "words/x.y"),
+        (r"words['x\x2ey']", "words/x.y"),
+        ("words['z.y']", "words/z.y"),
+        ("words.x.y", "words/x/y"),
+    ] {
+        let start = source.find(site).expect("access");
+        let target = format!("declared#{member}");
+        let mut edges = owned_occurrences(index).into_iter().filter(|edge| {
+            let range = occurrence_support::binding(&edge.source).range();
+            edge.kinds[0] == EdgeKind::Reads
+                && occurrence_owner(edge).as_str().ends_with("using#read")
+                && usize::try_from(range.start()) == Ok(start)
+                && usize::try_from(range.end()) == Ok(start + site.len())
+        });
+        let edge = edges.next().expect(site);
+        assert!(
+            edge.target.candidate.owner.as_str().ends_with(&target),
+            "{site}: {member}"
+        );
+        assert!(edges.next().is_none(), "{site}");
+    }
+    assert!(has_edge(
+        index,
+        EdgeKind::Calls,
+        "using#read",
+        "declared#stable"
+    ));
+}

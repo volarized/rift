@@ -264,7 +264,7 @@ fn a_type_in_a_comment_follows_the_format_of_the_file_it_names() {
 }
 
 #[test]
-fn a_script_without_a_stated_format_loads_a_module_with_import() {
+fn a_dynamic_import_obeys_the_target_package_format() {
     let sources = [
         (
             "main.js",
@@ -303,4 +303,54 @@ declare module "api" { export * from "tools"; }"#;
         "{:?}",
         result.occurrences
     );
+}
+
+#[test]
+fn comment_and_dynamic_imports_in_commonjs_reach_the_module_beside_require() {
+    let source = "/** @param {import('./leaf.mjs').Leaf} leaf */
+        function read(leaf) { leaf.go(); }
+        async function run() { const m = await import('./leaf.mjs'); m.start(); }
+        const other = require('./leaf.mjs'); other.start();";
+    let result = resolution(
+        "javascript",
+        &[
+            ("main.cjs", source),
+            (
+                "leaf.mjs",
+                "export class Leaf { go() {} } export function start() {}",
+            ),
+        ],
+        &[],
+    );
+    let mut found = calls(&result, "main.cjs").map(target).collect::<Vec<_>>();
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            "rift://symbol/javascript/leaf#Leaf/go",
+            "rift://symbol/javascript/leaf#start"
+        ]
+    );
+}
+
+#[test]
+fn dynamic_import_accepts_explicit_esm_and_valid_commonjs() {
+    for (file, source) in [
+        ("leaf.mjs", "export const value = 1;"),
+        ("leaf.js", "exports.value = 1;"),
+    ] {
+        let importer = format!("import('./{file}');");
+        let result = resolution(
+            "javascript",
+            &[("main.cjs", &importer), (file, source)],
+            &[("package.json", r#"{"type":"commonjs"}"#)],
+        );
+        assert!(
+            result
+                .occurrences
+                .iter()
+                .any(|edge| edge.role == ReferenceRole::Import && target(edge).ends_with("/leaf")),
+            "{result:?}"
+        );
+    }
 }

@@ -378,6 +378,7 @@ pub(crate) enum ImportKind {
     Static,
     Require,
     Dynamic,
+    Type,
 }
 
 /// Who loads a module by a manifest. It decides which conditions of a target hold.

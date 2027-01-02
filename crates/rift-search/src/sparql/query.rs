@@ -339,6 +339,27 @@ impl GraphQuery {
         self.admission.symbol_only
     }
 
+    /// A constant at either end of a triple excludes facts about other symbols,
+    /// even if the predicate occurs in every candidate graph.
+    pub(super) fn reads_candidate(&self, fact: &oxrdf::Quad) -> bool {
+        use spargebra::term::{NamedNodePattern, TermPattern};
+        self.admission.candidate_patterns.as_ref().is_none_or(|patterns| patterns.iter().any(|pattern| {
+            if let NamedNodePattern::NamedNode(predicate) = &pattern.predicate
+                && predicate != &fact.predicate {
+                return false;
+            }
+            if let TermPattern::NamedNode(subject) = &pattern.subject
+                && !matches!(&fact.subject, oxrdf::NamedOrBlankNode::NamedNode(node) if node == subject) {
+                return false;
+            }
+            match &pattern.object {
+                TermPattern::NamedNode(object) => matches!(&fact.object, oxrdf::Term::NamedNode(node) if node == object),
+                TermPattern::Literal(object) => matches!(&fact.object, oxrdf::Term::Literal(value) if value == object),
+                _ => true,
+            }
+        }))
+    }
+
     /// Whether the answer must hold in every candidate resolution.
     #[must_use]
     pub const fn is_exact(&self) -> bool {
@@ -348,7 +369,7 @@ impl GraphQuery {
         )
     }
 
-    /// Whether the query has an `ORDER BY`, also inside a sub-`SELECT`.
+    /// Whether the outer SELECT orders its answer.
     #[must_use]
     pub const fn is_ordered(&self) -> bool {
         self.admission.ordered

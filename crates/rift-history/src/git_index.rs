@@ -21,6 +21,7 @@ use crate::Repository;
 /// so reading it hashes nothing.
 #[derive(Debug)]
 pub struct GitIndexSource {
+    root: PathBuf,
     index_path: PathBuf,
     object_hash: gix::hash::Kind,
     options: gix::index::entry::stat::Options,
@@ -35,6 +36,7 @@ impl GitIndexSource {
     pub fn open(root: &Path) -> Option<Self> {
         let repository = Repository::open(root).ok()?;
         Some(Self {
+            root: repository.root().to_path_buf(),
             index_path: repository.inner.index_path(),
             object_hash: repository.inner.object_hash(),
             options: repository.inner.stat_options().ok()?,
@@ -66,6 +68,7 @@ impl GitIndexSource {
             }
         };
         Some(GitIndexSnapshot {
+            root: self.root.clone(),
             index,
             comparison: StatComparison::new(self.options, &stat),
             prefix: self.prefix.clone(),
@@ -179,6 +182,7 @@ impl StatComparison {
 /// entry names.
 #[derive(Clone)]
 pub struct GitIndexSnapshot {
+    root: PathBuf,
     pub(crate) index: Arc<gix::index::File>,
     comparison: StatComparison,
     prefix: String,
@@ -193,7 +197,79 @@ impl std::fmt::Debug for GitIndexSnapshot {
     }
 }
 
+/// The sparse entry and byte offset of the suffix inside its staged tree.
+pub(crate) fn sparse_parent<'a>(
+    index: &'a gix::index::State,
+    path: &str,
+) -> Option<(&'a gix::index::Entry, usize)> {
+    if !index.is_sparse() {
+        return None;
+    }
+    path.match_indices('/').find_map(|(position, _)| {
+        let entry = index.entry_by_path_and_stage(
+            path.as_bytes()[..=position].as_bstr(),
+            gix::index::entry::Stage::Unconflicted,
+        )?;
+        entry.mode.is_sparse().then_some((entry, position + 1))
+    })
+}
+
 impl GitIndexSnapshot {
+    /// Whether Git leaves `path` outside this worktree's sparse checkout.
+    ///
+    /// Looks up the unconflicted entry and, for a sparse index, its ancestor directories.
+    /// An ancestor only covers entries in the staged tree that it names. This says
+    /// nothing about a file present on disk, which is still compared normally.
+    #[must_use]
+    pub fn skips_worktree(&self, path: &str) -> bool {
+        self.skips_worktree_in(path, &std::cell::OnceCell::new())
+    }
+
+    /// Shares the object store across lookups of missing files in a comparison.
+    #[must_use]
+    pub fn skips_worktree_in(
+        &self,
+        path: &str,
+        repository: &std::cell::OnceCell<Option<Repository>>,
+    ) -> bool {
+        use gix::index::entry::{Flags, Stage};
+
+        let path = self.repository_path(path);
+        if let Some(entry) = self
+            .index
+            .entry_by_path_and_stage(path.as_bytes().as_bstr(), Stage::Unconflicted)
+        {
+            return entry.flags.contains(Flags::SKIP_WORKTREE);
+        }
+        let Some((entry, start)) = sparse_parent(&self.index, &path) else {
+            return false;
+        };
+        if !entry.flags.contains(Flags::SKIP_WORKTREE) {
+            return false;
+        }
+        let Some(repository) = repository.get_or_init(|| Repository::open(&self.root).ok()) else {
+            return false;
+        };
+        repository
+            .inner
+            .find_tree(entry.id)
+            .ok()
+            .and_then(|tree| {
+                tree.lookup_entry(path[start..].split('/').map(str::as_bytes))
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|entry| !entry.mode().is_tree())
+    }
+
+    fn repository_path(&self, path: &str) -> String {
+        if self.prefix.is_empty() {
+            path.to_owned()
+        } else {
+            format!("{}/{path}", self.prefix)
+        }
+    }
+
     /// The blob identity of the workspace file at `path`, open as `file`, or nothing when
     /// its stat cannot prove it holds the staged blob.
     ///
@@ -283,11 +359,7 @@ impl GitIndexSnapshot {
     fn checked_entry(&self, path: &str) -> Option<(&gix::index::Entry, bool)> {
         use gix::index::entry::{Flags, Mode, Stage};
 
-        let repository_path = if self.prefix.is_empty() {
-            path.to_owned()
-        } else {
-            format!("{}/{path}", self.prefix)
-        };
+        let repository_path = self.repository_path(path);
         let entry = self
             .index
             .entry_by_path(repository_path.as_bytes().as_bstr())?;

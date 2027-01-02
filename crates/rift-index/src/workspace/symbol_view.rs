@@ -372,11 +372,23 @@ impl WorkspaceSymbolView {
         // The members of a module follow it, and `#`, which begins them, comes before the `/`
         // of the modules below it.
         Ok(self
-            .declarations
-            .held_objects_from(Bound::Included(&module))
-            .map_while(|(identity, _)| identity.as_str().strip_prefix(module.as_str()))
+            .module_suffixes(&module)
             .take_while(|rest| rest.bytes().next() <= Some(b'#'))
             .any(|rest| rest.is_empty() || rest.starts_with('#')))
+    }
+
+    /// Whether this module or any module below it holds an established object.
+    #[must_use]
+    pub fn declares_module_tree(&self, module: &SymbolAddress) -> bool {
+        self.module_suffixes(module)
+            .take_while(|rest| rest.bytes().next() <= Some(b'/'))
+            .any(|rest| rest.is_empty() || rest.starts_with(['/', '#']))
+    }
+
+    fn module_suffixes<'a>(&'a self, module: &'a SymbolAddress) -> impl Iterator<Item = &'a str> {
+        self.declarations
+            .held_objects_from(Bound::Included(module))
+            .map_while(move |(identity, _)| identity.as_str().strip_prefix(module.as_str()))
     }
 
     /// Every established object in address order, without cloning its captured

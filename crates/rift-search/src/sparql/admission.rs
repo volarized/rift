@@ -55,10 +55,13 @@ pub(super) struct Admission {
     /// The predicates of the facts outside retrieval services that can take part in the answer,
     /// or `None` when every fact can. Whether the local graph has a fact at all is no part of it.
     pub(super) predicates: Option<BTreeSet<NamedNode>>,
+    /// Triple patterns that can read a candidate fact. Paths and descriptions can
+    /// read intermediate nodes, so their endpoints alone cannot restrict the facts.
+    pub(super) candidate_patterns: Option<Vec<TriplePattern>>,
     /// Whether the answer must hold in every resolution: any form but a `SELECT` of positive
     /// patterns under at most an outer slice.
     pub(super) answer: AnswerRequirement,
-    /// Whether the query has an `ORDER BY`, also inside a sub-`SELECT`.
+    /// Whether the outer SELECT orders its answer.
     pub(super) ordered: bool,
     reifier: ReifierReads,
 }
@@ -141,7 +144,9 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
             calls_only: true,
         }),
         predicates: (!describes).then(BTreeSet::new),
+        candidate_patterns: (!describes).then(Vec::new),
         named_local,
+        ordered: selects && outer_order(root),
         ..Admission::default()
     };
     let mut exact = false;
@@ -158,7 +163,6 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
                     | QueryExpression::Group { .. } => true,
                     _ => false,
                 };
-                admission.ordered |= matches!(pattern, QueryExpression::OrderBy { .. });
                 joined.count(pattern);
                 admit_pattern(pattern, &mut admission, &mut pending)?;
             }
@@ -192,6 +196,20 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
     }
     retrieval::select_files(root, &mut admission.retrieval)?;
     Ok(admission)
+}
+
+fn outer_order(mut expression: &QueryExpression) -> bool {
+    loop {
+        expression = match expression {
+            QueryExpression::Slice { inner, .. }
+            | QueryExpression::Distinct { inner }
+            | QueryExpression::Reduced { inner } => inner,
+            QueryExpression::Project { inner, .. } => {
+                return matches!(inner.as_ref(), QueryExpression::OrderBy { .. });
+            }
+            _ => return false,
+        };
+    }
 }
 
 impl Admission {
@@ -403,12 +421,16 @@ fn admit_pattern<'a>(
             admission.symbol_only = false;
             admission.history.supported = false;
             admission.include(|required, _| required.include_path(path));
+            admission.candidate_patterns = None;
             admission.read_predicates(path_predicates(path));
             admission.selection = None;
         }
         QueryExpression::Bgp { patterns } if !pending.in_retrieval && !patterns.is_empty() => {
             admission.base.any = true;
             admission.base.package_namespaces |= patterns.iter().any(reads_namespace_pattern);
+            if let Some(read) = &mut admission.candidate_patterns {
+                read.extend_from_slice(patterns);
+            }
             admission.reify_predicates(patterns);
             let symbols = SymbolTerms::within(patterns, &pending.symbols);
             admission.history.include_patterns(patterns, &symbols);

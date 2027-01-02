@@ -71,8 +71,8 @@ impl GraphLimits {
     }
 
     /// Most candidate resolutions one evaluation covers. With more in the dataset, a `SELECT`
-    /// of plain patterns covers as many for each match; every other query is refused whole. No
-    /// answer comes from a subset of them.
+    /// of plain patterns bounds each match. Counts and presence tests can check independent
+    /// choices separately. An exact answer must hold under every relevant choice.
     #[must_use]
     pub const fn resolutions_max(&self) -> usize {
         self.resolutions_max

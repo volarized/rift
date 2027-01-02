@@ -327,6 +327,7 @@ fn typescript_quoted_member_signatures_keep_the_written_name() {
     for (name, written) in [
         ("item:exit", "\"item:exit\"?: (name: string) => void"),
         ("item:enter", "'item:enter'(name: string): void"),
+        ("A", "'\\u0041'?: string"),
     ] {
         let declaration = publication
             .declarations
@@ -347,12 +348,6 @@ fn typescript_quoted_member_signatures_keep_the_written_name() {
             )
         );
     }
-    assert!(
-        publication
-            .declarations
-            .iter()
-            .all(|row| !declaration_ends_with(row.symbol.as_str(), "A"))
-    );
 }
 
 #[test]
@@ -10159,4 +10154,30 @@ fn checked_commonjs_callbacks_keep_refused_reads_unpublished_1664() {
                 .as_ref()
                 .is_some_and(|site| site.unit == unit.unit && site.range == refused)
     }));
+}
+
+#[test]
+fn npm_require_checks_the_target_before_emitting_the_module_edge() {
+    for (file, contents, expected) in [
+        (
+            "leaf.mjs",
+            "await Promise.resolve(); export const value = 1;",
+            false,
+        ),
+        ("leaf.cjs", "exports.value = 1;", true),
+    ] {
+        let source = format!("const m = require('./{file}'); exports.answer = m.value;");
+        let analysis = analyze_javascript_module("commonjs", "index.cjs", &source, file, contents);
+        let found = analysis.publication();
+        found.validate_facts().expect("valid module publication");
+        let target = format!("rift://symbol/javascript/beacon/{file}");
+        assert_eq!(
+            found
+                .edges
+                .iter()
+                .any(|edge| edge.kinds == [EdgeKind::Imports] && edge.to.as_str() == target),
+            expected,
+            "{file}"
+        );
+    }
 }

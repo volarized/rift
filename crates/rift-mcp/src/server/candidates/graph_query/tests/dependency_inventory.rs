@@ -486,6 +486,7 @@ async fn a_dependency_symbol_without_a_source_costs_no_other_row() -> TestResult
         &server.local_views,
         (params.page, params.max_results, params.include.clone()),
         key,
+        edges::retained::QuerySources::default(),
     )?;
     let QueryReadResult::Results(result) = output.result else {
         return Err(format!("expected rows: {:?}", output.result).into());

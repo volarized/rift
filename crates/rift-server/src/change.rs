@@ -28,6 +28,7 @@ use std::{
 
 mod files;
 mod reexports;
+mod sparse;
 mod stored_forms;
 mod submodules;
 mod unreadable;
@@ -46,12 +47,13 @@ pub struct ComparedCheckout {
 
 /// The published states a comparison reads saved files from: the one of the checkout that
 /// answers, which reads the commits too, and those of the other checkouts it compares.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct ComparedReads<'a> {
     current: &'a ReadService,
     /// The configuration of `current`, when the caller holds it.
     configuration: Option<&'a WorkspaceConfiguration>,
     others: &'a [ComparedCheckout],
+    listing: Option<&'a (dyn Fn(usize) -> Result<(), RiftError> + Sync)>,
     /// When the question was asked, before the published states were taken.
     asked: SystemTime,
 }
@@ -62,12 +64,41 @@ impl<'a> From<&'a ReadService> for ComparedReads<'a> {
             current,
             configuration: None,
             others: &[],
+            listing: None,
             asked: SystemTime::now(),
         }
     }
 }
 
+impl std::fmt::Debug for ComparedReads<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComparedReads")
+            .field("asked", &self.asked)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> ComparedReads<'a> {
+    fn charge_listing(&self, bytes: usize, cancelled: &dyn Fn() -> bool) -> Result<(), RiftError> {
+        go_on(cancelled)?;
+        if bytes != 0
+            && let Some(charge) = self.listing
+        {
+            charge(bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Charges both staged listings to the reservation of this comparison.
+    #[must_use]
+    pub fn with_listing(
+        mut self,
+        charge: &'a (dyn Fn(usize) -> Result<(), RiftError> + Sync),
+    ) -> Self {
+        self.listing = Some(charge);
+        self
+    }
+
     /// The state of the checkout that answers beside those of `others`, for a question that was
     /// `asked` before they were taken. The saved files of a checkout that is not among them are
     /// read from the disk.
@@ -81,6 +112,7 @@ impl<'a> ComparedReads<'a> {
             current: &current.reads,
             configuration: Some(&current.configuration),
             others,
+            listing: None,
             asked,
         }
     }
@@ -171,6 +203,7 @@ impl SelectedSide {
         selector: &LocalState,
         reads: ComparedReads<'_>,
         limits: WorkspaceIndexLimits,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, RiftError> {
         selector.source("selection")?;
         let captured = |root: &Path| reads.configuration(root);
@@ -222,7 +255,10 @@ impl SelectedSide {
         let mut submodules;
         let mut inside = BTreeMap::new();
         let policy = if let Some(selected) = &selected {
-            let (listed, recorded) = selected.inventory(&|path| visible.includes(path))?;
+            let (listed, recorded) = selected
+                .inventory_with(&|path| visible.includes(path), &|bytes| {
+                    reads.charge_listing(bytes, cancelled)
+                })?;
             submodules = recorded;
             files = listed
                 .into_iter()
@@ -266,6 +302,20 @@ impl SelectedSide {
             held: None,
             asked: reads.asked,
         })
+    }
+
+    /// Whether Git leaves an absent file outside this side's sparse checkout.
+    fn outside_sparse_checkout(
+        &self,
+        path: &str,
+        other: &Self,
+        missing: &mut sparse::MissingFolders<'_>,
+    ) -> bool {
+        let name = other.stored_name(path);
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.skips_worktree_in(name, &missing.repository))
+            && missing.absent(name)
     }
 
     /// A saved file present only under Git's spelling has no live symbol address.
@@ -1438,6 +1488,7 @@ impl ComparedRows<'_> {
 /// Paths left out of the declaration comparison that may have changed.
 #[derive(Default)]
 struct Omitted {
+    sparse: std::collections::BTreeSet<String>,
     ignored: std::collections::BTreeSet<String>,
     files_only: std::collections::BTreeSet<String>,
 }
@@ -1459,8 +1510,8 @@ impl<'a> Comparison<'a> {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         let current = reads.current;
-        let mut before = SelectedSide::resolve(root, &selection.from, reads, limits)?;
-        let mut after = SelectedSide::resolve(root, &selection.to, reads, limits)?;
+        let mut before = SelectedSide::resolve(root, &selection.from, reads, limits, cancelled)?;
+        let mut after = SelectedSide::resolve(root, &selection.to, reads, limits, cancelled)?;
         let same_repository = before.repository == after.repository;
         let mut paths = before
             .identities
@@ -1526,6 +1577,7 @@ impl<'a> Comparison<'a> {
                     .paths
                     .retain(|path| !right_kept.contains(path) && !is_left_out(path, &after));
                 warn_ignored(&omitted.ignored);
+                warn_sparse(&omitted.sparse);
                 if same_repository && selection.from.profile == selection.to.profile {
                     left.leave_out_shared(&mut right);
                 }
@@ -1960,11 +2012,34 @@ fn leave_out_ignored(
     (before, after): (&SelectedSide, &SelectedSide),
     omitted: &mut Omitted,
 ) {
+    let mut left = sparse::MissingFolders::new(&before.root);
+    let mut right = sparse::MissingFolders::new(&after.root);
     paths.retain(|path| {
+        if before.outside_sparse_checkout(path, after, &mut left)
+            || after.outside_sparse_checkout(path, before, &mut right)
+        {
+            if before.selected.is_none() && after.selected.is_none() && before.root != after.root {
+                omitted.sparse.insert(path.clone());
+            }
+            return false;
+        }
         !omitted.files_only.contains(path)
             && !before.omit_symbols(path, after, omitted)
             && !after.omit_symbols(path, before, omitted)
     });
+}
+
+/// Names sparse files omitted from a comparison between live worktrees.
+fn warn_sparse(paths: &std::collections::BTreeSet<String>) {
+    if let Some(example) = paths.first() {
+        rift_tracing::warn!(
+            component = "change",
+            operation = "change.compare",
+            files = paths.len(),
+            example = example.as_str(),
+            "files outside sparse checkouts are not compared between live worktrees"
+        );
+    }
 }
 
 /// The paths at which one side alone is compared, for `before` and for `after` those where the

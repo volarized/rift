@@ -22,6 +22,12 @@ use rift_error::errors;
 
 use crate::process::{BoundedRun, Command, RunEnding, run_bounded};
 
+#[cfg(test)]
+thread_local! {
+    /// File open attempts by the current thread during dependency reads.
+    pub(crate) static FILE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Checks the version command before a read selects a standard library release.
 ///
 /// # Errors
@@ -166,9 +172,11 @@ impl StaticInputs for FilesystemInputs<'_> {
         use std::io::Read as _;
 
         // Asked before the file is opened: opening a named pipe waits for its writer.
-        if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        if (self.cancelled)() || !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
             return FileObservation::Absent;
         }
+        #[cfg(test)]
+        FILE_OPENS.set(FILE_OPENS.get() + 1);
         let Ok(mut file) = fs::File::open(path) else {
             return FileObservation::Absent;
         };
@@ -184,12 +192,34 @@ impl StaticInputs for FilesystemInputs<'_> {
             };
         }
         let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
-        match file.read_to_end(&mut bytes) {
-            Ok(_) => FileObservation::Bytes {
-                bytes,
-                identity: rift_core::FileIdentity::Stat(rift_core::FileStat::of(&metadata)),
-            },
-            Err(_) => FileObservation::Absent,
+        // The file may grow after the stat. One extra byte distinguishes an
+        // exact fit from overflow without reading the rest of a growing file.
+        let mut reader = (&mut file).take(bytes_max.saturating_add(1));
+        let mut buffer = [0; 8192];
+        loop {
+            if (self.cancelled)() {
+                return FileObservation::Absent;
+            }
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    if reader.limit() == 0 {
+                        let observed = bytes_max.saturating_add(1);
+                        return FileObservation::OverBound {
+                            bytes: file
+                                .metadata()
+                                .map_or(observed, |stat| stat.len().max(observed)),
+                        };
+                    }
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return FileObservation::Absent,
+            }
+        }
+        FileObservation::Bytes {
+            bytes,
+            identity: rift_core::FileIdentity::Stat(rift_core::FileStat::of(&metadata)),
         }
     }
 
@@ -772,6 +802,33 @@ mod tests {
         assert_eq!(exact, read);
         let over = inputs.read_file(&manifest, 9);
         assert_eq!(over, FileObservation::OverBound { bytes: 10 });
+    }
+
+    #[test]
+    fn growth_after_stat_and_cancellation_during_a_file_read_are_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("pyvenv.cfg");
+        fs::write(&path, b"pin").expect("short marker");
+        let polls = AtomicUsize::new(0);
+        let grow = || {
+            if polls.fetch_add(1, Ordering::Relaxed) == 1 {
+                fs::write(&path, [b'x'; 128]).expect("grow after stat");
+            }
+            false
+        };
+        let mut inputs = FilesystemInputs::cancellable(ResolutionPolicy::default(), &grow);
+        assert_eq!(
+            inputs.read_file(&path, 4),
+            FileObservation::OverBound { bytes: 128 }
+        );
+
+        fs::write(&path, vec![b'x'; 32_768]).expect("multiple chunks");
+        polls.store(0, Ordering::Relaxed);
+        let cancelled = || polls.fetch_add(1, Ordering::Relaxed) >= 2;
+        let mut inputs = FilesystemInputs::cancellable(ResolutionPolicy::default(), &cancelled);
+        assert_eq!(inputs.read_file(&path, 32_768), FileObservation::Absent);
     }
 
     /// A named pipe without a writer answers at once: it is no regular file.

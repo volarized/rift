@@ -557,6 +557,9 @@ compares two commits. `from` and `to` each take a [context string](#context), su
 With several checkouts, a side that reads live files, staged files or `HEAD` names its worktree;
 without `worktree` it is refused, and the refusal lists the worktrees. Files that the checkout's
 ignore rules name are not compared with its live files, also when Git tracks them.
+When either live side leaves a file outside its sparse checkout, `change` leaves that file out
+while it is absent from disk. A comparison of staged files with a commit includes files
+outside the checkout, even with a sparse index.
 
 A file has an entry of its own when text outside the listed symbols differs, such as an import, a
 top-level statement or a line of a `go.mod`, and when it is binary. The entry stands before those

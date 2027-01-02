@@ -489,6 +489,7 @@ fn from_repository_within(
             SnapshotDocumentation::LeftOut,
         ),
         (&|| false, &|| {}),
+        &|_| Ok(()),
     )?)
 }
 

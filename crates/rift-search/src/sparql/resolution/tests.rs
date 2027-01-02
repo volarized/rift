@@ -567,3 +567,115 @@ fn resolutions_agree_on_equal_bags_of_rows() {
         &answer(&[&iri, &blank, &blank])
     ));
 }
+
+#[test]
+fn exact_queries_only_combine_candidates_their_patterns_can_read() -> Result<(), RiftError> {
+    let dataset = namesakes(80)?;
+    let one = "<rift://symbol/typescript/demo/file#f0/key>";
+    let stable = format!("CONSTRUCT {{ {one} :name 'seen' }} WHERE {{ {one} :kind ?kind }}");
+    assert!(matches!(outcome(&dataset, &stable)?, Ok(GraphAnswer::Graph(rows)) if rows.len() == 1));
+    for query in [
+        format!("CONSTRUCT {{ {one} :kind ?k }} WHERE {{ {one} :kind ?k }}"),
+        format!("SELECT (COUNT(*) AS ?n) {{ {one} :kind 'property' }}"),
+        format!("ASK {{ {one} :kind 'variable' }}"),
+        format!("SELECT ?k {{ {one} :name 'key' OPTIONAL {{ {one} :kind ?k }} }}"),
+        format!("SELECT ?n {{ {one} :name ?n FILTER EXISTS {{ {one} :kind 'variable' }} }}"),
+    ] {
+        assert_eq!(
+            outcome(&dataset, &query)?,
+            Err(SymbolUnavailableReason::Selection),
+            "{query}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn equal_empty_graphs_share_one_resolution_but_keep_their_witnesses() -> Result<(), RiftError> {
+    for (picks, distinct) in [(3, false), (4, false), (3, true)] {
+        let mut graph = GraphDataset::builder(GraphLimits::default().with_resolutions_max(2));
+        for (module, member) in [
+            ("reader", "0"),
+            ("writer", "0"),
+            ("writer", "1"),
+            ("writer", "2"),
+        ]
+        .into_iter()
+        .take(picks)
+        {
+            let calls = module == "reader" || (distinct && member == "1");
+            graph.insert_under(BTreeSet::from([choice(PARSE, module, member)]), |graph| {
+                graph.insert(GraphFact::Relation {
+                    source: &symbol(PARSE),
+                    relation: if calls {
+                        SymbolRelation::Calls
+                    } else {
+                        SymbolRelation::References
+                    },
+                    target: &symbol(if module == "reader" { DECODE } else { ENCODE }),
+                })
+            })?;
+        }
+        let dataset = graph.build();
+        let text = "SELECT ?t { ?s :calls ?t }";
+        if distinct {
+            assert_eq!(
+                outcome(&dataset, text)?,
+                Err(SymbolUnavailableReason::ResultBound)
+            );
+        } else {
+            assert_eq!(rows(&dataset, text)?, [row(&[DECODE], &["reader"])]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inner_order_controls_the_slice_only() -> Result<(), RiftError> {
+    let mut graph = GraphDataset::builder(GraphLimits::default());
+    let language = Language {
+        name: "java".to_owned(),
+        dialect: None,
+    };
+    for (id, kinds) in [(READER, ["a", "d"]), (WRITER, ["b", "c"])] {
+        for kind in kinds {
+            graph.insert_under(BTreeSet::from([choice(id, "main", kind)]), |graph| {
+                graph.insert(GraphFact::Symbol {
+                    symbol: &symbol(id),
+                    kind,
+                    language: &language,
+                })
+            })?;
+        }
+    }
+    let dataset = graph.build();
+    let text = "SELECT ?s { { SELECT ?s { ?s :kind ?k } ORDER BY ?k LIMIT 2 } }";
+    assert_eq!(rows(&dataset, text)?.len(), 2);
+    for changed in [
+        text.replace("LIMIT 2", "LIMIT 1"),
+        "SELECT ?s { { SELECT ?s ?k { ?s :kind ?k } LIMIT 2 } } ORDER BY ?k".to_owned(),
+    ] {
+        assert_eq!(
+            outcome(&dataset, &changed)?,
+            Err(SymbolUnavailableReason::Selection)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn candidate_discovery_stops_during_the_scan() -> Result<(), RiftError> {
+    let dataset = modules()?;
+    let visits = std::cell::Cell::new(0);
+    let result = super::SharedCandidates::scan(
+        dataset.choices(),
+        |_| Ok(true),
+        || {
+            visits.set(visits.get() + 1);
+            (visits.get() < 2).then_some(()).ok_or(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(visits.get(), 2);
+    Ok(())
+}

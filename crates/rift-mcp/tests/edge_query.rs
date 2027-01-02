@@ -973,6 +973,17 @@ async fn test_edge_queries_page_targets_at_the_same_revision() -> TestResult {
     let second_target =
         workspace_client::query::iri(&workspace_client::query::rows(&second)?[0], "target")?;
     assert!(first_target < second_target, "{first}; {second}");
+    for target in [first_target, second_target] {
+        let edges = workspace_client::call_retrying_acceptance(
+            &client,
+            workspace_client::tool_request("edges", &json!({"symbol": target, "direction": "in"})),
+        )
+        .await?;
+        assert_eq!(
+            edges["symbols"][0]["edges"]["in"]["items"][0]["symbol"], root,
+            "{edges}"
+        );
+    }
     params.page = 3;
     let empty = query_after_population(&client, &params).await?;
     assert!(workspace_client::query::rows(&empty)?.is_empty(), "{empty}");

@@ -48,7 +48,7 @@ pub(super) enum ModuleMode {
 pub(super) use crate::analyzer::module::typescript::ImportKind;
 
 impl ImportKind {
-    /// TypeScript preserves import calls as ESM only under Node module resolution modes.
+    /// JavaScript import calls use Node's ESM loader; TypeScript also accounts for emit.
     pub(super) fn is_esm_dynamic(self, modes: &PackageModes<'_>, from: &str) -> bool {
         self == Self::Dynamic && modes.dynamic_import_mode(from) == Loader::Module
     }
@@ -57,7 +57,7 @@ impl ImportKind {
     /// is one only by the default of Node loads an ES module with `import()`.
     pub(super) fn is_refused(self, modes: &PackageModes<'_>, from: &str, work: &mut Work) -> bool {
         match self {
-            Self::Require => false,
+            Self::Require | Self::Type => false,
             Self::Static => modes.mode(from, work) == ModuleMode::CommonJs,
             Self::Dynamic => !self.is_esm_dynamic(modes, from) && modes.states_commonjs(from, work),
         }
@@ -65,7 +65,7 @@ impl ImportKind {
 
     pub(super) fn loader(self, modes: &PackageModes<'_>, from: &str) -> Loader {
         match self {
-            Self::Static => modes.typescript_loader(from),
+            Self::Static | Self::Type => modes.typescript_loader(from),
             Self::Require => Loader::CommonJs,
             Self::Dynamic => modes.dynamic_import_mode(from),
         }
@@ -82,8 +82,9 @@ impl ImportKind {
         let written = match self {
             Self::Static | Self::Dynamic => Loader::Module,
             Self::Require => Loader::CommonJs,
+            Self::Type => self.loader(modes, from),
         };
-        if !typescript {
+        if !typescript && self != Self::Type {
             return Some(ModuleReader::Node(written));
         }
         Some(match modes.package_lookup(from) {
@@ -296,6 +297,11 @@ impl ModuleContext {
     /// import, and a package.
     pub(super) fn loaders(&self, from: &str) -> (Loader, Loader, PackageLookup) {
         let (dynamic, stated) = self.typescript.loaders(from);
+        let dynamic = if javascript_source(from) {
+            Loader::Module
+        } else {
+            dynamic
+        };
         let lookup = self.typescript.package_lookup(from);
         (dynamic, stated, lookup)
     }
@@ -591,7 +597,11 @@ impl<'source> PackageModes<'source> {
 
     fn dynamic_import_mode(&self, from: &str) -> Loader {
         record_configuration(from);
-        self.context.typescript.dynamic_import_mode(from)
+        if javascript_source(from) {
+            Loader::Module
+        } else {
+            self.context.typescript.dynamic_import_mode(from)
+        }
     }
 
     /// How TypeScript looks for a package that `from` names.
@@ -861,10 +871,31 @@ impl<'source> Index<'source> {
         if let Some(member) = file.members.get(&range) {
             let member = (*member)?;
             let name = file.text(member.member?)?;
-            if role != ReferenceRole::Type {
-                if let Some(target) = self.javascript_checked_member(file, member, role, work) {
+            if role != ReferenceRole::Type
+                && let Some(target) = self.javascript_checked_member(file, member, role, work)
+            {
+                return Some(target);
+            }
+            let between = file.text(ByteRange {
+                start: member.receiver.end,
+                end: member.member?.start,
+            })?;
+            // Resolve one key at a time through the cached receiver. A dot
+            // inside a quoted key is never a separator, even before another read.
+            if between.contains('[')
+                || file.members.contains_key(&member.receiver)
+                    && file.text(member.receiver)?.contains('[')
+            {
+                let decoded = rift_syntax::ecmascript_property_name(name)?;
+                let owner =
+                    self.javascript_target(file, member.receiver, ReferenceRole::Read, work);
+                if let Some(target) =
+                    owner.and_then(|owner| self.javascript_object_key(owner, &decoded, role, work))
+                {
                     return Some(target);
                 }
+            }
+            if role != ReferenceRole::Type {
                 if let Some(target) = self.javascript_generic_chain(file, range, role, work) {
                     return target;
                 }
@@ -1561,11 +1592,7 @@ impl<'source> Index<'source> {
         }
     }
 
-    /// The type `export` that a documentation comment takes from `module`. Only the format of
-    /// the file it reaches decides which exports it has, so a relative path and
-    /// one of the compiler option `paths` are looked up as the file of the comment loads
-    /// modules, and then as the other format. The conditions of a package are those of the
-    /// file of the comment.
+    /// Comment types follow type package conditions and the target's written exports.
     fn javascript_documented_import(
         &self,
         file: &File<'source>,
@@ -1573,20 +1600,20 @@ impl<'source> Index<'source> {
         export: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let (module, export) = (file.text(module)?, file.text(export)?);
-        let role = ReferenceRole::Type;
-        let modes = match self.javascript.mode(file.document.path.as_str(), work) {
-            ModuleMode::CommonJs => [ModuleMode::CommonJs, ModuleMode::Esm],
-            _ => [ModuleMode::Esm, ModuleMode::CommonJs],
+        let resolver = super::javascript_exports::Exports {
+            files: &self.files,
+            modes: &self.javascript,
+            names: None,
         };
-        let is_file = module.starts_with('.')
-            || super::javascript_exports::mapped_file(&self.files, &self.javascript, file, module)
-                .is_some();
-        let tried = if is_file { 2 } else { 1 };
-        modes
-            .into_iter()
-            .take(tried)
-            .find_map(|mode| self.javascript_export(file, module, export, mode, role, work))
+        let imported = resolver.imported_type(file, file.text(module)?, work)?;
+        let target = resolver.resolve_file(
+            imported,
+            file.text(export)?,
+            ModuleMode::Esm,
+            ReferenceRole::Type,
+            work,
+        )?;
+        self.javascript_export_value(target, ReferenceRole::Type, work)
     }
 
     fn javascript_require_value(
@@ -2186,7 +2213,11 @@ impl File<'_> {
     pub(super) fn javascript_reassigned(&self, name: &str, member: Option<&str>) -> bool {
         self.assignments.names.contains(name)
             || member.is_some_and(|member| {
-                self.assignments.unknown || self.assignments.members.contains(&(name, member))
+                self.assignments.unknown
+                    || self
+                        .assignments
+                        .members
+                        .contains(&(name, std::borrow::Cow::Borrowed(member)))
             })
     }
 
@@ -2277,8 +2308,11 @@ impl File<'_> {
     /// Whether an assignment gives the member `member` of the object `binding` holds another
     /// value. A write through another variable of the same name counts too.
     pub(super) fn javascript_member_written(&self, binding: &StaticBinding, member: &str) -> bool {
-        self.text(binding.name)
-            .is_none_or(|name| self.assignments.members.contains(&(name, member)))
+        self.text(binding.name).is_none_or(|name| {
+            self.assignments
+                .members
+                .contains(&(name, std::borrow::Cow::Borrowed(member)))
+        })
     }
 
     /// Whether an assignment inside the scope of `binding` writes its name again. A

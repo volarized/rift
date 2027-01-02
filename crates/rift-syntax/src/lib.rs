@@ -50,7 +50,8 @@ pub use ecmascript::{
     EcmaScriptDocTag, EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptModuleOption,
     EcmaScriptNodeKind, EcmaScriptObjectMember, EcmaScriptPackageCondition,
     EcmaScriptPredefinedType, EcmaScriptSymbolKind, EcmaScriptSyntheticKind, EcmaScriptToken,
-    EcmaScriptWellKnownName, syntax_cache_path_mode,
+    EcmaScriptWellKnownName, ecmascript_property_name, ecmascript_qualified_name,
+    syntax_cache_path_mode,
 };
 pub use held_tree::HeldTree;
 pub use html::HtmlSyntaxProvider;
