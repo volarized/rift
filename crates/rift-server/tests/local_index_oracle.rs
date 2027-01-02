@@ -647,9 +647,11 @@ fn randomized_edits_and_formatting_match_cold_before_and_after_compaction() -> T
             )
         };
         if matches!(step, 4 | 14) {
-            rewrite_during_compaction(&service, root, bounds, &visibility, &|| {
-                assert!(publish().expect("edit during compaction"));
-            })?;
+            let published =
+                rewrite_during_compaction(&service, root, bounds, &visibility, &|| {
+                    assert!(publish().expect("edit during compaction"));
+                })?;
+            assert_eq!(&published, next.workspace_revision());
         } else {
             assert!(publish()?);
         }
@@ -696,7 +698,7 @@ fn rewrite_during_compaction(
     bounds: rift_index::repository_generation::RepositoryLexicalBounds,
     visibility: &SourceVisibility,
     publish: &(dyn Fn() + Sync),
-) -> TestResult {
+) -> TestResult<rift_index::WorkspaceRevision> {
     use rift_index::repository_generation::{PublicationEdits, PublicationWork, TransactionBounds};
     use std::sync::atomic::{AtomicBool, Ordering};
     struct During<'a>(&'a (dyn Fn() + Sync), AtomicBool);
@@ -709,6 +711,7 @@ fn rewrite_during_compaction(
         fn pending(
             &self,
             _: &rift_index::WorkspaceRevision,
+            _: Option<&str>,
         ) -> Option<(
             std::sync::Arc<WorkspaceIndex>,
             BTreeSet<rift_core::ProjectPath>,
@@ -747,18 +750,16 @@ fn rewrite_during_compaction(
         .into_iter()
         .map(rift_core::ProjectPath::new)
         .collect::<Result<_, _>>()?;
-    assert!(
-        service
-            .publish_repository_generation_on(
-                "edited",
-                (bounds, work),
-                true,
-                Some((service.workspace_revision(), &paths)),
-                (visibility, 1),
-                (&std::sync::Arc::default(), &|| false)
-            )?
-            .is_some()
-    );
+    let published = service
+        .publish_repository_generation_on(
+            "edited",
+            (bounds, work),
+            true,
+            Some((service.workspace_revision(), &paths)),
+            (visibility, 1),
+            (&std::sync::Arc::default(), &|| false),
+        )?
+        .ok_or("missing published revision")?;
     assert!(written.load(Ordering::SeqCst));
-    Ok(())
+    Ok(published)
 }

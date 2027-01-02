@@ -28,7 +28,7 @@ mod revision;
 mod workspace;
 pub use workspace::WorkspaceSymbolView;
 
-pub use capture::LastCapture;
+pub use capture::{LastCapture, closed_folder};
 #[cfg(any(test, feature = "fixtures"))]
 pub use capture::{ReadHook, on_capture_read, on_catalog_read};
 pub use change_set::{ChangeSet, FileKey, FileRecord, PathChange, PathChanges, WorkspaceFileKeys};

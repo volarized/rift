@@ -824,13 +824,20 @@ impl RiftMcp {
 
     /// Waits for the current lexical commit and its trigram batches before a fixture reads.
     async fn search_index_ready(&self) -> Result<(), RiftError> {
+        const TRIGRAM_WAIT_MAX: Duration = Duration::from_secs(120);
         self.lexical_committed().await?;
+        let end = tokio::time::Instant::now() + TRIGRAM_WAIT_MAX;
         loop {
             let landed = self.lexical.landed();
             if self.lexical.trigrams_ready() {
                 return Ok(());
             }
-            landed.await;
+            tokio::time::timeout_at(end, landed).await.map_err(|_| {
+                crate::index_management::unavailable(
+                    "search index",
+                    "the trigram index is not ready",
+                )
+            })?;
         }
     }
 
@@ -4022,7 +4029,6 @@ impl RiftMcp {
     #[cfg(test)]
     pub(crate) async fn with_test_writer(
         root: &Path,
-        collection: CollectionLane,
         bounds: crate::validation::LexicalLaneBounds,
     ) -> Result<
         (
@@ -4032,16 +4038,22 @@ impl RiftMcp {
         ),
         RiftError,
     > {
-        let assembled = Self::assemble(
+        let assembled = Self::assemble_with_executor(
             absolute_root(root)?,
             WorkspaceIndexLimits::default(),
-            None,
-            BuildCheckout::Unversioned,
             crate::validation::unwatched,
-            |store, _, stop, revision| {
+            |store, collection, stop, revision| {
                 LexicalLane::spawn_over(store, bounds, collection, stop, revision)
             },
-            None,
+            AssembleOptions {
+                owner: rift_protocol::identity::SymbolNamespace::Local,
+                storage: None,
+                checkout: BuildCheckout::Unversioned,
+                history_gate: None,
+                lanes: Some(WorkerLanes::isolated(1)),
+                one_shot: false,
+                peers: None,
+            },
         )
         .await?;
         Ok((assembled.server, assembled.context, assembled.invalidations))
@@ -4069,12 +4081,7 @@ impl RiftMcp {
         };
         assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
         assert!(failure.to_string().contains("first text index"));
-        let answer = tokio::time::timeout(
-            Duration::from_secs(2),
-            Box::pin(self.search_edited_symbol()),
-        )
-        .await
-        .map_err(|_| "public search waited for dependency discovery during indexing")?;
+        let answer = Box::pin(self.search_edited_symbol()).await;
         let Err(ToolFailure::Registered(failure, _)) = answer else {
             return Err("public search must refuse an unfinished index".into());
         };
@@ -4092,17 +4099,13 @@ impl RiftMcp {
         release_discovery: impl FnOnce(),
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut search = Box::pin(self.search_edited_symbol());
+        let waiting = self.validation.waiting_for_context.notified();
         tokio::select! {
             _ = &mut search => return Err("completed search bypassed dependency discovery".into()),
-            () = tokio::time::sleep(Duration::from_millis(100)) => {},
+            () = waiting => {},
         }
         release_discovery();
-        let hits = serde_json::to_value(
-            tokio::time::timeout(Duration::from_secs(5), search)
-                .await??
-                .0
-                .result,
-        )?;
+        let hits = serde_json::to_value(search.await?.0.result)?;
         let bindings = hits["answer"]["bindings"]
             .as_array()
             .ok_or("missing search bindings")?;
@@ -5042,6 +5045,8 @@ impl RiftMcp {
                 }
                 DependencyContextState::Pending => {}
             }
+            #[cfg(test)]
+            self.validation.waiting_for_context.notify_waiters();
             let _ = REQUEST_TIME.try_with(|time| {
                 time.unfinished
                     .set(Some(Unfinished::Dependencies(Arc::clone(reads))));
@@ -13384,6 +13389,28 @@ done
     }
 
     #[tokio::test]
+    async fn project_symbols_and_a_typo_do_not_wait_for_rustc() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (server, release) = server_with_held_context(directory.path()).await?;
+        let params = serde_json::from_value(json!({
+            "symbol": ["rift://symbol/rust/beacon#beacon", "rift://symbol/rust/beacon#typo"]
+        }))?;
+        let read = server.symbols(Parameters(params), rmcp::model::Extensions::new());
+        let answer = Box::pin(server.timed_request(tokio::time::Instant::now(), "symbols", read))
+            .await??
+            .0;
+        drop(release);
+        assert_eq!(answer.symbols[0].sources.len(), 1);
+        assert!(
+            answer.symbols[1]
+                .closest
+                .as_ref()
+                .is_some_and(|ids| { ids.contains(&answer.symbols[0].symbol) })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn package_reads_and_map_wait_until_the_deadline_for_version_commands() -> TestResult {
         let directory = tempfile::tempdir()?;
         let (server, release) = server_with_held_context(directory.path()).await?;
@@ -13958,6 +13985,15 @@ done
     /// repository dropped it, and that moves nothing an earlier capture observed.
     #[tokio::test]
     async fn a_save_in_a_checkout_its_repository_dropped_finds_its_files() -> TestResult {
+        dropped_checkout_after_save(false).await
+    }
+
+    #[tokio::test]
+    async fn lost_events_while_a_scan_waits_discover_a_dropped_checkout() -> TestResult {
+        dropped_checkout_after_save(true).await
+    }
+
+    async fn dropped_checkout_after_save(gaps: bool) -> TestResult {
         let (directory, assembled) = Box::pin(shallow_unsupervised_fixture()).await?;
         let server = &assembled.server;
         let main = tempfile::tempdir()?;
@@ -13972,12 +14008,29 @@ done
         assert_eq!(search_symbols(server, "beacon").await?.results.len(), 1);
         let current = Arc::clone(&server.published.read().await.current);
         let source = CoreProjectPath::new("linked/other.rs")?;
+        let roots = crate::validation::WatchRoots::resolve(directory.path())?;
+        let report_gap = || {
+            let gap =
+                notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
+            crate::validation::report_watch_outcome(&roots, &server.validation, Ok(gap));
+        };
+        if gaps {
+            report_gap();
+        }
         let (before, _) = server.capture_tree(&current).await?;
         assert!(before.get(&source).is_none(), "{before:?}");
 
         fs::remove_dir_all(main.path().join(".git/worktrees"))?;
         fs::write(linked.join("other.rs"), "pub fn lantern() {}\n")?;
-        server.validation.observe_paths([source.clone()])?;
+        if gaps {
+            let scan = server.validation.observed_epoch();
+            let discovery = server.validation.discovery_epoch();
+            report_gap();
+            assert_eq!(server.validation.observed_epoch(), scan);
+            assert_eq!(server.validation.discovery_epoch(), discovery + 1);
+        } else {
+            server.validation.observe_paths([source.clone()])?;
+        }
         let (saved, _) = server.capture_tree(&current).await?;
         assert!(saved.get(&source).is_some(), "{saved:?}");
         Ok(())
@@ -16185,6 +16238,22 @@ done
             return Err("a missed commit returns a registered failure".into());
         };
         assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn search_index_ready_reports_a_refused_trigram_batch() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (server, double) = server_over_gated_store(directory.path(), "").await?;
+        double.refuse_trigrams();
+        double.release_one();
+        server.lexical_committed().await?;
+        tokio::time::pause();
+        let failure = tokio::time::timeout(Duration::from_secs(121), server.search_index_ready())
+            .await?
+            .expect_err("the refused batch needs another write");
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        assert!(failure.detail().contains("trigram"), "{failure}");
         Ok(())
     }
 

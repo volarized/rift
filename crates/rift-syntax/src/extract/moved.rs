@@ -193,14 +193,17 @@ moved_rows! {
         qualified_name,
         declaration_ordinal,
         container,
-        kind,
-        syntax_element_kind,
-        kinds,
-        visibility,
         range,
         item_range,
         name_range,
         body_range,
+        attributes,
+    }
+    SyntaxAttributes {
+        kind,
+        syntax_element_kind,
+        kinds,
+        visibility,
         signatures,
         documentation,
         documentation_ranges,
@@ -478,6 +481,14 @@ impl Join {
 
 /// Counts and joins the row lists of one struct. `values` are the fields that hold no list.
 macro_rules! row_lists {
+    (fit $rows:ident { $($list:ident),+ $(,)? } values $values:tt) => {
+        $crate::extract::row_lists! { $rows { $($list),+ } values $values }
+        impl $rows {
+            fn fit_rows(&mut self) {
+                $($crate::document::fit_rows(&mut self.$list);)+
+            }
+        }
+    };
     ($rows:ident { $($list:ident),+ $(,)? } values { $($value:ident),* $(,)? }) => {
         impl $rows {
             /// Adds the length of every list, in the order [`Self::join`] takes them.
@@ -499,6 +510,18 @@ macro_rules! row_lists {
     };
 }
 pub(crate) use row_lists;
+
+impl Moved for Arc<crate::SyntaxAttributes> {
+    fn moved(self, place: Place) -> Option<Self> {
+        if self.documentation_ranges.is_empty()
+            && self.module_path.is_none()
+            && self.python_overload.is_none()
+        {
+            return Some(self);
+        }
+        Arc::unwrap_or_clone(self).moved(place).map(Arc::new)
+    }
+}
 
 #[cfg(test)]
 mod tests {

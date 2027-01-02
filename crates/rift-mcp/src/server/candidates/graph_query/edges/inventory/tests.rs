@@ -666,6 +666,17 @@ async fn spelled_workspace(
     language: &str,
     files: &[(&str, &str)],
 ) -> Result<RiftMcp, Box<dyn std::error::Error + Send + Sync>> {
+    write_spelled_workspace((root, beside), language, files)?;
+    let limits = rift_index::WorkspaceIndexLimits::default();
+    Ok(RiftMcp::build_settled(root, limits).await?)
+}
+
+#[cfg(unix)]
+fn write_spelled_workspace(
+    (root, beside): (&std::path::Path, &std::path::Path),
+    language: &str,
+    files: &[(&str, &str)],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let script = beside.join("engine.py");
     std::fs::write(&script, include_str!("../../tests/spelling_fixture.py"))?;
     let requests = beside.join("requests");
@@ -681,8 +692,7 @@ async fn spelled_workspace(
     for (name, text) in files {
         std::fs::write(root.join(name), text)?;
     }
-    let limits = rift_index::WorkspaceIndexLimits::default();
-    Ok(RiftMcp::build_settled(root, limits).await?)
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1377,7 +1387,11 @@ async fn a_question_goes_on_where_the_one_before_was_cut_off()
     for is_cut_off in [false, true] {
         let (directory, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
         let root = directory.path().canonicalize()?;
-        let server = spelled_workspace((&root, beside.path()), "typescript", &files).await?;
+        write_spelled_workspace((&root, beside.path()), "typescript", &files)?;
+        // The workspace files stay fixed while the language server answers in parts.
+        let limits = rift_index::WorkspaceIndexLimits::default();
+        let server = RiftMcp::build_settled_unwatched(&root, limits).await?;
+        server.search_index_ready().await?;
         let published = Arc::clone(&server.published.read().await.current);
         let shape = crate::server::declared_fqdn(&published.reads, "Shape")?;
         let resolved = ResolvedWorkspace::current(published, std::time::Duration::ZERO);
@@ -1399,9 +1413,7 @@ async fn a_question_goes_on_where_the_one_before_was_cut_off()
             }
             assert_eq!(begun.files(), files.len() - 1);
             std::fs::write(&refused, "no such file")?;
-            // The refusal says that the same question goes on, once the text index is written.
-            let output = crate::output::OutputPolicy::All;
-            server.read_map("rift://map", output).await?;
+            // The refusal says that the same question goes on.
             let budget = start.elapsed();
             let late = RequestDeadline {
                 at: start + budget,

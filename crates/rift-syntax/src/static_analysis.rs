@@ -1338,7 +1338,7 @@ pub struct StaticFactsParts {
 }
 
 crate::extract::row_lists! {
-    StaticFactsParts {
+    fit StaticFactsParts {
         jvm_arguments,
         jvm_methods,
         commonjs_writes,
@@ -1585,23 +1585,9 @@ impl PythonReturn {
 }
 
 impl StaticFacts {
-    /// Keep just the occupied rows of the large syntax tables.
+    /// Keep only occupied rows when the syntax tree is released.
     pub(crate) fn fit_rows(&mut self) {
-        use crate::document::fit_rows;
-        let parts = &mut self.0;
-        fit_rows(&mut parts.references);
-        fit_rows(&mut parts.members);
-        fit_rows(&mut parts.calls);
-        fit_rows(&mut parts.bindings);
-        fit_rows(&mut parts.rust_uses);
-        fit_rows(&mut parts.rust_value_reads);
-        fit_rows(&mut parts.rust_local_values);
-        fit_rows(&mut parts.rust_field_sites);
-        fit_rows(&mut parts.parameters);
-        fit_rows(&mut parts.assignments);
-        fit_rows(&mut parts.declared_types);
-        fit_rows(&mut parts.function_scopes);
-        fit_rows(&mut parts.object_members);
+        self.0.fit_rows();
     }
 
     /// Whether captured ECMAScript syntax requires module interpretation without an explicit mode.
@@ -1899,8 +1885,9 @@ impl StaticFacts {
         limits: SyntaxLimits,
         parts: StaticFactsParts,
     ) -> Result<Self, RiftError> {
-        let facts = Self(parts, std::sync::OnceLock::new());
+        let mut facts = Self(parts, std::sync::OnceLock::new());
         facts.validate(source, limits)?;
+        facts.fit_rows();
         Ok(facts)
     }
 
@@ -4707,6 +4694,19 @@ mod javascript_member_tests {
         let mut oversized = parts(receiver, None);
         oversized.members.push(oversized.members[0]);
         assert!(StaticFacts::from_parts(source, limits, oversized).is_err());
+    }
+
+    #[test]
+    fn restored_tables_keep_only_occupied_rows() {
+        let mut parts = StaticFactsParts::default();
+        parts.valueless_fields.reserve(256);
+        let name = ByteRange { start: 12, end: 17 };
+        parts.valueless_fields.push(name);
+        let restored =
+            StaticFacts::from_parts("class Box { store; }", SyntaxLimits::default(), parts)
+                .expect("field");
+        assert_eq!(restored.valueless_fields(), &[name]);
+        assert_eq!(restored.0.valueless_fields.capacity(), 1);
     }
 
     #[test]

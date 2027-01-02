@@ -146,8 +146,8 @@ pub struct SymbolEdges {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = crate::symbol_read::SYMBOL_CLOSEST_MAX))]
     pub closest: Option<Vec<SymbolAddress>>,
-    /// The standard library the address belongs to, when Rift does not read that library and
-    /// the project does not use the symbol. Whether the symbol exists is then not known.
+    /// The package or standard library the address belongs to, when Rift cannot read its
+    /// declaration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<crate::symbol_read::SymbolLibrary>,
     /// What keeps Rift from checking whether the symbol exists: the file or folder the address

@@ -285,7 +285,7 @@ fn served_edges(
     Ok(())
 }
 
-fn source_owner(source: &SourceAddress) -> Result<SymbolNamespace, RiftError> {
+pub(super) fn source_owner(source: &SourceAddress) -> Result<SymbolNamespace, RiftError> {
     match source.namespace() {
         SourceNamespace::Stdlib => Ok(SymbolNamespace::Runtime {
             runtime: source.selector("runtime").ok_or_else(invalid)?.to_owned(),

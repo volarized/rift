@@ -282,9 +282,16 @@ pub struct PortableSymbolFacts {
     class: Arc<SymbolClass>,
     container: Option<ContributionReference>,
     material: Arc<PortableMaterial>,
+    text: Option<Arc<DeclarationText>>,
+    document_local: bool,
+}
+
+/// Most declarations have neither a signature nor a comment. Keep the two
+/// shared slices together only for declarations that supply either one.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct DeclarationText {
     signatures: Arc<[Signature]>,
     documentation: Arc<[Documentation]>,
-    document_local: bool,
 }
 
 /// Portable values retained unchanged when an admitted declaration enters a new revision.
@@ -331,8 +338,7 @@ impl PortableSymbolFacts {
                 name: name.into_boxed_str(),
                 visibility: None,
             }),
-            signatures: Arc::from([]),
-            documentation: Arc::from([]),
+            text: None,
             document_local: false,
         }
     }
@@ -375,15 +381,18 @@ impl PortableSymbolFacts {
 
     /// Sets callable signatures.
     #[must_use]
-    pub fn signatures(mut self, signatures: Vec<Signature>) -> Self {
-        self.signatures = Arc::from(signatures);
-        self
+    pub fn signatures(self, signatures: Vec<Signature>) -> Self {
+        self.with_shared_signatures(signatures.into())
     }
 
     /// Sets shared callable signatures.
     #[must_use]
     pub fn with_shared_signatures(mut self, signatures: Arc<[Signature]>) -> Self {
-        self.signatures = signatures;
+        if signatures.is_empty() && self.documentation_blocks().is_empty() {
+            self.text = None;
+        } else {
+            Arc::make_mut(self.text.get_or_insert_default()).signatures = signatures;
+        }
         self
     }
 
@@ -396,15 +405,18 @@ impl PortableSymbolFacts {
 
     /// Sets documentation blocks.
     #[must_use]
-    pub fn documentation(mut self, documentation: Vec<Documentation>) -> Self {
-        self.documentation = Arc::from(documentation);
-        self
+    pub fn documentation(self, documentation: Vec<Documentation>) -> Self {
+        self.with_shared_documentation(documentation.into())
     }
 
     /// Sets shared documentation blocks.
     #[must_use]
     pub fn with_shared_documentation(mut self, documentation: Arc<[Documentation]>) -> Self {
-        self.documentation = documentation;
+        if documentation.is_empty() && self.signatures_slice().is_empty() {
+            self.text = None;
+        } else {
+            Arc::make_mut(self.text.get_or_insert_default()).documentation = documentation;
+        }
         self
     }
 
@@ -475,13 +487,13 @@ impl PortableSymbolFacts {
     /// Returns callable signatures.
     #[must_use]
     pub fn signatures_slice(&self) -> &[Signature] {
-        &self.signatures
+        self.text.as_ref().map_or(&[], |text| &text.signatures)
     }
 
     /// Returns documentation blocks.
     #[must_use]
     pub fn documentation_blocks(&self) -> &[Documentation] {
-        &self.documentation
+        self.text.as_ref().map_or(&[], |text| &text.documentation)
     }
 
     /// Returns document-local classification.
@@ -1141,8 +1153,8 @@ fn validate_portable_facts(facts: &PortableSymbolFacts) -> Result<(), RiftError>
         facts.class.kinds.len(),
         facts.class.modifiers.len(),
         facts.class.types.len(),
-        facts.signatures.len(),
-        facts.documentation.len(),
+        facts.signatures_slice().len(),
+        facts.documentation_blocks().len(),
     ];
     if counts
         .into_iter()
@@ -1377,6 +1389,23 @@ mod tests {
         )
         .build()
         .expect("contribution")
+    }
+
+    #[test]
+    fn declaration_text_is_shared_and_charged_once() {
+        use get_size2::{GetSize as _, StandardTracker};
+        let plain = facts();
+        assert!(size_of::<PortableSymbolFacts>() <= size_of::<[usize; 8]>());
+        let documented = plain.clone().documentation(vec![super::Documentation {
+            format: super::DocumentationFormat::Plain,
+            text: "A beacon".to_owned(),
+        }]);
+        let (held, tracker) = documented.get_heap_size_with_tracker(StandardTracker::new());
+        assert!(held > plain.get_heap_size());
+        let copy = documented.clone();
+        assert_eq!(copy.get_heap_size_with_tracker(tracker).0, 0);
+        assert_eq!(copy.documentation(Vec::new()), plain);
+        assert_eq!(documented.documentation_blocks()[0].text, "A beacon");
     }
 
     #[test]

@@ -745,6 +745,29 @@ mod tests {
     }
 
     #[test]
+    fn projection_and_fusion_share_the_document_key() {
+        use get_size2::{GetSize, StandardTracker};
+
+        let key = identity("function").scoped(&["project", "src/lib.rs"]);
+        let input = RankingInput::new(
+            RankingInputKind::Lexical,
+            vec![RankedIdentity::new(
+                key.clone(),
+                FieldSet::of(SearchableField::Name),
+            )],
+        );
+        let projected = RankedCandidates::input(&input, QueryPhase::Broad);
+        let fused = fuse(&[input], weights(), QueryPhase::Broad);
+        let (bytes, mut seen) = key.get_heap_size_with_tracker(StandardTracker::new());
+        for rows in [&projected, &fused] {
+            let item = rows.candidates()[0].ranked_identity();
+            assert_eq!(item.identity(), &key);
+            assert_eq!(item.identity().get_heap_size_with_tracker(&mut seen).0, 0);
+        }
+        assert_eq!(bytes, key.as_str().len() + 2 * size_of::<usize>());
+    }
+
+    #[test]
     fn candidate_input_keeps_order_and_match_evidence_until_combined_fusion() {
         let matched = crate::identifier_match("alpha", "alpha", "alpha")
             .expect("original identifier spelling matches");

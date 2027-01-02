@@ -187,6 +187,16 @@ fn declaration_projection_references_one_object() {
 }
 
 #[test]
+fn the_candidate_schema_names_packages_as_well_as_standard_libraries() {
+    let schema =
+        serde_json::to_value(schemars::schema_for!(SymbolCandidatesResult)).expect("schema");
+    let description = schema["properties"]["library"]["description"]
+        .as_str()
+        .expect("library description");
+    assert!(description.contains("package"), "{description}");
+}
+
+#[test]
 fn candidate_answers_keep_empty_selection_and_validate_page_bounds() {
     let request: SymbolCandidatesParams =
         serde_json::from_value(json!({"fqdn": "rift://symbol/rust/app/parser#parse"}))

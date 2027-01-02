@@ -569,12 +569,8 @@ impl RiftMcp {
         let pages = PagesReport::default();
         let work = async {
             let published = self.prepared("sync index").await?;
-            let mut admission = Admission {
-                ticket,
-                cancellation: cancellation.clone(),
-                held: None,
-            };
-            admission.held = Some(admission.admit().await?);
+            // Stay queued until the first collection turn, before reporting any progress.
+            let first = ticket.turn(&cancellation).await.ok_or_else(stopped)?;
             // The file may have changed while this sync waited behind another worktree.
             let root = self.root.clone();
             self.lanes
@@ -600,7 +596,7 @@ impl RiftMcp {
                     ((mode, max_revisions), HistoryFillWait::DEFAULT_BUDGET),
                     Some(&*self.published),
                     (&pages, progress),
-                    Some(&mut admission),
+                    Some((ticket, first)),
                 ),
                 history
             );
@@ -857,7 +853,7 @@ async fn write_publication(
     ((mode, max_revisions), history_wait): ((SyncMode, Option<u64>), Duration),
     current: Option<&RwLock<IndexState>>,
     (pages, progress): (&PagesReport, &(impl Fn(IndexProgress) + Sync)),
-    mut admission: Option<&mut Admission<'_>>,
+    admission: Option<(&CollectionBuild, CollectionTurn)>,
 ) -> Result<(Arc<PublishedWorkspace>, Vec<SyncWarning>), RiftError> {
     let content_cache = lanes.content_cache();
     let commits_max = max_revisions.map_or_else(
@@ -872,31 +868,37 @@ async fn write_publication(
     let seed_cache = content_cache.clone();
     let seed_reads = Arc::clone(&published.reads);
     let seed_visibility = visibility.clone();
-    let fill_visibility = visibility.clone();
-    let fill_policy = derivation.clone();
+    let fill_selection = (visibility.clone(), derivation.clone());
     let syntax_policy = derivation.clone();
     let seed_files = Arc::clone(files);
-    let turn = match admission.as_deref_mut() {
-        Some(admission) => Some(admission.admit().await?),
-        None => None,
-    };
+    let (ticket, mut first) = admission.unzip();
+    let mut before = || collection_batch(ticket, first.take(), &cancellation, lane);
     lanes
         .collection
-        .run_with_cancellation(
+        .run_steps(
             "seed repository generations",
             cancellation.clone(),
-            move |token| {
-                seed_reads.seed_repository_generations(
-                    &seed_visibility,
-                    commits_max,
-                    &derivation,
-                    &seed_cache,
-                    (&seed_files, &|| token.is_cancelled()),
-                )
+            &mut before,
+            move |token, _, capacity| async move {
+                let index = seed_reads.workspace_index();
+                let step = rift_index::WriteStep::Generations;
+                if let Some(view) = seed_cache.repository_view(index.namespace(), &derivation)? {
+                    let view = view
+                        .with_capacity(capacity)
+                        .with_files(Arc::clone(&seed_files), step);
+                    std::future::poll_fn(index.seed_steps(
+                        &seed_visibility,
+                        commits_max,
+                        &view,
+                        || token.is_cancelled(),
+                    ))
+                    .await?;
+                }
+                seed_files.grow(step, 0);
+                Ok(())
             },
         )
         .await?;
-    drop(turn);
     let write = match mode {
         SyncMode::Initial => LexicalWrite::Whole,
         SyncMode::Full => LexicalWrite::Refresh,
@@ -909,8 +911,7 @@ async fn write_publication(
         None => return Err(stopped()),
     };
     pages.report(&published, progress);
-    let revision = published.reads.tree_revision().to_owned();
-    wait_for_publication(lane, &revision).await?;
+    wait_for_publication(lane, published.reads.tree_revision()).await?;
     // A lane that ended while the write waited answers it settled without committing it.
     if cancellation.is_cancelled() {
         return Err(stopped());
@@ -919,68 +920,54 @@ async fn write_publication(
     let reads = Arc::clone(&published.reads);
     let unit_bytes_max =
         crate::validation::LexicalLaneBounds::of(index.lexical_limits()).unit_bytes_max;
-    let fill_cache = content_cache.clone();
+    let fill = (fill_selection, unit_bytes_max, content_cache.clone());
     let syntax_files = Arc::clone(files);
-    let turn = match admission {
-        Some(admission) => Some(admission.admit().await?),
-        None => None,
-    };
     lanes
         .collection
-        .run_with_cancellation(
+        .run_steps(
             "write repository syntax facts",
             cancellation.clone(),
-            move |token| {
+            before,
+            move |token, _, capacity| async move {
                 content_cache.flush_repository()?;
-                reads.seed_repository_syntax(
-                    &visibility,
-                    (commits_max, &syntax_policy),
-                    &content_cache,
-                    (&syntax_files, &|| token.is_cancelled()),
-                )
+                reads
+                    .workspace_index()
+                    .syntax_in_turns(
+                        &visibility,
+                        (commits_max, &syntax_policy),
+                        &content_cache,
+                        (&syntax_files, &|| token.is_cancelled()),
+                        Some(&capacity),
+                    )
+                    .await
             },
         )
         .await?;
-    drop(turn);
     files.finish();
     let (done, total) = files.read();
     progress(IndexProgress::Files { done, total });
     progress(IndexProgress::SourceIndexed);
-    let warnings = fill_history(
-        &published.reads,
-        lanes,
-        ((fill_visibility, fill_policy), unit_bytes_max, fill_cache),
-        (history_wait, progress),
-        &cancellation,
-    )
-    .await;
+    let wait = (history_wait, progress);
+    let warnings = fill_history(lane, &published.reads, lanes, fill, wait, &cancellation).await;
     if cancellation.is_cancelled() {
         return Err(stopped());
     }
     Ok((published, warnings))
 }
 
-/// A served sync's turns of the collection lane: its ticket asks for each, and the first
-/// one is taken before the sync reports its first step, so the sync is queued until then.
-struct Admission<'ticket> {
-    ticket: &'ticket CollectionBuild,
-    cancellation: CancellationToken,
-    /// The turn taken ahead for the next collection run.
-    held: Option<CollectionTurn>,
-}
-
-impl Admission<'_> {
-    /// Takes the next turn for this sync, or the one already taken, and answers it for the
-    /// collection run it covers.
-    async fn admit(&mut self) -> Result<CollectionTurn, RiftError> {
-        if let Some(turn) = self.held.take() {
-            return Ok(turn);
-        }
-        self.ticket
-            .turn(&self.cancellation)
-            .await
-            .ok_or_else(stopped)
-    }
+/// A served sync brings its first turn and asks for a fresh one between batches.
+async fn collection_batch(
+    ticket: Option<&CollectionBuild>,
+    first: Option<CollectionTurn>,
+    cancellation: &CancellationToken,
+    lane: &LexicalLane,
+) -> Result<Option<CollectionTurn>, RiftError> {
+    let turn = match (ticket, first) {
+        (Some(ticket), None) => Some(ticket.turn(cancellation).await.ok_or_else(stopped)?),
+        (_, held) => held,
+    };
+    lane.edits_first().await;
+    Ok(turn)
 }
 
 /// Fills search rows for file versions of retained commits the served tree no longer
@@ -989,6 +976,7 @@ impl Admission<'_> {
 /// warning, and the next sync reads the versions again. A failed batch names its paths.
 /// A pass that stopped before it ended names none.
 async fn fill_history(
+    lane: &LexicalLane,
     reads: &Arc<rift_server::ReadService>,
     lanes: &WorkerLanes,
     ((visibility, policy), unit_bytes_max, cache): (
@@ -1003,26 +991,29 @@ async fn fill_history(
     let cancellation = cancellation.child_token();
     let _cancel = cancellation.clone().drop_guard();
     let (notice, mut waiting) = tokio::sync::mpsc::unbounded_channel();
-    let fill = lanes.collection.run_on_blocking_thread(
+    let fill = lanes.collection.run_steps(
         "fill repository history rows",
         cancellation,
-        move |token, workers| {
-            reads.fill_commit_history_with_wait(
-                (&visibility, &policy),
-                (unit_bytes_max, Some(workers)),
-                &cache,
-                HistoryFillWait {
-                    budget,
-                    waiting: &|active| {
+        || async {
+            lane.edits_first().await;
+            Ok(None)
+        },
+        move |token, _, capacity| async move {
+            reads
+                .fill_commit_history_with_wait(
+                    (&visibility, &policy),
+                    (unit_bytes_max, capacity),
+                    &cache,
+                    (budget, |active| {
                         let _ = notice.send(if active {
                             IndexProgress::WaitingForIndexWriter
                         } else {
                             IndexProgress::IndexWriterWaitEnded
                         });
-                    },
-                },
-                &|| token.is_cancelled(),
-            )
+                    }),
+                    &|| token.is_cancelled(),
+                )
+                .await
         },
     );
     let (fill, ()) = tokio::join!(fill, async {

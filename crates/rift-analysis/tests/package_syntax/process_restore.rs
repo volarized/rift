@@ -119,31 +119,33 @@ impl CapturedSymbol {
             qualified_name: self.qualified_name,
             declaration_ordinal: self.declaration_ordinal,
             container: self.container,
-            kind: names
-                .symbol_kind(&self.kind)
-                .expect("recorded provider kind"),
-            syntax_element_kind: self.syntax_element_kind.map(|kind| {
-                names
-                    .syntax_element_kind(&kind)
-                    .expect("recorded syntax element kind")
-            }),
-            kinds: self.kinds,
-            visibility: self.visibility,
             range: restored_range(self.range),
             item_range: restored_range(self.item_range),
             name_range: self.name_range.map(restored_range),
             body_range: self.body_range.map(restored_range),
-            signatures: self.signatures.into(),
-            documentation: self.documentation.into(),
-            documentation_ranges: self
-                .documentation_ranges
-                .into_iter()
-                .map(restored_range)
-                .collect(),
-            module_path: self.module_path.map(CapturedModulePath::restore),
-            python_overload: None,
-            rust_structural_impl: self.rust_structural_impl,
-            ecmascript_implicit_export: self.ecmascript_implicit_export,
+            attributes: std::sync::Arc::new(rift_syntax::SyntaxAttributes {
+                kind: names
+                    .symbol_kind(&self.kind)
+                    .expect("recorded provider kind"),
+                syntax_element_kind: self.syntax_element_kind.map(|kind| {
+                    names
+                        .syntax_element_kind(&kind)
+                        .expect("recorded syntax element kind")
+                }),
+                kinds: self.kinds,
+                visibility: self.visibility,
+                signatures: self.signatures.into(),
+                documentation: self.documentation.into(),
+                documentation_ranges: self
+                    .documentation_ranges
+                    .into_iter()
+                    .map(restored_range)
+                    .collect(),
+                module_path: self.module_path.map(CapturedModulePath::restore),
+                python_overload: None,
+                rust_structural_impl: self.rust_structural_impl,
+                ecmascript_implicit_export: self.ecmascript_implicit_export,
+            }),
         }
     }
 }

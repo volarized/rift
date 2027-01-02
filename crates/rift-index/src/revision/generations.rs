@@ -11,8 +11,8 @@ use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
 
 use super::{RevisionPaths, directory_depth};
 use crate::repository_generation::{
-    BusyWait, GenerationChange, GenerationFile, GenerationHead, LOCK_WAIT_MAX, RepositoryView,
-    StoredFile,
+    BusyWait, GenerationChange, GenerationFile, GenerationHead, LOCK_WAIT_MAX, PendingSave,
+    RepositoryView, StoredFile, compute, next_turn,
 };
 use crate::workspace::{CommittedFile, WorkspaceIndex};
 
@@ -27,6 +27,8 @@ fn committed_key(file: &TreeFile, length: u64) -> FileKey {
         },
     )
 }
+
+type CommitChanges = BTreeMap<ProjectPath, Option<(String, bool, FileKey)>>;
 
 impl WorkspaceIndex {
     /// Imports the newest `commits_max` first-parent commits of the default branch, oldest
@@ -44,15 +46,62 @@ impl WorkspaceIndex {
         view: &RepositoryView,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<GenerationHead>, RiftError> {
+        crate::repository_generation::complete(self.seed_in_turns(
+            visibility,
+            commits_max,
+            view,
+            cancelled,
+            &mut || Ok(false),
+        ))
+    }
+
+    /// One blocking step of the default branch import per call. The worker
+    /// driver chooses the next thread at each yield, including CPU work.
+    #[must_use = "call the step on the worker until the import finishes"]
+    pub fn seed_steps(
+        &self,
+        visibility: &SourceVisibility,
+        commits_max: usize,
+        view: &RepositoryView,
+        cancelled: impl Fn() -> bool,
+    ) -> impl FnMut(
+        &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Option<GenerationHead>, RiftError>> {
+        let mut job = Box::pin(async move {
+            self.seed_in_turns(visibility, commits_max, view, cancelled, &mut || Ok(false))
+                .await
+        });
+        move |context| job.as_mut().poll(context)
+    }
+
+    pub(crate) async fn seed_in_turns(
+        &self,
+        visibility: &SourceVisibility,
+        commits_max: usize,
+        view: &RepositoryView,
+        cancelled: impl Fn() -> bool,
+        between: &mut impl PendingSave,
+    ) -> Result<Option<GenerationHead>, RiftError> {
+        let cancelled = &cancelled;
         let view = &view.selecting(visibility);
-        let _seed = view.claim_commit_seed(cancelled)?;
-        let wait = BusyWait::new(cancelled);
-        let repository = Repository::open(self.root())?;
-        let Some(head) = repository.default_branch_head()? else {
+        let _seed = view.claim_seed(cancelled, between).await?;
+        next_turn(between).await?;
+        let capacity = view.capacity.as_ref();
+        let Some((window, paths)) = compute(capacity, || {
+            let repository = Repository::open(self.root())?;
+            let Some(head) = repository.default_branch_head()? else {
+                return Ok(None);
+            };
+            let window = repository.first_parent_window(&head, commits_max)?;
+            Ok(Some((
+                window,
+                RevisionPaths::build(self.root(), visibility)?,
+            )))
+        })
+        .await?
+        else {
             return Ok(None);
         };
-        let window = repository.first_parent_window(&head, commits_max)?;
-        let paths = RevisionPaths::build(self.root(), visibility)?;
         let mut prior: Option<(ResolvedRevision, GenerationHead)> = None;
         // The files and source bytes the generation of `prior` holds, once this pass counted
         // them.
@@ -60,6 +109,9 @@ impl WorkspaceIndex {
         let mut retained = BTreeSet::new();
         let newest = newest_position(view, &window)?;
         for (index, entry) in window.iter().enumerate().rev() {
+            if counted.is_some() {
+                next_turn(between).await?;
+            }
             check_cancelled(cancelled)?;
             let revision = entry.revision();
             let oid = revision.commit_id();
@@ -75,53 +127,17 @@ impl WorkspaceIndex {
                 (None, Some(parent)) => view.generation_size(parent)?,
                 (None, None) => (0usize, 0usize),
             };
-            let differing = repository.changed_blobs(
-                prior.as_ref().map(|(revision, _)| revision),
-                revision,
-                &|path| paths.includes(path),
-            )?;
-            // The replaced files leave the count before any new one enters it, so no order of
-            // the paths passes a bound the commit keeps.
-            let mut replaced = BTreeMap::<ProjectPath, StoredFile>::new();
-            for blob in differing.blobs() {
-                check_cancelled(cancelled)?;
-                // A name that is no project path is one no generation holds.
-                let (Some(parent), Ok(path)) = (parent, ProjectPath::new(blob.path().to_owned()))
-                else {
-                    continue;
-                };
-                if let Some(file) = view.file(parent, &path)? {
-                    admitted.0 = admitted.0.saturating_sub(1);
-                    admitted.1 = admitted.1.saturating_sub(file.source.len());
-                    replaced.insert(path, file);
-                }
-            }
-            let mut changes = BTreeMap::<ProjectPath, Option<(String, bool, FileKey)>>::new();
-            for blob in differing.blobs() {
-                check_cancelled(cancelled)?;
-                let Some(file) = blob.new_blob() else {
-                    continue;
-                };
-                let path = ProjectPath::new(blob.path().to_owned()).map_err(|error| {
-                    errors::index::workspace_invalid_path()
-                        .path(Path::new(blob.path()))
-                        .cause(error)
-                        .error()
-                })?;
-                let old = replaced.get(&path);
-                if let Some(text) =
-                    self.generation_source(&repository, blob.old_blob(), file, old)?
-                {
-                    admitted.0 = admitted.0.saturating_add(1);
-                    admitted.1 = admitted.1.saturating_add(text.len());
-                    self.admit_generation(Path::new(path.as_str()), admitted)?;
-                    let file_key = committed_key(file, repository.blob_length(file)?);
-                    changes.insert(path, Some((text, file.executable(), file_key)));
-                }
-            }
-            for path in replaced.into_keys() {
-                changes.entry(path).or_insert(None);
-            }
+            let changes = compute(capacity, || {
+                self.commit_changes(
+                    view,
+                    prior.as_ref(),
+                    revision,
+                    &paths,
+                    &mut admitted,
+                    cancelled,
+                )
+            })
+            .await?;
             let delta = changes
                 .iter()
                 .map(|(path, file)| GenerationChange {
@@ -133,13 +149,73 @@ impl WorkspaceIndex {
                 .collect::<Vec<_>>();
             check_cancelled(cancelled)?;
             let position = newest.saturating_sub(i64::try_from(index).unwrap_or(i64::MAX));
+            let wait = BusyWait::new(cancelled);
             let next = view.publish_commit_at_with_wait(&oid, parent, position, &delta, &wait)?;
             prior = Some((revision.clone(), next));
             counted = Some(admitted);
         }
+        next_turn(between).await?;
         check_cancelled(cancelled)?;
-        view.retain_commits_with_wait(&retained, &wait)?;
+        view.retain_commits_with_wait(&retained, &BusyWait::new(cancelled))?;
         Ok(prior.map(|(_, generation)| generation))
+    }
+
+    fn commit_changes(
+        &self,
+        view: &RepositoryView,
+        prior: Option<&(ResolvedRevision, GenerationHead)>,
+        revision: &ResolvedRevision,
+        paths: &RevisionPaths,
+        admitted: &mut (usize, usize),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<CommitChanges, RiftError> {
+        let repository = Repository::open(self.root())?;
+        let parent = prior.map(|(_, head)| head.id);
+        let differing =
+            repository.changed_blobs(prior.map(|(revision, _)| revision), revision, &|path| {
+                paths.includes(path)
+            })?;
+        // The replaced files leave the count before any new one enters it, so no order of
+        // the paths passes a bound the commit keeps.
+        let mut replaced = BTreeMap::<ProjectPath, StoredFile>::new();
+        for blob in differing.blobs() {
+            check_cancelled(cancelled)?;
+            // A name that is no project path is one no generation holds.
+            let (Some(parent), Ok(path)) = (parent, ProjectPath::new(blob.path().to_owned()))
+            else {
+                continue;
+            };
+            if let Some(file) = view.file(parent, &path)? {
+                admitted.0 = admitted.0.saturating_sub(1);
+                admitted.1 = admitted.1.saturating_sub(file.source.len());
+                replaced.insert(path, file);
+            }
+        }
+        let mut changes = CommitChanges::new();
+        for blob in differing.blobs() {
+            check_cancelled(cancelled)?;
+            let Some(file) = blob.new_blob() else {
+                continue;
+            };
+            let path = ProjectPath::new(blob.path().to_owned()).map_err(|error| {
+                errors::index::workspace_invalid_path()
+                    .path(Path::new(blob.path()))
+                    .cause(error)
+                    .error()
+            })?;
+            let old = replaced.get(&path);
+            if let Some(text) = self.generation_source(&repository, blob.old_blob(), file, old)? {
+                admitted.0 = admitted.0.saturating_add(1);
+                admitted.1 = admitted.1.saturating_add(text.len());
+                self.admit_generation(Path::new(path.as_str()), *admitted)?;
+                let file_key = committed_key(file, repository.blob_length(file)?);
+                changes.insert(path, Some((text, file.executable(), file_key)));
+            }
+        }
+        for path in replaced.into_keys() {
+            changes.entry(path).or_insert(None);
+        }
+        Ok(changes)
     }
 
     /// Derives lexical rows for file versions that hold none, of the commits retained with
@@ -186,8 +262,29 @@ impl WorkspaceIndex {
         wait: HistoryFillWait<'_>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<HistoryFill, RiftError> {
+        crate::repository_generation::complete(self.history_in_turns(
+            visibility,
+            view,
+            (unit_bytes_max, pool),
+            (wait.budget, wait.waiting),
+            cancelled,
+        ))
+    }
+
+    /// Fills one batch of retained versions per worker turn.
+    ///
+    /// # Errors
+    /// As [`Self::fill_commit_history`].
+    pub async fn history_in_turns(
+        &self,
+        visibility: &SourceVisibility,
+        view: &RepositoryView,
+        (unit_bytes_max, pool): (usize, Option<&rayon::ThreadPool>),
+        (budget, waiting): (Duration, impl Fn(bool)),
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<HistoryFill, RiftError> {
         let view = &view.selecting(visibility);
-        let wait = BusyWait::for_history(wait.budget, cancelled, wait.waiting);
+        let mut remaining = Some(budget);
         let mut fill = HistoryFill::default();
         let Some(served) = view.head()? else {
             return Ok(fill);
@@ -223,16 +320,21 @@ impl WorkspaceIndex {
             let mut filled = 0;
             for paths in batches {
                 check_cancelled(cancelled)?;
-                if wait.exhausted() {
+                let Some(left) = remaining else {
                     fill.unfilled.extend(paths);
                     continue;
-                }
-                let written = self
-                    .history_rows(view, generation, &paths, (unit_bytes_max, pool), cancelled)
-                    .and_then(|rows| {
-                        check_cancelled(cancelled)?;
-                        view.fill_history_with_wait(generation, &rows, &wait)
-                    });
+                };
+                tokio::task::yield_now().await;
+                let gaps = view.history_gaps(generation, &paths);
+                let rows = compute(view.capacity.as_ref(), || {
+                    self.history_rows(&gaps?, (unit_bytes_max, pool), cancelled)
+                })
+                .await;
+                let wait = BusyWait::for_history(left, cancelled, &waiting);
+                let written = rows.and_then(|rows| {
+                    check_cancelled(cancelled)?;
+                    view.fill_history_with_wait(generation, &rows, &wait)
+                });
                 match written {
                     Ok(count) => filled += count,
                     Err(error) => {
@@ -249,6 +351,7 @@ impl WorkspaceIndex {
                         fill.unfilled.extend(paths);
                     }
                 }
+                remaining = wait.remaining();
             }
             fill.commits += usize::from(filled > 0);
             fill.paths += filled;
@@ -260,13 +363,10 @@ impl WorkspaceIndex {
     /// document takes an empty projection, so it is not derived again.
     fn history_rows(
         &self,
-        view: &RepositoryView,
-        generation: i64,
-        paths: &[String],
+        gaps: &[crate::repository_generation::HistoryGap],
         (unit_bytes_max, pool): (usize, Option<&rayon::ThreadPool>),
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
-        let gaps = view.history_gaps(generation, paths)?;
         let committed = gaps
             .iter()
             .map(|gap| CommittedFile {
@@ -281,7 +381,7 @@ impl WorkspaceIndex {
             Some(pool) => pool.install(derive),
             None => derive(),
         }?;
-        for gap in &gaps {
+        for gap in gaps {
             if !rows.contains_key(&gap.path) {
                 rows.insert(
                     gap.path.clone(),
@@ -1027,24 +1127,29 @@ mod tests {
         let previous = repo.resolve("HEAD")?.commit_id();
         index.seed_repository_generations(&visibility, 1, &peer, &|| false)?;
         let active = Cell::new(Some(main.claim_commit_seed(&|| false)?));
-        let polls = Cell::new(0);
-        let cancelled = peer
-            .claim_commit_seed(&|| {
-                polls.set(polls.get() + 1);
-                polls.get() > 1
-            })
+        let blocked = Cell::new(false);
+        let cancelled =
+            crate::repository_generation::complete(peer.claim_seed(|| blocked.get(), &mut || {
+                blocked.set(true);
+                Ok(false)
+            }))
             .expect_err("cancellation while another checkout owns the seed");
         assert_eq!(cancelled.slug(), errors::index::workspace_cancelled::SLUG);
-        polls.set(0);
-        let selected = index.seed_repository_generations(&visibility, 1, &peer, &|| {
-            polls.set(polls.get() + 1);
-            if polls.get() == 2 {
-                std::fs::write(root.join("second.rs"), "fn second() {}").expect("fixture");
-                commit_all(&root, "second");
-                drop(active.take());
-            }
-            false
-        })?;
+        let selected = crate::repository_generation::complete(index.seed_in_turns(
+            &visibility,
+            1,
+            &peer,
+            || false,
+            &mut || {
+                // Release only after try_lock returned WouldBlock.
+                if let Some(lock) = active.take() {
+                    std::fs::write(root.join("second.rs"), "fn second() {}").expect("fixture");
+                    commit_all(&root, "second");
+                    drop(lock);
+                }
+                Ok(false)
+            },
+        ))?;
         let current = repo.resolve("HEAD")?.commit_id();
         assert!(selected.is_some());
         assert_eq!(selected, peer.commit(&current)?);

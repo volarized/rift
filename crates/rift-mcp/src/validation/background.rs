@@ -1587,6 +1587,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_watch_gap_publishes_named_files_before_the_full_check() -> TestResult {
+        edit_beside_gap(false).await
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_pathless_gaps_keeps_the_edit_ahead_of_the_full_check() -> TestResult {
+        edit_beside_gap(true).await
+    }
+
+    async fn edit_beside_gap(pathless: bool) -> TestResult {
         let directory = pinned_workspace()?;
         let root = directory.path().canonicalize()?;
         let source = root.join("lib.rs");
@@ -1602,12 +1611,19 @@ mod tests {
         let roots = super::super::WatchRoots::resolve(&root)?;
         std::fs::write(root.join("missed.rs"), "pub fn missed() {}\n")?;
         std::fs::write(&source, "pub fn edited() {}\n")?;
-        let event = notify::Event::new(notify::EventKind::Other)
-            .add_path(root.clone())
-            .add_path(source)
-            .set_flag(notify::event::Flag::Rescan);
-        super::super::report_watch_outcome(&roots, &validation, Ok(event));
-        assert_eq!(validation.discovery_epoch(), 0, "a gap forced discovery");
+        let event = notify::Event::new(notify::EventKind::Other);
+        let gap = event.clone().set_flag(notify::event::Flag::Rescan);
+        if pathless {
+            for _ in 0..10_000 {
+                super::super::report_watch_outcome(&roots, &validation, Ok(gap.clone()));
+            }
+            assert_eq!(validation.observed_epoch(), 0);
+            super::super::report_watch_outcome(&roots, &validation, Ok(event.add_path(source)));
+        } else {
+            let named = gap.add_path(root.clone()).add_path(source);
+            super::super::report_watch_outcome(&roots, &validation, Ok(named));
+            assert_eq!(validation.discovery_epoch(), 0, "a gap forced discovery");
+        }
         let supervisor = tokio::spawn(super::super::run_index_supervisor(
             watcher,
             invalidations,

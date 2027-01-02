@@ -804,14 +804,17 @@ impl Moves {
             qualified_name,
             declaration_ordinal,
             container,
-            kind,
-            syntax_element_kind,
-            kinds,
-            visibility,
             range,
             item_range,
             name_range,
             body_range,
+            attributes,
+        } = old;
+        let crate::SyntaxAttributes {
+            kind,
+            syntax_element_kind,
+            kinds,
+            visibility,
             signatures,
             documentation,
             documentation_ranges: _,
@@ -819,7 +822,7 @@ impl Moves {
             python_overload,
             rust_structural_impl: _,
             ecmascript_implicit_export: _,
-        } = old;
+        } = attributes.as_ref();
         let placed = |old: Option<ByteRange>, new: Option<ByteRange>| match (old, new) {
             (Some(old), Some(new)) => self.placed(old, new),
             (None, None) => true,

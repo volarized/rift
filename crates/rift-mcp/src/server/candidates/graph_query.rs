@@ -363,9 +363,7 @@ impl RiftMcp {
         let ReleasedCandidates {
             owners: released,
             refusal,
-        } = self
-            .released_graph_candidates(resolved, addresses, params, deadline)
-            .await?;
+        } = Box::pin(self.released_graph_candidates(resolved, addresses, params, deadline)).await?;
         let reads = Arc::clone(&resolved.published.reads);
         let requested_revision = params
             .revision

@@ -48,6 +48,15 @@ pub struct WorkspaceRevision {
 }
 
 impl WorkspaceRevision {
+    /// A concurrent publisher can supply the revision a full rewrite actually kept.
+    pub(super) fn stored(value: &str) -> Option<Self> {
+        let (origin, serial) = value.split_once('.')?;
+        Some(Self {
+            origin: u64::from_str_radix(origin, 16).ok()?,
+            serial: serial.parse().ok()?,
+        })
+    }
+
     /// The serial this revision carries.
     #[must_use]
     pub const fn serial(&self) -> u64 {

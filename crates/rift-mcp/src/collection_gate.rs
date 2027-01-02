@@ -133,6 +133,12 @@ struct GateInner {
     rebuilds: AtomicUsize,
 }
 
+/// One edit may pass between two turns of a served sync.
+struct SyncTurns {
+    id: u64,
+    edit_passed: bool,
+}
+
 #[derive(Default)]
 struct GateState {
     next_build: u64,
@@ -160,7 +166,7 @@ struct GateState {
     edit_passed: bool,
     /// The sync that held a turn and has not ended. No other sync takes its first turn
     /// before then: each holds collection permits while it writes and fills history.
-    syncing: Option<u64>,
+    syncing: Option<SyncTurns>,
     /// Read lane runs waiting for a permit.
     read_waits: usize,
     /// Read lane runs that hold a permit and answer a request.
@@ -321,7 +327,7 @@ impl GateState {
     /// Whether `build` is a sync that waits for another one to end.
     fn behind_sync(&self, build: u64) -> bool {
         self.kind(build) == Some(BuildKind::Sync)
-            && self.syncing.is_some_and(|syncing| syncing != build)
+            && self.syncing.as_ref().is_some_and(|sync| sync.id != build)
     }
 
     /// The whole builds that wait for a turn, or keep the lane between two batches.
@@ -395,6 +401,27 @@ impl GateState {
             .filter(|build| !self.withheld(*build))
             .filter(|build| !whole_due || !self.is_rebuild(*build))
             .max_by_key(|build| self.rank(*build))?;
+        let best = match &self.syncing {
+            // A sync asks at the highest priority. Give a queued save a capture
+            // turn even when it cannot run beside the sync.
+            Some(sync) if sync.id == best && !sync.edit_passed && !whole_due => self
+                .waiting
+                .iter()
+                .copied()
+                .filter(|id| self.is_edit(*id) && !self.beside(*id) && !self.withheld(*id))
+                .filter(|id| self.owner.is_none() || self.between_batches(*id))
+                .max_by_key(|id| self.rank(*id))
+                .unwrap_or(best),
+            Some(sync)
+                if sync.edit_passed
+                    && self.is_edit(best)
+                    && self.waiting.contains(&sync.id)
+                    && !self.withheld(sync.id) =>
+            {
+                sync.id
+            }
+            _ => best,
+        };
         if self.held(best) {
             return None;
         }
@@ -431,6 +458,9 @@ impl GateState {
             let longer_waits = |build: &u64| self.is_rebuild(*build) && !self.is_edit(*build);
             self.edit_passed = is_edit && self.waiting.iter().any(longer_waits);
         }
+        if is_edit && let Some(sync) = &mut self.syncing {
+            sync.edit_passed = true;
+        }
         if beside {
             self.side = Some(id);
         } else {
@@ -445,7 +475,12 @@ impl GateState {
                     let whole_waits = self.whole_builds().next().is_some();
                     self.rebuild_passed = whole_waits;
                 }
-                Some(BuildKind::Sync) => self.syncing = Some(id),
+                Some(BuildKind::Sync) => {
+                    self.syncing = Some(SyncTurns {
+                        id,
+                        edit_passed: false,
+                    });
+                }
                 None => {}
             }
         }
@@ -1010,7 +1045,11 @@ impl Drop for CollectionBuild {
         if state.deriving == Some(self.id) {
             state.deriving = None;
         }
-        if state.syncing == Some(self.id) {
+        if state
+            .syncing
+            .as_ref()
+            .is_some_and(|sync| sync.id == self.id)
+        {
             state.syncing = None;
         }
         drop(state);
@@ -2041,6 +2080,30 @@ mod tests {
         drop(waiting);
         let _build = gate.build(root, CollectionPriority::Background);
         assert_eq!(gate.priorities(root), [CollectionPriority::Background]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_edit_captures_between_sync_batches_on_one_worker() -> TestResult {
+        let gate = CollectionGate::new(None).beside_with(1);
+        let cancellation = CancellationToken::new();
+        let root = Path::new("/work/example-project");
+        let sync = gate.sync(root);
+        let first = granted(std::pin::pin!(sync.turn(&cancellation))).await?;
+        let edit = gate.edit_turn(root, CollectionPriority::Main, &cancellation);
+        tokio::pin!(edit);
+        assert!(pending(&mut edit).await);
+        drop(first);
+        let second = sync.turn(&cancellation);
+        tokio::pin!(second);
+        assert!(pending(&mut second).await);
+        let saved = granted(edit).await?;
+        let later = gate.edit_turn(root, CollectionPriority::Asked, &cancellation);
+        tokio::pin!(later);
+        assert!(pending(&mut later).await);
+        drop(saved);
+        assert!(pending(&mut later).await);
+        let _second = granted(second).await?;
         Ok(())
     }
 

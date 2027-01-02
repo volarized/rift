@@ -78,35 +78,44 @@ impl GetSize for SyntaxSymbol {
         let (name, tracker) = self.name.get_heap_size_with_tracker(tracker);
         let (qualified, tracker) = self.qualified_name.get_heap_size_with_tracker(tracker);
         let (container, tracker) = self.container.get_heap_size_with_tracker(tracker);
-        let (kinds, tracker) = self.kinds.get_heap_size_with_tracker(tracker);
-        let (visibility, tracker) = self.visibility.get_heap_size_with_tracker(tracker);
-        let (signatures, tracker) =
-            rift_protocol::retained_arc_slice_material(&self.signatures, tracker);
-        let (documentation, tracker) =
-            rift_protocol::retained_arc_slice_material(&self.documentation, tracker);
-        let (ranges, tracker) = self
-            .documentation_ranges
-            .get_heap_size_with_tracker(tracker);
-        let (module, tracker) = self.module_path.get_heap_size_with_tracker(tracker);
-        let (overload, tracker) = self.python_overload.get_heap_size_with_tracker(tracker);
-        // Both retained Arc slices hold strong and weak counts. Repeated references
-        // can overcharge these headers, while their data is deduplicated by tracker.
-        let bytes = [
-            name,
-            qualified,
-            container,
-            kinds,
-            visibility,
-            signatures,
-            documentation,
-            ranges,
-            module,
-            overload,
-            4 * std::mem::size_of::<usize>(),
-        ]
-        .into_iter()
-        .fold(0usize, usize::saturating_add);
-        (bytes, tracker)
+        let (attributes, tracker) = rift_protocol::retained_arc_material(
+            &self.attributes,
+            tracker,
+            |attributes, tracker| {
+                let (kinds, tracker) = attributes.kinds.get_heap_size_with_tracker(tracker);
+                let (visibility, tracker) =
+                    attributes.visibility.get_heap_size_with_tracker(tracker);
+                let (signatures, tracker) =
+                    rift_protocol::retained_arc_slice_material(&attributes.signatures, tracker);
+                let (documentation, tracker) =
+                    rift_protocol::retained_arc_slice_material(&attributes.documentation, tracker);
+                let (ranges, tracker) = attributes
+                    .documentation_ranges
+                    .get_heap_size_with_tracker(tracker);
+                let (module, tracker) = attributes.module_path.get_heap_size_with_tracker(tracker);
+                let (overload, tracker) = attributes
+                    .python_overload
+                    .get_heap_size_with_tracker(tracker);
+                let bytes = [
+                    kinds,
+                    visibility,
+                    signatures,
+                    documentation,
+                    ranges,
+                    module,
+                    overload,
+                ]
+                .into_iter()
+                .fold(0usize, usize::saturating_add);
+                (bytes, tracker)
+            },
+        );
+        (
+            name.saturating_add(qualified)
+                .saturating_add(container)
+                .saturating_add(attributes),
+            tracker,
+        )
     }
 }
 

@@ -333,13 +333,12 @@ pub struct SymbolCandidate {
     pub sources: Vec<SymbolSource>,
 }
 
-/// The standard library a symbol address belongs to, when Rift does not read that library
-/// in the project.
+/// The package or standard library a symbol belongs to when Rift cannot read its declaration.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolLibrary {
-    /// The standard library entry of the dependency context, such as `rust`.
-    #[schemars(length(min = 1, max = 128))]
+    /// The package or standard library name, such as `anyhow` or `rust`.
+    #[schemars(length(min = 1, max = crate::dependencies::PACKAGE_NAME_CHARS_MAX))]
     pub name: String,
     /// The version the dependency context names, such as `1.98.0`, or its version
     /// requirement, such as `~1.98`. Absent when no file states it.
@@ -442,8 +441,11 @@ pub struct SymbolCandidatesResult {
     pub candidates: Vec<SymbolCandidate>,
     /// Source page and source total after source and full binding selection.
     pub pagination: Pagination,
-    /// The standard library the address belongs to when the project has no candidate and
-    /// Rift does not read that library, so it cannot check whether the symbol exists.
+    /// The project uses this address without a readable declaration. Only a local read
+    /// knows the uses of the project.
+    #[serde(skip)]
+    pub undeclared: bool,
+    /// The package or standard library a symbol belongs to when Rift cannot read its declaration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<SymbolLibrary>,
     /// What keeps Rift from checking whether the symbol exists: the file or folder the address
@@ -470,11 +472,13 @@ impl SymbolCandidatesResult {
             fqdn,
             candidates,
             pagination,
+            undeclared,
             library,
             unreadable,
             closest,
         } = self;
         fqdn == &request.fqdn
+            && (!undeclared || (pagination.total == 0 && closest.is_empty()))
             && (library.is_none() || candidates.is_empty())
             && (unreadable.is_none() || (candidates.is_empty() && library.is_none()))
             && (closest.is_empty()
@@ -546,6 +550,7 @@ impl SymbolCandidatesResult {
             fqdn: request.fqdn.clone(),
             candidates: page,
             pagination,
+            undeclared: false,
             library: None,
             unreadable: None,
             closest: Vec::new(),

@@ -278,6 +278,7 @@ impl SymbolCandidateCatalog {
             fqdn: request.fqdn.clone(),
             candidates: page,
             pagination,
+            undeclared: false,
             library: None,
             unreadable: None,
             closest: Vec::new(),

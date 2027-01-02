@@ -68,24 +68,26 @@ impl CapturedSymbol {
             qualified_name: self.qualified_name,
             declaration_ordinal: self.declaration_ordinal,
             container: self.container,
-            kind: names.symbol_kind(&self.kind).ok_or_else(invalid)?,
-            syntax_element_kind: self
-                .syntax_element_kind
-                .map(|name| names.syntax_element_kind(&name).ok_or_else(invalid))
-                .transpose()?,
-            kinds: self.kinds,
-            visibility: self.visibility,
             range: self.range,
             item_range: self.item_range,
             name_range: self.name_range,
             body_range: self.body_range,
-            signatures: self.signatures,
-            documentation: self.documentation,
-            documentation_ranges: self.documentation_ranges,
-            module_path: self.module_path,
-            python_overload: self.python_overload,
-            rust_structural_impl: self.rust_structural_impl,
-            ecmascript_implicit_export: self.ecmascript_implicit_export,
+            attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+                kind: names.symbol_kind(&self.kind).ok_or_else(invalid)?,
+                syntax_element_kind: self
+                    .syntax_element_kind
+                    .map(|name| names.syntax_element_kind(&name).ok_or_else(invalid))
+                    .transpose()?,
+                kinds: self.kinds,
+                visibility: self.visibility,
+                signatures: self.signatures,
+                documentation: self.documentation,
+                documentation_ranges: self.documentation_ranges,
+                module_path: self.module_path,
+                python_overload: self.python_overload,
+                rust_structural_impl: self.rust_structural_impl,
+                ecmascript_implicit_export: self.ecmascript_implicit_export,
+            }),
         })
     }
 }

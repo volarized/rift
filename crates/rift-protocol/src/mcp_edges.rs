@@ -303,8 +303,7 @@ pub struct SymbolEdgesResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = crate::symbol_read::SYMBOL_CLOSEST_MAX))]
     pub closest: Vec<SymbolAddress>,
-    /// The standard library of an address without a candidate, when Rift does not read that
-    /// library; the `edges` tool serves it.
+    /// The package or standard library of an address without a readable declaration.
     #[serde(skip)]
     pub library: Option<crate::symbol_read::SymbolLibrary>,
     /// What keeps Rift from checking whether an address without a candidate exists; the `edges`

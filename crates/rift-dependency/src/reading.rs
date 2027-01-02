@@ -52,6 +52,37 @@ enum Values {
     VersionFile(JvmDeclarations),
 }
 
+/// The version the nearest Cargo package selects when its lockfile pins several releases.
+pub(crate) fn cargo_pin<'a>(
+    readings: &'a InputReadings,
+    caller: &str,
+    name: &str,
+) -> Option<&'a str> {
+    let mut package = None;
+    let mut path = ProjectPath(caller.to_owned());
+    loop {
+        let beside = |file| {
+            readings
+                .get(&crate::manifest::file_beside(&path, file))
+                .map(|read| &read.0)
+        };
+        if package.is_none()
+            && let Some(Values::CargoManifest(manifest, _)) = beside(CARGO_MANIFEST_FILE_NAME)
+        {
+            package = Some(manifest.as_ref().ok()?.package_name()?);
+        }
+        if let Some(Values::CargoLock(lock)) = beside(CARGO_LOCK_FILE_NAME) {
+            let versions = lock.as_ref().ok()?.pins.get(package?)?.get(name)?;
+            return versions
+                .first()
+                .filter(|_| versions.len() == 1)
+                .map(String::as_str);
+        }
+        let parent = path.0.rfind('/')?;
+        path.0.truncate(parent);
+    }
+}
+
 impl InputReading {
     /// The reading of a path no file stands at. A JVM version file reads as an empty one, as
     /// its reader takes it.

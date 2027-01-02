@@ -81,7 +81,7 @@ impl RiftMcp {
     ) {
         let missing = answer.symbols.iter_mut();
         let missing = missing
-            .filter(|symbol| symbol.pagination.total == 0)
+            .filter(|symbol| symbol.pagination.total == 0 && symbol.unreadable.is_none())
             .collect::<Vec<_>>();
         if missing.is_empty() {
             return;
@@ -267,7 +267,7 @@ impl RiftMcp {
         let checks = EngineTargetReads::checks();
         self.lanes
             .read
-            .run("retained declarations", move || {
+            .run_while_awaited("retained declarations", move |ended| {
                 let accepted = capture
                     .configuration
                     .accepted_for_tool(crate::server::wire::ErrorPhase::Read)
@@ -320,10 +320,23 @@ impl RiftMcp {
                         fqdn: request.fqdn.clone(),
                         candidates,
                         pagination,
-                        closest: Vec::new(),
+                        undeclared: false,
                         library: None,
                         unreadable: None,
+                        closest: Vec::new(),
                     });
+                }
+                if params.context.is_package()
+                    && params.source.is_none()
+                    && params.binding.is_none()
+                {
+                    super::uses::explain(
+                        &capture.reads,
+                        &params,
+                        &mut symbols,
+                        &checked.claims(),
+                        &|| ended.is_cancelled(),
+                    )?;
                 }
                 Ok(SymbolCandidateReads {
                     context: None,

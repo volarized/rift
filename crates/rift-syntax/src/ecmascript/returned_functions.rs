@@ -131,27 +131,29 @@ fn returned_symbol(
         qualified_name: qualified,
         declaration_ordinal: 0,
         container: Some(owner.qualified_name.clone()),
-        kind: declaration.kind,
-        syntax_element_kind: Some(
-            if function.kind() == EcmaScriptNodeKind::GeneratorFunction.as_str() {
-                EcmaScriptNodeKind::GeneratorFunction.as_str()
-            } else {
-                EcmaScriptNodeKind::FunctionExpression.as_str()
-            },
-        ),
-        kinds: declaration.kinds,
-        visibility: None,
         range,
         item_range: range,
         name_range: Some(extract::byte_range(name)?),
         body_range,
-        signatures: Arc::from_iter(signature),
-        documentation: Arc::default(),
-        documentation_ranges: Vec::new(),
-        module_path: None,
-        python_overload: None,
-        rust_structural_impl: false,
-        ecmascript_implicit_export: false,
+        attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+            kind: declaration.kind,
+            syntax_element_kind: Some(
+                if function.kind() == EcmaScriptNodeKind::GeneratorFunction.as_str() {
+                    EcmaScriptNodeKind::GeneratorFunction.as_str()
+                } else {
+                    EcmaScriptNodeKind::FunctionExpression.as_str()
+                },
+            ),
+            kinds: declaration.kinds,
+            visibility: None,
+            signatures: Arc::from_iter(signature),
+            documentation: Arc::default(),
+            documentation_ranges: Vec::new(),
+            module_path: None,
+            python_overload: None,
+            rust_structural_impl: false,
+            ecmascript_implicit_export: false,
+        }),
     }))
 }
 

@@ -81,7 +81,7 @@ impl<'a> BusyWait<'a> {
         }
     }
 
-    pub(super) fn check_cancelled(&self) -> Result<(), RiftError> {
+    pub(crate) fn check_cancelled(&self) -> Result<(), RiftError> {
         if (self.cancelled)() {
             return rift_error::errors::index::workspace_cancelled().fail();
         }
@@ -96,8 +96,8 @@ impl<'a> BusyWait<'a> {
         }
     }
 
-    pub(crate) fn exhausted(&self) -> bool {
-        self.exhausted.get()
+    pub(crate) fn remaining(&self) -> Option<Duration> {
+        (!self.exhausted.get()).then(|| self.left.get())
     }
 
     /// Pauses before the next attempt. Answers `false` once the time is used up.

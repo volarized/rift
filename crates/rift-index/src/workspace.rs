@@ -1,3 +1,6 @@
+use crate::repository_generation::{
+    BusyWait, CheckoutHead, PendingSave, StagedGeneration, next_turn,
+};
 use rift_core::FileState;
 mod committed;
 mod denied_place;
@@ -4069,7 +4072,8 @@ struct LeftOutReads {
     rust_manifests: OnceLock<BTreeMap<ProjectPath, Option<usize>>>,
 }
 
-type Binding = (ProjectPath, usize);
+// Both directories and every declaration in a file share one path.
+type Binding = (Arc<ProjectPath>, usize);
 type DeclarationRows<K> = Vec<(K, Binding)>;
 
 #[cfg(test)]
@@ -4241,10 +4245,93 @@ type CheckoutProjections<'work> = (
 );
 
 /// Where a checkout reports the files it wrote, and what stops it.
-type CheckoutProgress<'work> = (
-    &'work Arc<crate::FileProgress>,
-    &'work (dyn Fn() -> bool + 'work),
+type CheckoutProgress<'work, C> = (&'work Arc<crate::FileProgress>, &'work C);
+
+type CheckoutWrite<'a> = (
+    &'a crate::repository_generation::RepositoryView,
+    Option<(&'a SourceVisibility, usize)>,
 );
+
+/// The staged checkout and the paths a newer save has already replaced.
+struct CheckoutSave<'a, C> {
+    latest: &'a mut WorkspaceRevision,
+    replaced: &'a mut BTreeSet<ProjectPath>,
+    stage: &'a mut StagedGeneration,
+    derived: DerivedRows,
+    commit: Option<&'a str>,
+    projections: CheckoutProjections<'a>,
+    progress: CheckoutProgress<'a, C>,
+}
+
+impl<C: Fn() -> bool> PendingSave for CheckoutSave<'_, C> {
+    fn apply(&mut self) -> impl Future<Output = Result<bool, RiftError>> + '_ {
+        Box::pin(self.apply_save())
+    }
+}
+
+impl<C: Fn() -> bool> CheckoutSave<'_, C> {
+    async fn apply_save(&mut self) -> Result<bool, RiftError> {
+        let Some(edits) = self.projections.1.edits else {
+            return Ok(false);
+        };
+        let Some((index, paths)) = self.derived.pending_edit(edits, self.latest, self.commit)
+        else {
+            return Ok(false);
+        };
+        if !index
+            .write_queued_edit(&paths, self.stage, self.projections, self.progress)
+            .await?
+            || !self.stage.expose_edit(&BusyWait::new(self.progress.1))?
+        {
+            return errors::index::workspace_cancelled().fail();
+        }
+        *self.latest = index.revision;
+        self.replaced.extend(paths);
+        edits.visible();
+        Ok(true)
+    }
+
+    async fn write_batches(
+        mut self,
+        index: &WorkspaceIndex,
+        batches: Vec<GenerationChanges<'_>>,
+        next: Option<&GenerationChanges<'_>>,
+        ready: &mut Option<DerivedRows>,
+    ) -> Result<bool, RiftError> {
+        let (files, cancelled) = self.progress;
+        let mut batches = batches.into_iter().peekable();
+        let mut projected = false;
+        while let Some(mut batch) = batches.next() {
+            BusyWait::new(cancelled).check_cancelled()?;
+            keep_unreplaced(&mut batch, self.replaced, true, files);
+            if !batch.is_empty() {
+                let ahead = next
+                    .filter(|_| batches.peek().is_none())
+                    .filter(|group| self.derived.can_overlap(group, self.replaced))
+                    .map(|group| (group, self.derived.retained_bytes()));
+                let (written, rows) =
+                    index.project_during_write(ahead, self.projections, files, || {
+                        self.derived.write_batch(batch, |rows| {
+                            self.stage.write(rows, &BusyWait::new(cancelled))
+                        })
+                    })?;
+                if !written {
+                    return Ok(false);
+                }
+                // A save must release any rows already prepared for its paths.
+                if let Some(rows) = rows {
+                    self.derived = rows;
+                    projected = true;
+                }
+            }
+            next_turn(&mut self).await?;
+        }
+        if projected {
+            *ready = Some(self.derived);
+        }
+        Ok(true)
+    }
+}
 
 impl WorkspaceIndex {
     /// Scans visible regular files below workspace root.
@@ -6305,6 +6392,30 @@ impl WorkspaceIndex {
         (visibility, commits_max): (&SourceVisibility, usize),
         (files, cancelled): (&Arc<crate::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<Option<WorkspaceRevision>, RiftError> {
+        crate::repository_generation::complete(self.publish_in_turns(
+            policy,
+            projections,
+            refresh,
+            changed,
+            (visibility, commits_max),
+            (files, cancelled, CheckoutHead::Current),
+        ))
+    }
+
+    /// Publishes one checkout, yielding between imports and search row groups.
+    ///
+    /// # Errors
+    /// As [`Self::publish_repository_generation_on`].
+    pub async fn publish_in_turns(
+        &self,
+        policy: &str,
+        projections: CheckoutProjections<'_>,
+        refresh: bool,
+        changed: Option<(&WorkspaceRevision, &BTreeSet<ProjectPath>)>,
+        (visibility, commits_max): (&SourceVisibility, usize),
+        (files, cancelled, captured): (&Arc<crate::FileProgress>, impl Fn() -> bool, CheckoutHead),
+    ) -> Result<Option<WorkspaceRevision>, RiftError> {
+        let cancelled = &cancelled;
         self.content_cache.attach_repository(&self.root)?;
         let Some(view) = self.content_cache.repository_view(&self.owner, policy)? else {
             return Ok(None);
@@ -6314,9 +6425,9 @@ impl WorkspaceIndex {
             Some(capacity) => view.with_capacity(Arc::clone(capacity)),
             None => view,
         };
-        let repository = rift_history::Repository::open(&self.root)?;
-        let commit = repository.resolve("HEAD").ok().map(|head| head.commit_id());
         let head = view.head()?;
+        let named = matches!(captured, CheckoutHead::Captured(_));
+        let (commit, default_commit) = self.checkout_commits(captured, head.as_ref(), refresh)?;
         let revision = self.revision.to_string();
         if !refresh
             && head
@@ -6326,21 +6437,20 @@ impl WorkspaceIndex {
             written_already(files);
             return Ok(Some(self.revision));
         }
-        let head_moved = refresh || head.as_ref().is_none_or(|head| head.commit != commit);
-        let default = if head_moved {
-            repository.default_branch_head()?
-        } else {
-            None
-        };
-        let default = if let Some(default) = default {
-            match view.commit(&default.commit_id())? {
+        let mut seed = None;
+        let default = if let Some(oid) = &default_commit {
+            match view.commit(oid)? {
                 Some(cached) => Some(cached),
-                // The source policy moved since the commits were retained, and this
-                // checkout has a head to write over. A whole window is no part of an edit:
-                // the next sync, which also fills the history rows, retains it.
                 None if head.is_some() && view.retains_other_selections_alone()? => None,
+                // Open the checkout stage first so a save can use it during import.
+                None if projections.1.edits.is_some() => {
+                    seed = Some((visibility, commits_max));
+                    None
+                }
+                None if named || changed.is_some() => None,
                 None => {
-                    self.seed_repository_generations(visibility, commits_max, &view, cancelled)?
+                    self.seed_in_turns(visibility, commits_max, &view, cancelled, &mut || Ok(false))
+                        .await?
                 }
             }
         } else {
@@ -6348,15 +6458,19 @@ impl WorkspaceIndex {
         };
         let expected = head.as_ref().map(|head| head.id);
         let identity = (revision.as_str(), commit.as_deref());
+        let target = (&view, seed);
+        let progress = (files, cancelled);
         if !refresh
             && head.is_none()
-            && let Some(published) = self.inherit_repository_checkout(
-                &view,
-                policy,
-                identity,
-                default.as_ref().and_then(|head| head.commit.as_deref()),
-                (projections, (files, cancelled)),
-            )?
+            && let Some(published) = self
+                .inherit_repository_checkout(
+                    target,
+                    policy,
+                    identity,
+                    default_commit.as_deref(),
+                    (projections, progress),
+                )
+                .await?
         {
             written_already(files);
             return Ok(Some(published));
@@ -6368,13 +6482,7 @@ impl WorkspaceIndex {
                 .as_ref()
                 .is_some_and(|head| head.revision == base.to_string())
         {
-            paths
-                .iter()
-                .map(|path| crate::repository_generation::GenerationChange {
-                    path,
-                    file: self.repository_file(path).map(|(file, _)| file),
-                })
-                .collect()
+            self.named_changes(paths)
         } else {
             old = parent
                 .map(|parent| view.whole_inventory(parent))
@@ -6382,14 +6490,11 @@ impl WorkspaceIndex {
                 .unwrap_or_default();
             self.repository_delta(&mut old, refresh)
         };
-        match self.write_repository_generation(
-            &view,
-            (expected, parent),
-            identity,
-            delta,
-            projections,
-            (files, cancelled),
-        )? {
+        let ancestry = (expected, parent);
+        match self
+            .write_repository_generation(target, ancestry, identity, delta, projections, progress)
+            .await?
+        {
             Some(published) => Ok(Some(published)),
             None => errors::index::database_failed()
                 .database("index")
@@ -6401,24 +6506,49 @@ impl WorkspaceIndex {
         }
     }
 
-    fn inherit_repository_checkout(
+    fn checkout_commits(
         &self,
-        view: &crate::repository_generation::RepositoryView,
+        captured: CheckoutHead,
+        head: Option<&crate::repository_generation::GenerationHead>,
+        refresh: bool,
+    ) -> Result<(Option<String>, Option<String>), RiftError> {
+        let repository = rift_history::Repository::open(&self.root)?;
+        let commit = match captured {
+            CheckoutHead::Current => repository.resolve("HEAD").ok().map(|head| head.commit_id()),
+            CheckoutHead::Captured(head) => head,
+        };
+        let default = if refresh || head.is_none_or(|head| head.commit != commit) {
+            repository
+                .default_branch_head()?
+                .map(|head| head.commit_id())
+        } else {
+            None
+        };
+        Ok((commit, default))
+    }
+
+    async fn inherit_repository_checkout(
+        &self,
+        (view, seed): CheckoutWrite<'_>,
         policy: &str,
         (revision, commit): (&str, Option<&str>),
         default_commit: Option<&str>,
-        (projections, progress): (CheckoutProjections<'_>, CheckoutProgress<'_>),
+        (projections, progress): (
+            CheckoutProjections<'_>,
+            CheckoutProgress<'_, impl Fn() -> bool>,
+        ),
     ) -> Result<Option<WorkspaceRevision>, RiftError> {
         use crate::repository_generation::PublishResult;
 
-        if let Some(peer) = view.matching_checkout(revision)?
+        if seed.is_none()
+            && let Some(peer) = view.matching_checkout(revision)?
             && matches!(
                 view.publish_with_wait(
                     (None, Some(peer.id)),
                     revision,
                     commit,
                     &[],
-                    &crate::repository_generation::BusyWait::new(progress.1),
+                    &BusyWait::new(progress.1),
                     crate::repository_lexical::mark_ready
                 )?,
                 PublishResult::Published(_)
@@ -6442,13 +6572,14 @@ impl WorkspaceIndex {
             Err(_) => return Ok(None),
         };
         self.write_repository_generation(
-            view,
+            (view, seed),
             (None, Some(parent)),
             (revision, commit),
             self.repository_delta(&mut known, false),
             projections,
             progress,
         )
+        .await
     }
 
     /// Derives the rows of `changes` and publishes them as this checkout's generation.
@@ -6457,29 +6588,25 @@ impl WorkspaceIndex {
     /// staged: each group is written in bounded transactions. The next group can be
     /// derived during the last write. A final transaction publishes the generation. Other writers of
     /// the shared database take their turns in between.
-    fn write_repository_generation(
+    async fn write_repository_generation(
         &self,
-        view: &crate::repository_generation::RepositoryView,
+        (view, mut seed): CheckoutWrite<'_>,
         (expected, parent): (Option<i64>, Option<i64>),
         (revision, commit): (&str, Option<&str>),
         changes: Vec<crate::repository_generation::GenerationChange<'_>>,
-        (bounds, work): (
-            crate::repository_generation::RepositoryLexicalBounds,
-            crate::repository_generation::PublicationWork<'_>,
-        ),
-        (files, cancelled): (&Arc<crate::FileProgress>, &dyn Fn() -> bool),
+        projections: CheckoutProjections<'_>,
+        (files, cancelled): CheckoutProgress<'_, impl Fn() -> bool>,
     ) -> Result<Option<WorkspaceRevision>, RiftError> {
         use crate::repository_generation::PublishResult;
 
-        let written = changes
-            .iter()
-            .filter(|change| change.file.is_some())
-            .count();
+        let seed_view = view;
+        let (bounds, work) = projections;
+        let written = changes.iter().filter(|row| row.file.is_some()).count();
         files.grow(crate::WriteStep::Artifacts, written);
         let view = view.with_files(Arc::clone(files), crate::WriteStep::Rows);
         let projection = self.projection_bounds(work);
         let groups = projection.runs(changes, |change| (1, source_bytes(change)));
-        let wait = crate::repository_generation::BusyWait::new(cancelled);
+        let wait = || BusyWait::new(cancelled);
         let mut staged = None;
         let mut replaced = BTreeSet::new();
         let mut latest = self.revision;
@@ -6489,6 +6616,7 @@ impl WorkspaceIndex {
         while let Some(mut group) = groups.next() {
             let whole = staged.is_none() && groups.peek().is_none();
             keep_unreplaced(&mut group, &replaced, ready.is_some(), files);
+            crate::repository_generation::on_workers(work.capacity).await;
             let mut derived = self.derived_rows(&group, bounds, work, files, ready.take())?;
             if gather {
                 derived.gather(&mut group, &mut groups, &replaced, |next| {
@@ -6499,7 +6627,8 @@ impl WorkspaceIndex {
                 })?;
             }
             let mut batches = derived.batches(group, work.transaction);
-            if whole && batches.len() == 1 {
+            crate::repository_generation::resume_writer(work.capacity).await;
+            if whole && batches.len() == 1 && seed.is_none() {
                 return derived
                     .write_batch(batches.pop().expect("single transaction"), |changes| {
                         view.publish_with_wait(
@@ -6507,7 +6636,7 @@ impl WorkspaceIndex {
                             revision,
                             commit,
                             changes,
-                            &wait,
+                            &wait(),
                             crate::repository_lexical::mark_ready,
                         )
                     })
@@ -6516,60 +6645,41 @@ impl WorkspaceIndex {
             let stage = if let Some(stage) = &mut staged {
                 stage
             } else {
-                let stage = view.stage((expected, parent), (revision, commit), written, &wait)?;
+                let stage = view.stage((expected, parent), (revision, commit), written, &wait())?;
                 match stage {
                     Some(stage) => staged.insert(stage),
                     None => return Ok(None),
                 }
             };
-            let mut batches = batches.into_iter().peekable();
-            let mut projected = false;
-            while let Some(mut batch) = batches.next() {
-                // A stopped write leaves a generation no checkout names; the next one
-                // deletes it.
-                if cancelled() {
-                    return errors::index::workspace_cancelled().fail();
-                }
-                keep_unreplaced(&mut batch, &replaced, true, files);
-                if !batch.is_empty() {
-                    let next = groups
-                        .peek()
-                        .filter(|_| !gather && batches.peek().is_none())
-                        .filter(|group| derived.can_overlap(group, &replaced))
-                        .map(|group| (group, derived.retained_bytes()));
-                    let (written, rows) =
-                        self.project_during_write(next, (bounds, work), files, || {
-                            derived.write_batch(batch, |rows| stage.write(rows, &wait))
-                        })?;
-                    if !written {
-                        return Ok(None);
-                    }
-                    if let Some(rows) = rows {
-                        derived = rows;
-                        projected = true;
-                    }
-                }
-                if !derived.publish_pending_edit(
-                    stage,
-                    (&mut latest, &mut replaced),
-                    (bounds, work),
-                    (files, cancelled),
-                    &wait,
-                )? {
-                    return Ok(None);
-                }
+            let mut save = CheckoutSave {
+                latest: &mut latest,
+                replaced: &mut replaced,
+                stage,
+                derived,
+                commit,
+                projections,
+                progress: (files, cancelled),
+            };
+            if let Some((visibility, limit)) = seed.take() {
+                self.seed_in_turns(visibility, limit, seed_view, cancelled, &mut save)
+                    .await?;
+                next_turn(&mut save).await?;
             }
-            if projected {
-                ready = Some(derived);
+            let next = groups.peek().filter(|_| !gather);
+            if !save.write_batches(self, batches, next, &mut ready).await? {
+                return Ok(None);
             }
         }
         match staged {
             Some(stage) => committed(0, || {
-                stage.publish(&wait, crate::repository_lexical::mark_ready)
+                stage.publish(&wait(), crate::repository_lexical::mark_ready)
             }),
             None => Ok(PublishResult::Conflict),
         }
-        .map(|result| matches!(result, PublishResult::Published(_)).then_some(latest))
+        .map(|result| match result {
+            PublishResult::Published(head) => WorkspaceRevision::stored(&head.revision),
+            PublishResult::Conflict => None,
+        })
     }
 
     /// Keep the writer on its blocking thread. Lend its worker to at most
@@ -6631,26 +6741,29 @@ impl WorkspaceIndex {
         bounds
     }
 
-    /// Write the newest capture over the unfinished generation, under the
-    /// same limits on worker capacity and transaction size as the first pass.
-    fn write_queued_edit(
-        &self,
-        paths: &BTreeSet<ProjectPath>,
-        stage: &mut crate::repository_generation::StagedGeneration,
-        (bounds, work): CheckoutProjections<'_>,
-        (files, cancelled, wait): (
-            &crate::FileProgress,
-            &dyn Fn() -> bool,
-            &crate::repository_generation::BusyWait<'_>,
-        ),
-    ) -> Result<bool, RiftError> {
-        let changes = paths
+    fn named_changes<'a>(
+        &'a self,
+        paths: &'a BTreeSet<ProjectPath>,
+    ) -> Vec<crate::repository_generation::GenerationChange<'a>> {
+        paths
             .iter()
             .map(|path| crate::repository_generation::GenerationChange {
                 path,
                 file: self.repository_file(path).map(|(file, _)| file),
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    /// Write the newest capture over the unfinished generation, under the
+    /// same limits on worker capacity and transaction size as the first pass.
+    async fn write_queued_edit(
+        &self,
+        paths: &BTreeSet<ProjectPath>,
+        stage: &mut crate::repository_generation::StagedGeneration,
+        (bounds, work): CheckoutProjections<'_>,
+        (files, cancelled): CheckoutProgress<'_, impl Fn() -> bool>,
+    ) -> Result<bool, RiftError> {
+        let changes = self.named_changes(paths);
         let added = changes
             .iter()
             .filter(|change| change.file.is_some())
@@ -6659,13 +6772,16 @@ impl WorkspaceIndex {
         files.grow(crate::WriteStep::Rows, added);
         let transaction = self.projection_bounds(work);
         for group in transaction.runs(changes, |change| (1, source_bytes(change))) {
-            let mut rows = self.derived_rows(&group, bounds, work, files, None)?;
+            let mut rows = crate::repository_generation::compute(work.capacity, || {
+                self.derived_rows(&group, bounds, work, files, None)
+            })
+            .await?;
             for batch in rows.batches(group, work.transaction) {
                 if cancelled() {
                     return errors::index::workspace_cancelled().fail();
                 }
                 if !rows.write_batch(batch, |changes| {
-                    stage.replace(changes, &self.revision, wait)
+                    stage.replace(changes, &self.revision, &BusyWait::new(cancelled))
                 })? {
                     return Ok(false);
                 }
@@ -6690,8 +6806,6 @@ impl WorkspaceIndex {
                 .filter(|change| change.file.is_some())
                 .map(|change| change.path)
         };
-        // Seeding or an earlier group's write gave the capacity back; no lock is held here
-        // while it is taken.
         if let Some(capacity) = work.capacity
             && paths().next().is_some()
         {
@@ -8151,7 +8265,7 @@ impl WorkspaceIndex {
     /// them.
     fn order_keys<'index>(
         &'index self,
-        bindings: &[(ProjectPath, usize)],
+        bindings: &[Binding],
         definition_ranks: impl FnOnce(&[&rift_core::Contribution]) -> Vec<u8>,
     ) -> Vec<Option<DeclarationOrder<'index>>> {
         let declared = bindings
@@ -8300,7 +8414,7 @@ impl WorkspaceIndex {
             .files
             .own()
             .values()
-            .map(|file| file.syntax().symbols().len())
+            .map(|file| self.semantics.placed_syntax(file).symbols().len())
             .sum();
         declarations.provider.reserve_exact(count);
         declarations.canonical.reserve_exact(count);
@@ -8329,6 +8443,7 @@ impl WorkspaceIndex {
                     .inserted
                     .insert(file.path().clone(), inserted.into_boxed_slice());
             }
+            let path = Arc::new(file.path().clone());
             let mut addresses = Vec::with_capacity(symbols.len());
             for (index, symbol) in symbols.iter().enumerate() {
                 let provider = symbol.provider_address(&segment, file.path().as_str());
@@ -8336,12 +8451,12 @@ impl WorkspaceIndex {
                 let key = self.semantics.declaration_key(&provider)?;
                 declarations
                     .provider
-                    .push((key, (file.path().clone(), index)));
+                    .push((key, (Arc::clone(&path), index)));
                 addresses.push(identity.clone());
                 if let Some(identity) = identity {
                     declarations
                         .canonical
-                        .push((identity, (file.path().clone(), index)));
+                        .push((identity, (Arc::clone(&path), index)));
                 }
             }
             if !addresses.is_empty() {
@@ -8356,10 +8471,9 @@ impl WorkspaceIndex {
         let mut start = 0;
         for rows in declarations.provider.chunk_by(|a, b| a.0 == b.0) {
             let end = start + rows.len();
-            if rows
-                .iter()
-                .any(|(_, (path, position))| declarations.addresses[path][*position].is_none())
-            {
+            if rows.iter().any(|(_, (path, position))| {
+                declarations.addresses[path.as_ref()][*position].is_none()
+            }) {
                 declarations.unidentified.push(start..end);
             }
             start = end;
@@ -9039,40 +9153,15 @@ impl DerivedRows {
         Ok(result)
     }
 
-    /// Give a queued edit the next write turn, even for a path prepared ahead.
-    fn publish_pending_edit(
-        &mut self,
-        stage: &mut crate::repository_generation::StagedGeneration,
-        (latest, replaced): (&mut WorkspaceRevision, &mut BTreeSet<ProjectPath>),
-        projections: CheckoutProjections<'_>,
-        (files, cancelled): CheckoutProgress<'_>,
-        wait: &crate::repository_generation::BusyWait<'_>,
-    ) -> Result<bool, RiftError> {
-        let edits = projections.1.edits;
-        let Some((index, paths)) = self.pending_edit(edits, latest) else {
-            return Ok(true);
-        };
-        if !index.write_queued_edit(&paths, stage, projections, (files, cancelled, wait))?
-            || !stage.expose_edit(wait)?
-        {
-            return Ok(false);
-        }
-        *latest = index.revision;
-        *replaced = paths;
-        if let Some(edits) = edits {
-            edits.visible();
-        }
-        Ok(true)
-    }
-
     /// A later batch may already hold rows for an edited path. Give them
     /// back before the caller derives the replacements.
     fn pending_edit(
         &mut self,
-        edits: Option<&dyn crate::repository_generation::PublicationEdits>,
+        edits: &dyn crate::repository_generation::PublicationEdits,
         latest: &WorkspaceRevision,
+        commit: Option<&str>,
     ) -> Option<(Arc<WorkspaceIndex>, BTreeSet<ProjectPath>)> {
-        let (index, paths) = edits?.pending(latest)?;
+        let (index, paths) = edits.pending(latest, commit)?;
         for path in &paths {
             self.release(path);
         }
@@ -21082,6 +21171,48 @@ mod tests {
                 .map(rift_protocol::identity::SymbolAddress::as_str),
             Some("rift://symbol/python/fastapi#serve")
         );
+    }
+
+    #[test]
+    fn declaration_directories_share_the_path_of_each_file() {
+        let directory = tempfile::tempdir().expect("workspace");
+        fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='example'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )
+        .expect("manifest");
+        fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn one() {} pub fn two() {}",
+        )
+        .expect("file");
+        let index = WorkspaceIndex::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("index");
+        let declarations = index.declarations().expect("declarations");
+        let mut providers = declarations
+            .provider
+            .iter()
+            .map(|(_, (path, _))| path)
+            .filter(|path| path.as_str() == "lib.rs");
+        let first = providers.next().expect("first declaration");
+        assert!(Arc::ptr_eq(
+            first,
+            providers.next().expect("second declaration")
+        ));
+        let canonical = declarations
+            .canonical
+            .iter()
+            .map(|(_, (path, _))| path)
+            .filter(|path| path.as_str() == "lib.rs")
+            .collect::<Vec<_>>();
+        assert!(canonical.len() >= 2);
+        assert!(canonical.iter().all(|path| Arc::ptr_eq(first, path)));
+        assert_eq!(size_of::<Binding>(), 2 * size_of::<usize>());
     }
 
     #[test]

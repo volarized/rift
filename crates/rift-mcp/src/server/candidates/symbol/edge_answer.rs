@@ -136,7 +136,7 @@ struct Groups {
     outgoing: BTreeMap<EdgeKey, EdgeItem>,
     /// The closest symbols when the address does not exist.
     closest: Option<Vec<SymbolAddress>>,
-    /// The standard library of the address, when Rift does not read it and finds no use.
+    /// The package or standard library whose declaration Rift cannot read.
     library: Option<rift_protocol::symbol_read::SymbolLibrary>,
     /// The file or folder of the address, when Rift cannot open it.
     unreadable: Option<rift_protocol::symbol_read::UnreadablePlace>,
@@ -147,14 +147,21 @@ struct Groups {
 impl Groups {
     /// Keeps what `read` says about the address itself.
     fn note(&mut self, read: &SymbolEdgesResult) {
-        if read.pagination.total == 0 {
+        if read
+            .candidates
+            .iter()
+            .any(|candidate| candidate.sources.is_empty())
+        {
+            self.undeclared = true;
+            self.library.clone_from(&read.library);
+            self.closest = None;
+            self.unreadable.clone_from(&read.unreadable);
+        } else if read.pagination.total == 0 && !self.undeclared {
             self.library.clone_from(&read.library);
             self.unreadable.clone_from(&read.unreadable);
             let is_missing = read.library.is_none() && read.unreadable.is_none();
             self.closest = is_missing.then(|| read.closest.clone());
         }
-        let mut candidates = read.candidates.iter();
-        self.undeclared |= candidates.any(|candidate| candidate.sources.is_empty());
     }
 
     fn of(&mut self, direction: TraversalDirection) -> &mut BTreeMap<EdgeKey, EdgeItem> {

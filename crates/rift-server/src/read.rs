@@ -1666,31 +1666,41 @@ impl ReadService {
         cache: &WorkspaceContentCache,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<rift_index::HistoryFill, RiftError> {
-        self.fill_commit_history_with_wait(
-            (visibility, policy),
-            derive,
-            cache,
-            rift_index::HistoryFillWait::default(),
-            cancelled,
-        )
+        match cache.repository_view(self.index.namespace(), policy)? {
+            Some(view) => self
+                .index
+                .fill_commit_history(visibility, &view, derive, cancelled),
+            None => Ok(rift_index::HistoryFill::default()),
+        }
     }
 
     /// Fills history with the supplied wait budget and reports when each lock wait starts and ends.
     ///
     /// # Errors
     /// As [`Self::fill_commit_history`].
-    pub fn fill_commit_history_with_wait(
+    pub async fn fill_commit_history_with_wait(
         &self,
         (visibility, policy): (&SourceVisibility, &str),
-        derive: (usize, Option<&rayon::ThreadPool>),
+        (unit_bytes_max, capacity): (
+            usize,
+            Arc<dyn rift_index::repository_generation::WorkCapacity>,
+        ),
         cache: &WorkspaceContentCache,
-        wait: rift_index::HistoryFillWait<'_>,
+        wait: (std::time::Duration, impl Fn(bool)),
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<rift_index::HistoryFill, RiftError> {
         match cache.repository_view(self.index.namespace(), policy)? {
-            Some(view) => self
-                .index
-                .fill_commit_history_with_wait(visibility, &view, derive, wait, cancelled),
+            Some(view) => {
+                self.index
+                    .history_in_turns(
+                        visibility,
+                        &view.with_capacity(capacity),
+                        (unit_bytes_max, None),
+                        wait,
+                        cancelled,
+                    )
+                    .await
+            }
             None => Ok(rift_index::HistoryFill::default()),
         }
     }
@@ -1765,21 +1775,37 @@ impl ReadService {
     ///
     /// # Errors
     /// Returns an error when Git or SQLite cannot complete the import.
-    pub fn seed_repository_generations(
+    pub async fn seed_repository_generations(
         &self,
         visibility: &SourceVisibility,
         commits_max: usize,
         policy: &str,
         cache: &WorkspaceContentCache,
-        (files, cancelled): (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
+        (files, cancelled): (
+            &Arc<rift_index::FileProgress>,
+            impl Fn() -> bool + Send + 'static,
+        ),
     ) -> Result<(), RiftError> {
-        if let Some(view) = cache.repository_view(self.index.namespace(), policy)? {
-            let view = view.with_files(Arc::clone(files), rift_index::WriteStep::Generations);
-            self.index
-                .seed_repository_generations(visibility, commits_max, &view, cancelled)?;
-        }
-        files.grow(rift_index::WriteStep::Generations, 0);
-        Ok(())
+        let index = self.workspace_index_handle();
+        let cache = cache.clone();
+        let visibility = visibility.clone();
+        let policy = policy.to_owned();
+        let files = Arc::clone(files);
+        tokio::task::spawn_blocking(move || {
+            if let Some(view) = cache.repository_view(index.namespace(), &policy)? {
+                let view = view.with_files(Arc::clone(&files), rift_index::WriteStep::Generations);
+                index.seed_repository_generations(&visibility, commits_max, &view, &cancelled)?;
+            }
+            files.grow(rift_index::WriteStep::Generations, 0);
+            Ok(())
+        })
+        .await
+        .map_err(|error| {
+            errors::server::read_task()
+                .operation("seed repository generations")
+                .detail(error.to_string())
+                .error()
+        })?
     }
 
     /// Whether the declaration inventory, the symbol view, and the documentation layer of
