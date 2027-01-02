@@ -153,6 +153,58 @@ pub(super) struct FileModulePaths {
     pub(super) test_base: Vec<String>,
     /// The modules the file declares with a body, in source order.
     pub(super) inline: Vec<InlineModule>,
+    /// Where an inline module takes over or resumes after a nested body.
+    starts: Box<[(u64, usize)]>,
+}
+
+impl FileModulePaths {
+    pub(super) fn new(base: Vec<String>, inline: Vec<InlineModule>) -> Self {
+        let mut events = Vec::new();
+        for (ordinal, module) in inline.iter().enumerate() {
+            if module.path.len() > base.len() && module.body.start < module.body.end {
+                events.push((module.body.start, true, ordinal));
+                events.push((module.body.end, false, ordinal));
+            }
+        }
+        events.sort_unstable();
+        // Prefer the longest path and, on ties, the first declaration. The
+        // width of a body alone does not determine the depth of its path.
+        let mut open = BTreeSet::new();
+        let mut starts = Vec::new();
+        for boundary in events.chunk_by(|a, b| a.0 == b.0) {
+            for &(_, entering, ordinal) in boundary {
+                let key = (std::cmp::Reverse(inline[ordinal].path.len()), ordinal);
+                if entering {
+                    open.insert(key);
+                } else {
+                    open.remove(&key);
+                }
+            }
+            if let Some(&(_, ordinal)) = open.first() {
+                starts.push((boundary[0].0, ordinal));
+            }
+        }
+        let mut test_base = base.clone();
+        super::test_build::in_test(&mut test_base);
+        Self {
+            base,
+            test_base,
+            inline,
+            starts: starts.into_boxed_slice(),
+        }
+    }
+
+    pub(super) fn enclosing(&self, position: u64, work: &mut super::Work) -> Option<&InlineModule> {
+        let end = self.starts.partition_point(|&(start, _)| {
+            work.charge();
+            start <= position
+        });
+        let &(_, ordinal) = self.starts[..end].last()?;
+        let module = &self.inline[ordinal];
+        // Between sibling bodies the last module has already ended.
+        work.charge();
+        module.body.contains(position).then_some(module)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -160,18 +212,6 @@ pub(super) struct InlineModule {
     pub(super) test_path: Vec<String>,
     pub(super) path: Vec<String>,
     pub(super) body: ByteRange,
-}
-
-impl FileModulePaths {
-    pub(super) fn new(base: Vec<String>, inline: Vec<InlineModule>) -> Self {
-        let mut test_base = base.clone();
-        super::test_build::in_test(&mut test_base);
-        Self {
-            base,
-            test_base,
-            inline,
-        }
-    }
 }
 
 impl InlineModule {
@@ -567,9 +607,9 @@ impl FileRows {
             .and_then(<[String]>::split_first)
             .map_or((None, &[][..]), |(own, others)| (Some(own), others));
         let written = document.placement.module_path();
-        let modules = |key: Option<&String>| {
-            let base = key.map_or_else(|| written.to_vec(), |key| with_crate(written, key));
-            FileModulePaths::new(base, Vec::new())
+        let modules = |key: Option<&String>| ModuleDeclarations {
+            base: key.map_or_else(|| written.to_vec(), |key| with_crate(written, key)),
+            inline: Vec::new(),
         };
         let mut stating = Stating {
             own_key,
@@ -596,7 +636,7 @@ impl FileRows {
                 continue;
             };
             if let Some(emission) = Self::select(file, target) {
-                let admission = file.rust_admission(symbol.item_range.start);
+                let admission = file.admission_at(symbol.item_range.start);
                 if own_key.is_some_and(|key| super::test_build::is_test(key))
                     && admission.test != Some(true)
                 {
@@ -626,8 +666,12 @@ impl FileRows {
         stating.unavailable.sort_unstable();
         stating.unavailable.dedup();
         Self {
-            own: stating.own,
-            others: stating.others,
+            own: stating.own.finish(),
+            others: stating
+                .others
+                .into_iter()
+                .map(ModuleDeclarations::finish)
+                .collect(),
             unavailable: stating.unavailable.into(),
             statements: stating.statements.into(),
             structural: stating.structural.into(),
@@ -737,6 +781,7 @@ impl FileRows {
                         segments(&paths.base).saturating_add(segments(&paths.test_base)),
                         usize::saturating_add,
                     )
+                    .saturating_add(size_of_val(paths.starts.as_ref()))
                     .saturating_add(size_of::<FileModulePaths>())
             })
             .fold(0, usize::saturating_add);
@@ -757,11 +802,23 @@ fn exported_macro(symbol: &SyntaxSymbol) -> bool {
         && symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str())
 }
 
+/// One placement while the file is still adding modules.
+struct ModuleDeclarations {
+    base: Vec<String>,
+    inline: Vec<InlineModule>,
+}
+
+impl ModuleDeclarations {
+    fn finish(self) -> FileModulePaths {
+        FileModulePaths::new(self.base, self.inline)
+    }
+}
+
 /// The rows of one file while they are read.
 struct Stating<'keys> {
     own_key: Option<&'keys String>,
-    own: FileModulePaths,
-    others: Vec<FileModulePaths>,
+    own: ModuleDeclarations,
+    others: Vec<ModuleDeclarations>,
     unavailable: Vec<ByteRange>,
     statements: Vec<Statement>,
     structural: Vec<Structural>,
@@ -1686,11 +1743,7 @@ mod tests {
             place,
         });
         let own = FileRows {
-            own: FileModulePaths {
-                base: vec!["app".to_owned()],
-                test_base: vec![super::super::test_build::test_key("app")],
-                inline: Vec::new(),
-            },
+            own: FileModulePaths::new(vec!["app".to_owned()], Vec::new()),
             others: Vec::new(),
             unavailable: Box::default(),
             statements: statements.collect(),

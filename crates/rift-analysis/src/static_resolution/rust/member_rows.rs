@@ -758,7 +758,7 @@ impl<'source> Namespaces<'source> {
                         .0
                         .get(method.implementation_file)
                         .is_some_and(|file| {
-                            file.rust_admission(method.implementation.type_path.start)
+                            file.admission_at(method.implementation.type_path.start)
                                 .test
                                 == Some(true)
                         })

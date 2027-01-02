@@ -77,7 +77,7 @@ impl<'source> Namespaces<'source> {
             if file.inactive(implementation.type_path) {
                 continue;
             }
-            let admission = file.rust_admission(implementation.type_path.start);
+            let admission = file.admission_at(implementation.type_path.start);
             let conditional = admission.admitted() != Some(true);
             let owner = file
                 .target_at(implementation.type_path)
@@ -174,7 +174,7 @@ impl<'source> Namespaces<'source> {
                 {
                     continue;
                 }
-                let active = source.rust_admission(method.item_range.start);
+                let active = source.admission_at(method.item_range.start);
                 let test = if local { active.test } else { active.normal };
                 let mut builds = implementation.builds;
                 for (allowed, admitted) in builds.iter_mut().zip([active.normal, test]) {

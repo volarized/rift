@@ -7,11 +7,12 @@
 //! holds it. A type alias of the package is followed to the type it stands for. A type behind
 //! an alias of another package is not known.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use rift_syntax::{ByteRange, RustStdName, RustSymbolKind, StaticBindingKind, StaticRustUse};
 
-use super::receiver_owners::PreludeName;
+use super::members::TypePlace;
+use super::receiver_owners::{PreludeName, Receiver, receiver};
 use super::receivers::{
     Reference, UndeclaredType, argument_ranges, arguments_after, split_references, subrange,
 };
@@ -56,6 +57,14 @@ enum WrittenUse {
 /// What a type names, with the crate its path ends in; `None` where no selected source
 /// declares it.
 type Named<'source> = Option<(Target<'source>, ReadCrate<'source>)>;
+
+/// Only the declaration at a written range is independent of the alias
+/// arguments that brought us there. Keep misses as well as declarations.
+#[derive(Debug, Default)]
+pub(super) struct WrittenTypes {
+    terminals: HashMap<Receiver, Option<TypePlace>>,
+    pointers: HashMap<Receiver, Option<RustStdName>>,
+}
 
 /// A type behind the aliases and references it is written with.
 pub(super) struct Behind<'index, 'source> {
@@ -196,7 +205,7 @@ impl<'source> Namespaces<'source> {
         let mut crossed = false;
         for _ in 0..ALIASES_FOLLOWED_MAX {
             work.charge();
-            let (references, named) = self.follow_aliases(&mut behind, work)?;
+            let (references, named) = self.through_aliases(&mut behind, work)?;
             if let Some((owner, declared)) = named {
                 if crossed && !structural_owner(owner) {
                     let site = if behind.written.0.document.path == file.document.path {
@@ -231,7 +240,7 @@ impl<'source> Namespaces<'source> {
             let pointer = self.pointer_kind(behind.written, work)?;
             behind.take_first_argument(work)?;
             let mut target_type = behind.clone();
-            let (inner, named) = self.follow_aliases(&mut target_type, work)?;
+            let (inner, named) = self.through_aliases(&mut target_type, work)?;
             let target = named.map(|(owner, _)| owner);
             let at = (file, receiver.start);
             if self.pointer_project_method(at, pointer, member, target, work) {
@@ -280,6 +289,20 @@ impl<'source> Namespaces<'source> {
 
     /// Resolve the wrapper once. A glob must name the same pointer as the written path.
     pub(super) fn pointer_kind(
+        &self,
+        (file, range): Written<'_, 'source>,
+        work: &mut Work,
+    ) -> Option<RustStdName> {
+        let key = receiver(file, range);
+        if let Some(&known) = work.rust_owners.types.pointers.get(&key) {
+            return known;
+        }
+        let pointer = self.read_pointer_kind((file, range), work);
+        work.rust_owners.types.pointers.insert(key, pointer);
+        pointer
+    }
+
+    fn read_pointer_kind(
         &self,
         (file, range): Written<'_, 'source>,
         work: &mut Work,
@@ -335,7 +358,7 @@ impl<'source> Namespaces<'source> {
         for _ in 0..count {
             self.take_tried(&mut taken, work)?;
         }
-        let (owner, ended) = self.follow_aliases(&mut taken, work)?.1?;
+        let (owner, ended) = self.through_aliases(&mut taken, work)?.1?;
         (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended))
     }
 
@@ -350,13 +373,13 @@ impl<'source> Namespaces<'source> {
         let mut behind = BehindAliases::new(written);
         behind.split_references()?;
         if !behind.enter_elements() {
-            let (_, found) = self.follow_aliases(&mut behind, work)?;
+            let (_, found) = self.through_aliases(&mut behind, work)?;
             if !behind.enter_elements() {
                 found.is_none().then_some(())?;
                 self.take_first(&mut behind, among, work)?;
             }
         }
-        let (owner, ended) = self.follow_aliases(&mut behind, work)?.1?;
+        let (owner, ended) = self.through_aliases(&mut behind, work)?.1?;
         (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended))
     }
 
@@ -381,7 +404,7 @@ impl<'source> Namespaces<'source> {
         let (written, alias) = self.alias_use(owner, used, work)?;
         let mut behind = BehindAliases::new(written);
         behind.enter((written, alias))?;
-        let found = self.follow_aliases(&mut behind, work)?.1?;
+        let found = self.through_aliases(&mut behind, work)?.1?;
         // The references in front of a built-in type choose its methods, and the ones an
         // alias writes are not known where the value is.
         (!structural_owner(found.0)).then_some(found)
@@ -394,7 +417,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Behind<'index, 'source>> {
         let mut behind = BehindAliases::new(written);
-        let (references, named) = self.follow_aliases(&mut behind, work)?;
+        let (references, named) = self.through_aliases(&mut behind, work)?;
         Some(Behind {
             references,
             written: behind.written,
@@ -411,7 +434,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Vec<Written<'index, 'source>>> {
         let mut behind = BehindAliases::new(written);
-        self.follow_aliases(&mut behind, work)?;
+        self.through_aliases(&mut behind, work)?;
         let (file, range) = behind.written;
         let arguments = argument_ranges(file, arguments_after(file, range, work)?)?;
         let mut taken = Vec::with_capacity(arguments.len());
@@ -455,6 +478,33 @@ impl<'source> Namespaces<'source> {
         Some(taken)
     }
 
+    /// Reuse a terminal type without replaying its path lookup. An alias
+    /// parameter still needs the substitution at this use, even when its
+    /// declaration was previously read without arguments.
+    fn through_aliases<'index>(
+        &'index self,
+        behind: &mut BehindAliases<'index, 'source>,
+        work: &mut Work,
+    ) -> Option<(Vec<Reference>, Named<'source>)> {
+        let (file, range) = behind.written;
+        if behind
+            .aliases
+            .last()
+            .is_none_or(|alias| alias.parameters.is_empty())
+            && let Some(place) = work.rust_owners.types.terminals.get(&receiver(file, range))
+        {
+            let named = match place {
+                Some(place) => {
+                    let bound = place.bind(self.sources())?;
+                    Some((bound.owner, bound.ended?))
+                }
+                None => None,
+            };
+            return Some((behind.split_references()?, named));
+        }
+        self.follow_aliases(behind, work)
+    }
+
     /// Follows `behind` to the type that is no alias and no parameter of one. Returns the
     /// references on the way to it and what it names. `None` where one of the aliases is not
     /// known.
@@ -463,9 +513,15 @@ impl<'source> Namespaces<'source> {
         behind: &mut BehindAliases<'index, 'source>,
         work: &mut Work,
     ) -> Option<(Vec<Reference>, Named<'source>)> {
+        #[cfg(test)]
+        {
+            use super::call_admission_tests::ALIAS_WALKS;
+            ALIAS_WALKS.set(ALIAS_WALKS.get() + 1);
+        }
         let mut references = Vec::new();
         for _ in 0..ALIASES_FOLLOWED_MAX {
             work.charge();
+            let original = behind.written;
             references.extend(behind.split_references()?);
             if behind.take_argument(work)? {
                 continue;
@@ -475,6 +531,15 @@ impl<'source> Namespaces<'source> {
             let Some((alias, declared)) =
                 found.filter(|(target, _)| RustSymbolKind::TypeAlias.matches(target.symbol.kind))
             else {
+                let place = found.and_then(|(target, declared)| {
+                    TypePlace::capture((target, Some(declared)), self.sources())
+                });
+                if place.is_some() || found.is_none() {
+                    work.rust_owners
+                        .types
+                        .terminals
+                        .insert(receiver(original.0, original.1), place);
+                }
                 return Some((references, found));
             };
             if !self.is_read_in_own_crate(declared, alias) {
@@ -492,7 +557,7 @@ impl<'source> Namespaces<'source> {
         behind: &mut BehindAliases<'index, 'source>,
         work: &mut Work,
     ) -> Option<Vec<Reference>> {
-        Some(self.follow_aliases(behind, work)?.0)
+        Some(self.through_aliases(behind, work)?.0)
     }
 
     /// Like an alias, a constructor declares its parameters in one file and
@@ -667,7 +732,7 @@ impl<'source> Namespaces<'source> {
         behind: &mut BehindAliases<'index, 'source>,
         work: &mut Work,
     ) -> Option<()> {
-        let (references, found) = self.follow_aliases(behind, work)?;
+        let (references, found) = self.through_aliases(behind, work)?;
         if found.is_some() || !references.is_empty() {
             return None;
         }
@@ -729,7 +794,7 @@ impl<'source> Namespaces<'source> {
             return false;
         };
         let inner = work.rust_owners.import_scope(file, scope, position);
-        let test = file.rust_admission(position).test_only();
+        let test = file.admission_at(position).test_only();
         let known = work
             .rust_owners
             .prelude_name(file, scope, inner, test, name);
@@ -855,9 +920,9 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> bool {
         let mut read = BTreeSet::new();
-        let test = file.rust_admission(position).test_only();
+        let test = file.admission_at(position).test_only();
         let visible = |file: &File<'source>, range: ByteRange| {
-            let item = file.rust_admission(range.start);
+            let item = file.admission_at(range.start);
             if test {
                 item.test != Some(false)
             } else {
