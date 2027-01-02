@@ -610,16 +610,24 @@ impl LocalSymbolViewInput {
             window.descending,
             |id, stated| matches_symbol(selection, SymbolNode::Established(id), stated),
             check,
-            |id, sole| {
-                if sole {
-                    if window.project(id.as_str(), false, false) {
-                        dataset.insert(GraphFact::SymbolName {
-                            symbol: id,
-                            name: &name,
-                        })?;
-                    }
-                    return Ok(());
+            |count, at, candidate| {
+                let page = window.project_blanks(count, |range| {
+                    // The run counter charges the blank_node envelope. Each IRI
+                    // uses seven fewer bytes in the retained JSON answer.
+                    let (first, through) = at(range.start);
+                    let bytes = at(range.end - 1).1 - through + first.as_str().len();
+                    bytes - range.len() * ("blank_node".len() - "iri".len())
+                });
+                for i in page {
+                    check()?;
+                    dataset.insert(GraphFact::SymbolName {
+                        symbol: &at(i).0,
+                        name: &name,
+                    })?;
                 }
+                let Some(id) = candidate else {
+                    return Ok(());
+                };
                 let catalog = symbol_contributions(reads, id)?;
                 let Some(first) = catalog.contributions().next() else {
                     return Ok(());

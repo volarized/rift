@@ -21,7 +21,13 @@ mod tests;
 
 #[cfg(any(test, feature = "fixtures"))]
 thread_local! {
+    static NAME_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "fixtures"))]
+pub(super) fn count_name_entry() {
+    NAME_ENTRIES.set(NAME_ENTRIES.get() + 1);
 }
 
 /// Symbol rows visited by graph projections on the calling thread.
@@ -44,6 +50,7 @@ pub struct WorkspaceSymbolView {
     notebooks: NotebookFiles,
     semantics: Arc<WorkspaceSemantics>,
     declarations: Arc<SymbolDeclarations>,
+    names: Arc<OrderedNames>,
     documentation: Arc<DocumentationCollection>,
     limits: WorkspaceIndexLimits,
     memory: crate::syntax_memory::SyntaxMemory,
@@ -61,7 +68,106 @@ struct ViewUnder {
     shadowed: Arc<BTreeSet<ProjectPath>>,
 }
 
+/// The base stores positions in name and address order, with the cumulative
+/// address bytes. Shared addresses and modules still need candidate resolution.
+/// Edits use the declaration directory for both old and new names.
+#[derive(Debug, Default)]
+struct OrderedNames {
+    rows: Box<[(usize, usize)]>,
+    candidates: BTreeMap<Box<str>, Vec<SymbolAddress>>,
+    failures: BTreeSet<SymbolAddress>,
+}
+
+impl OrderedNames {
+    fn build(
+        index: &WorkspaceIndex,
+        declarations: &SymbolDeclarations,
+        under: Option<&ViewUnder>,
+    ) -> Self {
+        let graph = index.semantics.graph();
+        let mut names = Self::default();
+        if under.is_some() {
+            return names;
+        }
+        let Some(records) = &declarations.records else {
+            return names;
+        };
+        let mut rows = Vec::with_capacity(declarations.objects.len());
+        for &pos in &declarations.objects {
+            if !records.unique(pos) {
+                continue;
+            }
+            let id = SymbolDeclarations::object_identity(graph, pos);
+            if !records.readable(pos) {
+                // A failed assembly must still reach the reader for any name.
+                names.failures.insert(id.clone());
+                continue;
+            }
+            let mut members = graph
+                .record_member_facts(pos)
+                .filter_map(|(_, facts)| facts.map(PortableSymbolFacts::name));
+            if id.as_str().contains('#')
+                && let Some((binding, origin)) = graph.sole_record_source(pos)
+                && candidates::source_address(binding, origin, &index.files).is_ok()
+                && let Some(name) = members.next()
+            {
+                rows.push((name, pos));
+                continue;
+            }
+            for name in members {
+                names
+                    .candidates
+                    .entry(name.into())
+                    .or_default()
+                    .push(id.clone());
+            }
+            if !id.as_str().contains('#') {
+                names
+                    .candidates
+                    .entry(id.path().specifier().into_boxed_str())
+                    .or_default()
+                    .push(id.clone());
+            }
+        }
+        // Positions arrived in address order. Keep that order within each name.
+        rows.sort_by_key(|&(name, _)| name);
+        let mut bytes = 0;
+        names.rows = rows
+            .into_iter()
+            .map(|(_, pos)| {
+                bytes += SymbolDeclarations::object_identity(graph, pos)
+                    .as_str()
+                    .len();
+                (pos, bytes)
+            })
+            .collect();
+        names
+    }
+
+    fn matching(&self, graph: &NormalizedGraph, name: &str) -> &[(usize, usize)] {
+        let stated = |pos| {
+            #[cfg(any(test, feature = "fixtures"))]
+            count_name_entry();
+            graph
+                .record_member_facts(pos)
+                .find_map(|(_, facts)| facts.map(PortableSymbolFacts::name))
+                .expect("indexed declaration name")
+        };
+        let rows = &self.rows;
+        let start = rows.partition_point(|&(pos, _)| stated(pos) < name);
+        let end = start + rows[start..].partition_point(|&(pos, _)| stated(pos) == name);
+        &rows[start..end]
+    }
+}
+
 impl WorkspaceIndex {
+    /// Ordered name entries inspected on the calling thread, including binary searches.
+    #[cfg(any(test, feature = "fixtures"))]
+    #[must_use]
+    pub fn name_entries_read() -> usize {
+        NAME_ENTRIES.get()
+    }
+
     /// Retains the immutable material required by reads of this captured publication.
     ///
     /// # Errors
@@ -102,6 +208,7 @@ impl WorkspaceIndex {
             notebooks: self.notebooks.own().clone(),
             semantics: Arc::clone(&self.semantics),
             declarations: Arc::clone(declarations),
+            names: Arc::new(OrderedNames::build(self, declarations, under.as_ref())),
             documentation: Arc::clone(&self.documentation),
             limits: self.limits,
             memory: self.content_cache.syntax_memory.clone(),
@@ -110,9 +217,8 @@ impl WorkspaceIndex {
         })
     }
 
-    /// Visits possible matches in visible address order. The second argument is true
-    /// when the address has exactly one validated declaration and no file module.
-    /// Other addresses still need candidate grouping to establish their names.
+    /// Visits sorted runs of sole declarations and any candidate following each
+    /// run. The accessor returns the address and cumulative bytes in query order.
     ///
     /// # Errors
     /// Returns a declaration, source, cancellation or visitor failure.
@@ -122,45 +228,86 @@ impl WorkspaceIndex {
         descending: bool,
         select: impl Fn(&SymbolAddress, &str) -> bool,
         check: impl Fn() -> Result<(), RiftError>,
-        mut visit: impl FnMut(&SymbolAddress, bool) -> Result<(), RiftError>,
+        mut visit: impl FnMut(
+            usize,
+            &dyn Fn(usize) -> (SymbolAddress, usize),
+            Option<&SymbolAddress>,
+        ) -> Result<(), RiftError>,
     ) -> Result<(), RiftError> {
         check()?;
+        let view = self.symbol_view()?;
         let modules = self.undeclared_file_modules_named(name);
-        let declarations = self.declarations()?;
-        let mut modules = Vec::from_iter(modules);
-        if !descending {
-            modules.reverse();
+        let mut extra = BTreeSet::from_iter(&modules);
+        let mut base = view.as_ref();
+        while let Some(under) = &base.under {
+            base.declarations.changed_named(name, &mut extra);
+            base = &under.base;
         }
-        for (address, object) in declarations.ordered_objects(Bound::Unbounded, descending) {
-            check()?;
-            if !object.may_state(|facts| select(address, facts.name())) {
-                continue;
-            }
-            while modules.last().is_some_and(|module| {
-                if descending {
-                    module > address
+        extra.extend(&base.names.failures);
+        extra.extend(base.names.candidates.get(name).into_iter().flatten());
+        let graph = base.normalized_graph();
+        let id = |pos| {
+            #[cfg(any(test, feature = "fixtures"))]
+            count_name_entry();
+            SymbolDeclarations::object_identity(graph, pos)
+        };
+        let mut rows = base.names.matching(graph, name);
+        let mut emit = |run: &[(usize, usize)], candidate: Option<(&SymbolAddress, bool)>| {
+            let at = |i: usize| {
+                let (pos, through) = run[if descending { run.len() - 1 - i } else { i }];
+                let address = id(pos);
+                let bytes = if descending {
+                    run[run.len() - 1].1 - through + address.as_str().len()
                 } else {
-                    module < address
-                }
-            }) {
-                if let Some(module) = modules.pop() {
-                    visit(&module, false)?;
-                }
+                    through
+                };
+                (address.clone(), bytes)
+            };
+            // An edit can also supply a single declaration between two runs.
+            if let Some((id, true)) = candidate {
+                visit(run.len(), &at, None)?;
+                return visit(1, &|_| (id.clone(), id.as_str().len()), None);
             }
-            if address.as_str().contains('#')
-                && let Some((binding, origin)) = object.sole_source()
-            {
-                candidates::source_address(binding, origin, &self.files)?;
-                visit(address, true)?;
+            visit(run.len(), &at, candidate.map(|(id, _)| id))
+        };
+        while let Some(address) = if descending {
+            extra.pop_last()
+        } else {
+            extra.pop_first()
+        } {
+            check()?;
+            #[cfg(any(test, feature = "fixtures"))]
+            count_name_entry();
+            // Split out the old address even when the edit removed or renamed it.
+            let at = rows.partition_point(|&(pos, _)| id(pos) < address);
+            let past = at + usize::from(rows.get(at).is_some_and(|&(pos, _)| id(pos) == address));
+            let (left, right) = (&rows[..at], &rows[past..]);
+            let (run, rest) = if descending {
+                (right, left)
             } else {
-                object.read(address).as_ref().map_err(Clone::clone)?;
-                visit(address, false)?;
-            }
+                (left, right)
+            };
+            rows = rest;
+            let candidate = if let Some((address, object)) = view.declarations.object(address) {
+                if object.may_state(|facts| select(address, facts.name())) {
+                    if address.as_str().contains('#')
+                        && let Some((binding, origin)) = object.sole_source()
+                    {
+                        candidates::source_address(binding, origin, &self.files)?;
+                        Some((address, true))
+                    } else {
+                        object.read(address).as_ref().map_err(Clone::clone)?;
+                        Some((address, false))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                modules.get(address).map(|id| (id, false))
+            };
+            emit(run, candidate)?;
         }
-        for module in modules.into_iter().rev() {
-            visit(&module, false)?;
-        }
-        Ok(())
+        emit(rows, None)
     }
 }
 
