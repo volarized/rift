@@ -130,7 +130,8 @@ impl<'source> Index<'source> {
     ) -> SharedUses {
         let mut rows = StaticResolution::default();
         let mut work = Work::new();
-        let configurations = RustConfigurations::new(namespace);
+        let mut configurations = RustConfigurations::new(namespace);
+        configurations.assumed.clone_from(&self.rust().assumed);
         let admitted = |target| {
             Self::admitted_binding(
                 self.graph,
@@ -175,7 +176,11 @@ impl<'source> Index<'source> {
             return;
         }
         let configuration = configurations
-            .get_or_init(|| RustConfigurations::new(&self.rust_input))
+            .get_or_init(|| {
+                let mut configurations = RustConfigurations::new(&self.rust_input);
+                configurations.assumed.clone_from(&self.rust().assumed);
+                configurations
+            })
             .for_file(path, primary.document.placement.rust_package());
         let admitted = |target| {
             Self::admitted_binding(

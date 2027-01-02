@@ -75,6 +75,12 @@ impl WorkspaceIndex {
         request: &SymbolCandidatesParams,
     ) -> Result<SymbolCandidateCatalog, RiftError> {
         let address = &request.fqdn;
+        if self.declarations()?.rust_namespace_ambiguous(address) {
+            return rift_error::errors::server::read_unavailable()
+                .operation("symbols")
+                .detail("ambiguous Rust address requires a namespace or trait qualifier")
+                .fail();
+        }
         // The declaration inventory the publication prepared for its reads carries the
         // coverage; a candidate read never walks the workspace again.
         let complete = !self.inventory_partial()

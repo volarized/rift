@@ -1123,3 +1123,56 @@ fn package_rust_shared_projections_keep_the_same_shadowed_explicit_locals() {
     }
     assert_eq!(actual_rows, expected_rows);
 }
+
+#[test]
+fn package_rust_outline_conditions_keep_internal_edges() {
+    let body = r"
+        pub trait Shape { fn area(&self); }
+        pub struct Square;
+        impl Shape for Square { fn area(&self) { leaf() } }
+        pub fn leaf() {}
+        pub fn run() { leaf() }
+    ";
+    for predicate in [
+        "any()",
+        "test",
+        "debug_assertions",
+        "doc",
+        "loom",
+        "not(loom)",
+        "feature = \"extra\"",
+    ] {
+        let root =
+            format!("#[cfg({predicate})] pub mod shapes; pub fn outside() {{ shapes::leaf(); }}");
+        let publication = analyze(&[("src/lib.rs", &root), ("src/shapes.rs", body)]);
+        for (kind, from, to) in [
+            (EdgeKind::Contains, "/shapes", "/shapes#Square"),
+            (EdgeKind::Contains, "/shapes#Square", "/shapes#Square/area"),
+            (EdgeKind::Implements, "/shapes#Square", "/shapes#Shape"),
+            (
+                EdgeKind::Overrides,
+                "/shapes#Square/area",
+                "/shapes#Shape/area",
+            ),
+            (EdgeKind::Calls, "/shapes#Square/area", "/shapes#leaf"),
+            (EdgeKind::Calls, "/shapes#run", "/shapes#leaf"),
+        ] {
+            assert!(
+                publication
+                    .edges
+                    .iter()
+                    .any(|edge| edge.kinds.contains(&kind)
+                        && edge.from.as_str() == format!("{ROOT}{from}")
+                        && edge.to.as_str() == format!("{ROOT}{to}")),
+                "{predicate} {kind:?} {from} -> {to}"
+            );
+        }
+        assert!(
+            publication
+                .edges
+                .iter()
+                .all(|edge| !edge.kinds.contains(&EdgeKind::Calls)
+                    || !edge.from.as_str().ends_with("#outside"))
+        );
+    }
+}

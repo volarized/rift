@@ -42,6 +42,8 @@ pub use rust_target::RustTarget;
 #[cfg(feature = "collector")]
 mod dependency;
 #[cfg(feature = "collector")]
+pub(crate) use dependency::DependencyUse;
+#[cfg(feature = "collector")]
 pub use dependency::PackageDependency;
 #[cfg(all(test, feature = "collector"))]
 pub(crate) use dependency::tests::fixture as with_dependency_fixture;

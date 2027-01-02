@@ -163,7 +163,6 @@ fn class_order_chains_keep_unrelated_call_targets() {
 
 #[test]
 fn the_last_mixin_link_keeps_the_method_of_its_root() {
-    use std::fmt::Write as _;
     let mut source = String::from(
         "class Root: pass\nclass C0(Root):\n    def inherited(self): pass\nclass M(Root): pass\n",
     );
@@ -181,4 +180,33 @@ fn the_last_mixin_link_keeps_the_method_of_its_root() {
                     .ends_with("#C0/inherited")
         })
     );
+}
+
+#[test]
+fn package_declarations_share_one_relationship_pass() {
+    let source = (0..256).fold(String::new(), |mut text, index| {
+        writeln!(
+            text,
+            "export function f{index}(a) {{ const v = f{}(a); return v }}",
+            (index + 1) % 256
+        )
+        .expect("function");
+        text
+    });
+    crate::semantic::RECORD_SCANS.set(0);
+    let analysis = super::fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![
+            ("index.js", "export function entry() {}"),
+            ("script.js", &source),
+        ],
+        None,
+        Some((
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","exports":"./index.js"}"#,
+        )),
+    )
+    .expect("package");
+    assert!(analysis.publication().objects.len() >= 256);
+    assert_eq!(crate::semantic::RECORD_SCANS.get(), 0);
 }

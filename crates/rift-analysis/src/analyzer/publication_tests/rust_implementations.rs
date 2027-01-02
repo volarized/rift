@@ -335,10 +335,9 @@ fn a_symbol_reads_as_its_definition_in_every_file_order() {
     }
 }
 
-/// A field and a method of one path share a symbol, and the field reads as it does when the
-/// method is written in the type's own file (#1006).
+/// Both declarations can be read independently in either file order.
 #[test]
-fn a_field_and_a_method_of_one_path_read_as_the_field_in_every_file_order() {
+fn a_field_and_a_method_of_one_path_have_separate_addresses() {
     for module in ["facade", "zfacade"] {
         assert_defined(
             &[
@@ -349,7 +348,7 @@ fn a_field_and_a_method_of_one_path_read_as_the_field_in_every_file_order() {
                 ),
             ],
             &Defined {
-                symbol: "/task#Task/size",
+                symbol: "/task#Task/size@field",
                 kind: "field_declaration",
                 name: "size",
                 visibility: "pub",
@@ -1238,5 +1237,142 @@ fn rust_impl_comments_belong_to_their_own_declarations() {
                 .collect::<Vec<_>>();
             assert_eq!(blocks, ["The first block.", "The second block."]);
         }
+    }
+}
+
+#[test]
+fn rust_namespaces_separate_the_declarations_and_their_edges() {
+    let source = r"
+        pub struct A { pub name: u8 }
+        pub trait P { fn go(&self); }
+        pub trait Q { fn go(&self); }
+        impl P for A { fn go(&self) { one() } }
+        impl Q for A { fn go(&self) { two() } }
+        impl A { pub fn name(&self) -> u8 { self.name } }
+        pub fn one() {} pub fn two() {}
+        pub mod value { pub fn f() {} }
+        pub fn value() {}
+        pub fn user() { value::f(); value() }
+        macro_rules! item { () => {} }
+        pub fn item() {}
+        pub struct Make {} pub fn Make() {}
+    ";
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::Rust,
+        vec![("src/lib.rs", source)],
+        None,
+        Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+    )
+    .expect("package");
+    let publication = analysis.publication();
+    for suffix in [
+        "#item@macro",
+        "#item@value",
+        "#Make@type",
+        "#Make@value",
+        "/value",
+        "#value",
+    ] {
+        assert!(
+            publication.objects.iter().any(|object| object
+                .fqdn
+                .as_ref()
+                .is_some_and(|id| id.as_str() == format!("{ROOT}{suffix}"))),
+            "{suffix}"
+        );
+    }
+    for (kind, from, to) in [
+        (EdgeKind::Contains, "#A", "#A/name@field"),
+        (EdgeKind::Contains, "#A", "#A/name@value"),
+        (EdgeKind::Reads, "#A/name@value", "#A/name@field"),
+        (EdgeKind::Calls, "#A/go@trait(P)", "#one"),
+        (EdgeKind::Calls, "#A/go@trait(Q)", "#two"),
+        (EdgeKind::Overrides, "#A/go@trait(P)", "#P/go"),
+        (EdgeKind::Overrides, "#A/go@trait(Q)", "#Q/go"),
+        (EdgeKind::Contains, "/value", "/value#f"),
+        (EdgeKind::Calls, "#user", "/value#f"),
+        (EdgeKind::Calls, "#user", "#value"),
+    ] {
+        assert!(
+            publication
+                .edges
+                .iter()
+                .any(|edge| edge.kinds.contains(&kind)
+                    && edge.from.as_str() == format!("{ROOT}{from}")
+                    && edge.to.as_str() == format!("{ROOT}{to}")),
+            "{kind:?} {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn trait_names_use_the_resolved_binding_only_on_collisions() {
+    for different in [false, true] {
+        let (first, second) = if different {
+            (
+                "impl P for A { fn go() { crate::one(); } }",
+                "use crate::Q as P; impl P for A { fn go() { crate::two(); } }",
+            )
+        } else {
+            (
+                "#[cfg(loom)] impl P for A { fn go() {} }",
+                "#[cfg(not(loom))] impl crate::P for A { fn go() {} }",
+            )
+        };
+        let first = format!("use crate::{{A,P}}; {first}");
+        let source = format!("use crate::A; {second}");
+        let analysis = fixture::package_result_with_metadata(
+            ShippedLanguage::Rust,
+            vec![
+                ("src/lib.rs", "pub struct A; pub trait P { fn go(); } pub trait Q { fn go(); } pub fn one() {} pub fn two() {} mod first; mod second;"),
+                ("src/first.rs", first.as_str()),
+                ("src/second.rs", source.as_str()),
+            ],
+            None,
+            Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+        ).expect("package");
+        let mut methods = analysis
+            .publication()
+            .declarations
+            .iter()
+            .filter_map(|row| {
+                row.symbol
+                    .as_str()
+                    .strip_prefix(ROOT)?
+                    .strip_prefix("#A/go")
+            })
+            .collect::<Vec<_>>();
+        methods.sort_unstable();
+        if different {
+            let mut calls = analysis
+                .publication()
+                .edges
+                .iter()
+                .filter(|edge| edge.kinds.contains(&EdgeKind::Calls))
+                .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+                .collect::<Vec<_>>();
+            calls.sort_unstable();
+            assert_eq!(
+                calls,
+                [
+                    (
+                        "rift://symbol/rust/beacon#A/go@trait(P)",
+                        "rift://symbol/rust/beacon#one"
+                    ),
+                    (
+                        "rift://symbol/rust/beacon#A/go@trait(Q)",
+                        "rift://symbol/rust/beacon#two"
+                    ),
+                ]
+            );
+        }
+        assert_eq!(
+            methods,
+            if different {
+                ["@trait(P)", "@trait(Q)"]
+            } else {
+                ["", ""]
+            }
+        );
     }
 }

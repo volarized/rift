@@ -149,7 +149,7 @@ fn pin_lockfile(
             continue;
         };
         let registry = package.source.registry.as_deref().and_then(|endpoint| {
-            if endpoint.trim_end_matches('/') == PYPI_REGISTRY_URL {
+            if is_pypi(endpoint) {
                 Some("pypi.org".to_owned())
             } else {
                 rift_protocol::identity::canonical_registry_endpoint(endpoint).ok()
@@ -212,6 +212,7 @@ fn declare_manifest(
     answer: &mut ContextAnswer,
 ) {
     let sources = document.sources();
+    let mut names = BTreeSet::new();
     let declared = document
         .requirements()
         .filter_map(declared_requirement)
@@ -227,25 +228,29 @@ fn declare_manifest(
                     None => specifier_availability(specifier),
                 },
             };
-            Some(PackageContextEntry::new(
-                PYPI_MANAGER,
-                &name,
-                selector(specifier),
-                availability,
-            ))
+            let availability = if availability == PackageAvailability::Canonical
+                && !document.tool.uv.indexes.public(&name)
+            {
+                PackageAvailability::PrivateRegistry
+            } else {
+                availability
+            };
+            if availability == PackageAvailability::Canonical {
+                names.insert(name.clone());
+            }
+            // A bare requirement has no selector, but its installed version can
+            // still identify the owner of an import.
+            (!specifier.is_empty()).then(|| {
+                PackageContextEntry::new(PYPI_MANAGER, &name, selector(specifier), availability)
+            })
         });
     let declared: Vec<PackageContextEntry> = declared.collect();
-    if !declared.is_empty()
+    if (!declared.is_empty() || !names.is_empty())
         && !answer
             .inputs
             .contains(&file_beside(manifest, UV_LOCK_FILE_NAME))
     {
         let environment = EnvironmentObservation::observe(directory, inputs);
-        let names = declared
-            .iter()
-            .filter(|entry| entry.availability == PackageAvailability::Canonical)
-            .map(|entry| entry.name.clone())
-            .collect();
         if let Some(site) = &environment.site_packages {
             for (name, version, root) in site.declared_roots(&names, inputs) {
                 answer.install_folders.push(InstallFolder {
@@ -293,9 +298,7 @@ impl LockedSource {
             return PackageAvailability::Git;
         }
         match self.registry.as_deref() {
-            Some(registry) if registry.trim_end_matches('/') == PYPI_REGISTRY_URL => {
-                PackageAvailability::Canonical
-            }
+            Some(registry) if is_pypi(registry) => PackageAvailability::Canonical,
             Some(_) => PackageAvailability::PrivateRegistry,
             None => PackageAvailability::Path,
         }
@@ -332,11 +335,111 @@ struct Tool {
     uv: UvTool,
 }
 
-/// The `[tool.uv]` table, the one key this pass reads.
+/// Registry selection shared by dependency collection and static import resolution.
+#[derive(Debug, Default, PartialEq)]
+pub struct UvIndexes {
+    private_default: bool,
+    pins: BTreeMap<String, bool>,
+}
+
+impl UvIndexes {
+    /// Selects the first ordinary index before the default. Explicit indexes are
+    /// eligible only through named pins. A conditional pin must also account for
+    /// the index used when its marker does not apply.
+    #[must_use]
+    pub fn from_table(uv: &toml::Table) -> Self {
+        let indexes = uv
+            .get("index")
+            .and_then(toml::Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let public = |entry: &toml::Value| {
+            entry
+                .get("url")
+                .and_then(toml::Value::as_str)
+                .is_some_and(is_pypi)
+        };
+        let named = indexes
+            .iter()
+            .filter_map(|entry| Some((entry.get("name")?.as_str()?, public(entry))))
+            .collect::<BTreeMap<_, _>>();
+        let first = indexes
+            .iter()
+            .filter(|entry| entry.get("explicit").and_then(toml::Value::as_bool) != Some(true))
+            .min_by_key(|entry| entry.get("default").and_then(toml::Value::as_bool) == Some(true));
+        let private_default = first.is_some_and(|entry| !public(entry));
+        let mut pins = BTreeMap::new();
+        if let Some(sources) = uv.get("sources").and_then(toml::Value::as_table) {
+            for (name, source) in sources {
+                let choices = source
+                    .as_array()
+                    .map_or(std::slice::from_ref(source), Vec::as_slice);
+                let pinned_public = !choices.is_empty()
+                    && choices.iter().all(|choice| {
+                        let Some(table) = choice.as_table() else {
+                            return false;
+                        };
+                        if ["path", "git", "url", "workspace"]
+                            .iter()
+                            .any(|key| table.contains_key(*key))
+                        {
+                            return false;
+                        }
+                        match table.get("index") {
+                            Some(index) => {
+                                index.as_str().and_then(|index| named.get(index)) == Some(&true)
+                                    && (!private_default || !table.contains_key("marker"))
+                            }
+                            None => !private_default,
+                        }
+                    });
+                pins.insert(normalized_name(name), pinned_public);
+            }
+        }
+        Self {
+            private_default,
+            pins,
+        }
+    }
+
+    /// Whether this normalized distribution is selected from `PyPI`.
+    #[must_use]
+    pub fn public(&self, name: &str) -> bool {
+        self.pins
+            .get(name)
+            .copied()
+            .unwrap_or(!self.private_default)
+    }
+
+    /// Number of source entries inspected for this project.
+    #[must_use]
+    pub fn source_count(&self) -> usize {
+        self.pins.len()
+    }
+}
+
+fn is_pypi(endpoint: &str) -> bool {
+    endpoint.trim_end_matches('/') == PYPI_REGISTRY_URL
+}
+
 #[derive(Debug, Default, Deserialize, PartialEq)]
+#[serde(try_from = "toml::Table")]
 struct UvTool {
-    #[serde(default)]
+    indexes: UvIndexes,
     sources: BTreeMap<String, Sources>,
+}
+
+impl TryFrom<toml::Table> for UvTool {
+    type Error = toml::de::Error;
+
+    fn try_from(mut uv: toml::Table) -> Result<Self, Self::Error> {
+        let indexes = UvIndexes::from_table(&uv);
+        let sources = uv
+            .remove("sources")
+            .map(toml::Value::try_into)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self { indexes, sources })
+    }
 }
 
 /// One `[tool.uv.sources]` value: one source, or several split by marker.
@@ -404,9 +507,7 @@ impl Source {
         if self.git.is_some() {
             return Some(PackageAvailability::Git);
         }
-        if self.index.is_some() {
-            return Some(PackageAvailability::PrivateRegistry);
-        }
+        // The manifest selects an index for all registry requirements together.
         Some(PackageAvailability::Canonical)
     }
 }
@@ -480,8 +581,7 @@ pub(crate) fn parse_manifest(bytes: &[u8]) -> Result<Manifest, StaticFileFailure
 
 /// The normalized name and specifier one PEP 508 requirement declares.
 ///
-/// A requirement stating no specifier names no version, so it is not reported: the
-/// context carries one selector per entry and has none to state for it.
+/// An empty specifier still names a distribution in an installed environment.
 fn declared_requirement(requirement: &str) -> Option<(String, &str)> {
     let stated = requirement
         .split_once(MARKER_SEPARATOR)
@@ -504,9 +604,6 @@ fn declared_requirement(requirement: &str) -> Option<(String, &str)> {
                 .map_or("", |(_, after)| after.trim())
         },
     );
-    if specifier.is_empty() {
-        return None;
-    }
     Some((normalized_name(name), specifier))
 }
 
@@ -1011,6 +1108,77 @@ unlocated = { marker = "sys_platform == 'linux'" }
             ],
             "a directory inside the root and a member are project source; an archive \
              inside it is not; a source naming no location leaves the registry deciding"
+        );
+    }
+
+    #[test]
+    fn manifest_indexes_select_public_installed_roots_without_a_lock() {
+        let manifest = r#"[project]
+dependencies = ["PyYAML>=6", "plain>=1", "bare", "conditional>=1", "direct @ https://test/a.whl"]
+[tool.uv.sources]
+pyyaml = {index="public"}
+bare = {index="public"}
+conditional = {index="public", marker="sys_platform == 'linux'"}
+[[tool.uv.index]]
+name = "private"
+url = "https://example.test/simple"
+default = true
+[[tool.uv.index]]
+name = "public"
+url = "https://pypi.org/simple/"
+explicit = true
+"#;
+        let mut inspector =
+            RecordedInspector::default().with_file(format!("{ROOT}/pyproject.toml"), manifest);
+        for (name, module) in [
+            ("PyYAML", "yaml"),
+            ("plain", "plain"),
+            ("bare", "other"),
+            ("conditional", "maybe"),
+        ] {
+            inspector = inspector.with_file(
+                format!("{ROOT}/.venv/lib/python3.12/site-packages/{name}-6.dist-info/RECORD"),
+                format!("{module}/__init__.py,,\n"),
+            );
+        }
+        let answer = context(&["pyproject.toml"], &mut inspector);
+        let roots: Vec<_> = answer
+            .install_folders
+            .iter()
+            .map(|folder| {
+                let InstallLocation::ImportRoot { root, .. } = &folder.location else {
+                    panic!("import root")
+                };
+                let rift_protocol::read::SourceLocation::Dependency { package } = &folder.origin
+                else {
+                    panic!("package")
+                };
+                (
+                    root.as_str(),
+                    package.name.as_str(),
+                    package.registry.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            roots,
+            [
+                ("other", "bare", "pypi.org"),
+                ("yaml", "pyyaml", "pypi.org")
+            ]
+        );
+        assert_eq!(
+            answer
+                .entries
+                .iter()
+                .map(|entry| entry.availability)
+                .collect::<Vec<_>>(),
+            [
+                PackageAvailability::Canonical,
+                PackageAvailability::PrivateRegistry,
+                PackageAvailability::PrivateRegistry,
+                PackageAvailability::Url
+            ]
         );
     }
 

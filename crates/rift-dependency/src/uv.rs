@@ -10,6 +10,7 @@ pub use environment::{
 
 use serde::Deserialize;
 
+pub use context::UvIndexes;
 pub(crate) use context::{Manifest, parse_manifest};
 
 use crate::context::ContextAnswer;

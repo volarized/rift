@@ -316,7 +316,14 @@ impl Source {
             && held.module_path() == placement.module_path()
             && held.rust_inherited_macros() == placement.rust_inherited_macros()
             && held.rust_package() == placement.rust_package();
-        if !is_placed_alike || !self.same_chain_modules(file) {
+        if !is_placed_alike
+            || !self.same_chain_modules(file)
+            || !self
+                .predicates
+                .iter()
+                .map(AsRef::as_ref)
+                .eq(file.condition_texts())
+        {
             return None;
         }
         let (facts, old) = self.facts.upgrade().zip(self.content.upgrade())?;

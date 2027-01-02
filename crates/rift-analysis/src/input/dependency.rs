@@ -8,6 +8,52 @@ use std::collections::BTreeMap;
 
 use super::{ModulePlacementInput, PackageSource};
 
+/// Rust imports can bind several namespaces. Calls and reads share the value
+/// namespace, independently of any type written with the same path.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DependencyUse {
+    Import,
+    Type,
+    Value,
+}
+
+impl DependencyUse {
+    pub(crate) fn for_role(role: rift_core::ReferenceRole) -> Self {
+        use rift_core::ReferenceRole;
+        match role {
+            ReferenceRole::Read | ReferenceRole::Call | ReferenceRole::Write => Self::Value,
+            ReferenceRole::Type => Self::Type,
+            _ => Self::Import,
+        }
+    }
+
+    /// Only a declaration's final component can carry a namespace suffix.
+    fn name(self, member: &str) -> Option<&str> {
+        let Some((name, suffix)) = member.rsplit_once('@') else {
+            return Some(member);
+        };
+        match suffix {
+            "type" if self != Self::Value => Some(name),
+            "value" | "variant" if self != Self::Type => Some(name),
+            "field" | "macro" if self == Self::Import => Some(name),
+            _ if self == Self::Import && suffix.starts_with("trait(") && suffix.ends_with(')') => {
+                Some(name)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn source_path(self, identity: &SymbolAddress) -> Option<Vec<String>> {
+        let path = identity.path();
+        let mut parts = path.as_components().to_vec();
+        if !path.declarations().is_empty() {
+            let member = parts.last_mut()?;
+            member.truncate(self.name(member)?.len());
+        }
+        Some(parts)
+    }
+}
+
 /// An admitted dependency publication and its original selected sources.
 ///
 /// The caller supplies a publication accepted from the selected immutable release.
@@ -44,6 +90,23 @@ impl<'input> PackageDependency<'input> {
         self.name
     }
 
+    pub(crate) const fn manifest_path(self) -> &'input rift_core::ProjectPath {
+        self.manifest.path()
+    }
+
+    /// Cargo exposes the selected library under its own name unless the
+    /// consumer renamed the dependency in its manifest.
+    pub(crate) fn crate_binding(self) -> Option<String> {
+        let SymbolNamespace::Package { name, .. } = &self.publication.namespace else {
+            return None;
+        };
+        if self.name == name {
+            self.publication.library.clone()
+        } else {
+            Some(self.name.replace('-', "_"))
+        }
+    }
+
     /// Original selected dependency source bytes.
     #[must_use]
     pub const fn sources(self) -> &'input [PackageSource<'input>] {
@@ -74,7 +137,7 @@ impl<'input> PackageDependency<'input> {
         {
             return Err(invalid());
         }
-        let metadata: CargoDependencies = toml::from_str(manifest.text()).map_err(|_| invalid())?;
+        let metadata = CargoDependencies::read(manifest.text())?;
         let RevisionPoint::Release(SymbolNamespace::Package { manager, name, .. }, version) =
             release.point()
         else {
@@ -113,8 +176,7 @@ impl<'input> PackageDependency<'input> {
         {
             return Err(invalid());
         }
-        let metadata: CargoDependencies =
-            toml::from_str(self.manifest.text()).map_err(|_| invalid())?;
+        let metadata = CargoDependencies::read(self.manifest.text())?;
         let SymbolNamespace::Package { manager, name, .. } = input.namespace() else {
             return Err(invalid());
         };
@@ -145,15 +207,35 @@ impl<'input> PackageDependency<'input> {
         self,
         path: &[String],
         language: &rift_protocol::read::Language,
+        usage: DependencyUse,
         work: &mut usize,
     ) -> Option<(
         rift_protocol::identity::SymbolAddress,
         &'input PackageSymbol,
         &'input PackageSourceUnit,
     )> {
-        if path.first()?.as_str() != self.name {
+        let (head, tail) = path.split_first()?;
+        if *head != self.crate_binding()? {
             return None;
         }
+        self.export(tail, language, usage, work)
+    }
+
+    /// Once the consumer's crate binding is resolved, compare the entire
+    /// path starting at the published library, including every submodule.
+    pub(crate) fn export(
+        self,
+        tail: &[String],
+        language: &rift_protocol::read::Language,
+        usage: DependencyUse,
+        work: &mut usize,
+    ) -> Option<(
+        SymbolAddress,
+        &'input PackageSymbol,
+        &'input PackageSourceUnit,
+    )> {
+        let mut requested = vec![self.publication.library.clone()?];
+        requested.extend_from_slice(tail);
         let mut found = None;
         for object in &self.publication.objects {
             charge(work, 1);
@@ -163,7 +245,7 @@ impl<'input> PackageDependency<'input> {
             charge(work, identity.as_str().len());
             if crate::analyzer::object_has_owner(object, &self.publication.namespace)
                 && identity.language() == *language
-                && identity.qualified_path().get(1..) == path.get(1..)
+                && usage.source_path(identity).as_deref() == Some(requested.as_slice())
                 && found.replace(identity).is_some()
             {
                 return None;
@@ -236,7 +318,7 @@ impl<'input> PackageDependency<'input> {
             object.fqdn.as_ref() == Some(identity)
         })?;
         if object.language != parsed.language()
-            || parsed.qualified_path().last() != Some(&object.name)
+            || DependencyUse::Import.source_path(&parsed)?.last() != Some(&object.name)
         {
             return None;
         }
@@ -313,6 +395,24 @@ struct CargoDependencies {
     dependencies: BTreeMap<String, CargoDependency>,
 }
 
+impl CargoDependencies {
+    fn read(text: &str) -> Result<Self, RiftError> {
+        let table = toml::from_str::<toml::Table>(text).map_err(|_| invalid())?;
+        let patches = crate::static_resolution::patched_crates(&table);
+        let mut metadata: Self = toml::Value::Table(table)
+            .try_into()
+            .map_err(|_| invalid())?;
+        metadata.dependencies.retain(|name, selector| {
+            let selected = match selector {
+                CargoDependency::Version(_) => None,
+                CargoDependency::Selected(entry) => entry.package.as_ref(),
+            };
+            !patches.contains(selected.unwrap_or(name))
+        });
+        Ok(metadata)
+    }
+}
+
 #[derive(Deserialize)]
 struct CargoPackage {
     name: String,
@@ -331,6 +431,8 @@ struct CargoSelection {
     version: Option<String>,
     package: Option<String>,
     registry: Option<String>,
+    #[serde(rename = "registry-index")]
+    registry_index: Option<String>,
     path: Option<String>,
     git: Option<String>,
     workspace: Option<bool>,
@@ -342,6 +444,7 @@ impl CargoDependency {
             Self::Version(version) => (binding, version.as_str()),
             Self::Selected(selected) => {
                 if selected.registry.is_some()
+                    || selected.registry_index.is_some()
                     || selected.path.is_some()
                     || selected.git.is_some()
                     || selected.workspace.is_some()
@@ -382,6 +485,7 @@ impl CargoDependency {
                 selected.package.as_deref().unwrap_or(binding) == name
                     && selected.version.as_deref() == Some(expected.as_str())
                     && selected.registry.is_none()
+                    && selected.registry_index.is_none()
                     && selected.path.is_none()
                     && selected.git.is_none()
                     && selected.workspace.is_none()
@@ -400,6 +504,13 @@ pub(crate) mod tests {
     const TARGET: &str = "pub trait Serialize {}";
 
     pub(crate) fn fixture(check: impl FnOnce(PackageDependency<'_>, ModulePlacementInput<'_>)) {
+        fixture_with_library("serde_core", check);
+    }
+
+    fn fixture_with_library(
+        library: &str,
+        check: impl FnOnce(PackageDependency<'_>, ModulePlacementInput<'_>),
+    ) {
         let package = PackageIdentity {
             manager: "cargo".to_owned(),
             registry: "crates.io".to_owned(),
@@ -421,10 +532,10 @@ pub(crate) mod tests {
         let sources = [PackageSource::new(&root, TARGET)
             .with_source_unit(&unit, &origin)
             .expect("source")];
-        let metadata = [PackageSource::new(
-            &manifest_path,
-            "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n",
-        )];
+        let cargo = format!(
+            "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\nname='{library}'\npath='src/lib.rs'\n"
+        );
+        let metadata = [PackageSource::new(&manifest_path, &cargo)];
         let limits = ExactPackageLimits::new(4, 1_048_576);
         let target = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
             .expect("target input")
@@ -494,6 +605,69 @@ pub(crate) mod tests {
             .iter()
             .position(|row| &row.symbol == target)
             .expect("observed declaration")
+    }
+
+    #[test]
+    fn renamed_dependency_uses_the_library_target_and_exact_module() {
+        fixture_with_library("engine", |dependency, _| {
+            let renamed = PackageDependency {
+                name: "wrapper",
+                ..dependency
+            };
+            let language = identity(dependency).language();
+            let (selected, _, _) = renamed
+                .target(
+                    &["wrapper".into(), "Serialize".into()],
+                    &language,
+                    DependencyUse::Import,
+                    &mut 0,
+                )
+                .expect("library export");
+            assert!(selected.as_str().ends_with("/engine#Serialize"));
+            assert!(
+                renamed
+                    .target(
+                        &["wrapper".into(), "inner".into(), "Serialize".into()],
+                        &language,
+                        DependencyUse::Import,
+                        &mut 0
+                    )
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn dependency_target_keeps_the_entry_module_when_names_collide() {
+        fixture(|dependency, _| {
+            let target = identity(dependency);
+            let mut publication = dependency.publication.clone();
+            let mut internal = publication
+                .objects
+                .iter()
+                .find(|object| object.fqdn.as_ref() == Some(target))
+                .expect("trait")
+                .clone();
+            internal.fqdn =
+                Some(SymbolAddress::parse("rift://symbol/rust/inner#Serialize").expect("internal"));
+            publication.objects.insert(0, internal);
+            for name in ["serde_core", "renamed"] {
+                let changed = PackageDependency {
+                    name,
+                    publication: &publication,
+                    ..dependency
+                };
+                let (selected, _, _) = changed
+                    .target(
+                        &[name.to_owned(), "Serialize".to_owned()],
+                        &target.language(),
+                        DependencyUse::Import,
+                        &mut 0,
+                    )
+                    .expect("entry");
+                assert_eq!(&selected, target);
+            }
+        });
     }
 
     #[test]

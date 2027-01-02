@@ -316,9 +316,17 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
             ],
         );
         let view = index.symbol_view().expect("symbols");
-        for (name, kind, total) in [
-            ("task#Task", "struct", 4),
-            ("task#Task/size", "field_declaration", 2),
+        // Only the type has several declarations. The field and method have distinct owners in source.
+        let facade = format!("src/{module}.rs");
+        for (name, kind, total, path) in [
+            ("task#Task", "struct", 4, "src/task.rs"),
+            (
+                "task#Task/size@field",
+                "field_declaration",
+                1,
+                "src/task.rs",
+            ),
+            ("task#Task/size@value", "function", 1, facade.as_str()),
         ] {
             let id = rift_protocol::identity::SymbolAddress::parse(&format!(
                 "rift://symbol/rust/fixture/{name}"
@@ -342,7 +350,7 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
                 (total, kind),
                 "{module}: {name}"
             );
-            assert_eq!(held[0].file.path().as_str(), "src/task.rs");
+            assert_eq!(held[0].file.path().as_str(), path);
             let mut spans = candidate_source_spans(&index, &id);
             spans.sort();
             assert_eq!(spans.len(), count);
@@ -473,7 +481,12 @@ fn test_rust_local_type_keeps_its_members_and_nested_callables() {
         &TextFileInclusion::default(),
     )
     .expect("index");
-    for (from, to) in [("#root/Task", "/Task/open"), ("/Task/open", "/open/next")] {
+    // The inherent method owns next. The trait method is a separate member of Task.
+    for (from, to) in [
+        ("#root/Task", "#root/Task/open@value"),
+        ("#root/Task", "#root/Task/open@trait(root::Run)"),
+        ("#root/Task/open@value", "#root/Task/open/next"),
+    ] {
         assert!(
             owned_occurrences(&index)
                 .into_iter()
@@ -643,11 +656,33 @@ fn test_rust_default_features_keep_active_facts_and_refuse_unknown_conditions() 
                 .iter()
                 .any(|from| occurrence_owner(&edge).as_str().ends_with(from))
     }));
-    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
-        ["/inactive_module", "/uncertain_module"]
+    // Inside either module the call and its target have the same gate.
+    // The gate does not expose a function to an unguarded caller.
+    for module in ["inactive_module", "uncertain_module"] {
+        let owner = format!("rift://symbol/rust/fixture/{module}");
+        let leaf = format!("{owner}#leaf");
+        let root = format!("{owner}#root");
+        let edges = owned_occurrences(&index);
+        let mut internal = edges
             .iter()
-            .any(|part| occurrence_owner(&edge).as_str().contains(part))
-    }));
+            .filter(|edge| occurrence_owner(edge).as_str().starts_with(&owner))
+            .map(|edge| {
+                (
+                    edge.kinds[0],
+                    occurrence_owner(edge).as_str(),
+                    edge.target.candidate.owner.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut expected = [
+            (EdgeKind::Contains, owner.as_str(), leaf.as_str()),
+            (EdgeKind::Contains, owner.as_str(), root.as_str()),
+            (EdgeKind::Calls, root.as_str(), leaf.as_str()),
+        ];
+        expected.sort_unstable();
+        internal.sort_unstable();
+        assert_eq!(internal, expected);
+    }
     assert!(owned_occurrences(&index).into_iter().any(|edge| {
         edge.kinds[0] == EdgeKind::Aliases
             && edge
@@ -1004,19 +1039,19 @@ fn test_rust_field_reads_keep_stored_calls_and_refuse_method_values() {
             .iter()
             .all(|record| record.identity().is_some())
     );
-    for from in ["#Item/value", "#Item/call"] {
+    // self.value reads the field. In self.value() both the read of the callee and
+    // the call select the method, even though its name also denotes a field.
+    for (from, to) in [
+        ("#Item/value@value", "#Item/value@field"),
+        ("#Item/call", "#Item/value@value"),
+    ] {
         assert!(
             owned_occurrences(&index)
                 .into_iter()
                 .any(|edge| edge.kinds[0] == EdgeKind::Reads
                     && occurrence_owner(&edge).as_str().ends_with(from)
-                    && edge
-                        .target
-                        .candidate
-                        .owner
-                        .as_str()
-                        .ends_with("#Item/value")),
-            "missing read from {from}"
+                    && edge.target.candidate.owner.as_str().ends_with(to)),
+            "missing read from {from} to {to}"
         );
     }
     assert!(owned_occurrences(&index).into_iter().any(|edge| {
@@ -1027,11 +1062,18 @@ fn test_rust_field_reads_keep_stored_calls_and_refuse_method_values() {
                 .candidate
                 .owner
                 .as_str()
-                .ends_with("#Item/value")
+                .ends_with("#Item/value@value")
     }));
     assert!(!owned_occurrences(&index).into_iter().any(|edge| {
         edge.kinds[0] == EdgeKind::Reads
-            && occurrence_owner(&edge).as_str().ends_with("#Item/invalid")
+            && (occurrence_owner(&edge).as_str().ends_with("#Item/invalid")
+                || (occurrence_owner(&edge).as_str().ends_with("#Item/call")
+                    && edge
+                        .target
+                        .candidate
+                        .owner
+                        .as_str()
+                        .ends_with("#Item/value@field")))
     }));
 }
 
@@ -1710,8 +1752,7 @@ fn has_edge(index: &WorkspaceIndex, kind: EdgeKind, from: &str, to: &str) -> boo
 
 #[test]
 fn test_rust_alternative_path_modules_keep_every_declaration_identity() {
-    // Alternative `#[path]` files of one module keep searchable declarations; only the
-    // admitted alternative contributes resolved facts.
+    // Each alternative has its own declarations and can refer to them from its body.
     let manifest = "[package]\nname='fixture'\nversion='0.1.0'\n[features]\nalternate=[]\n";
     let library = "#[cfg(feature = \"alternate\")]\n#[path = \"other.rs\"]\nmod imp;\n#[cfg(not(feature = \"alternate\"))]\n#[path = \"default.rs\"]\nmod imp;\n#[cfg(not(feature = \"alternate\"))]\n#[path = \"first.rs\"]\nmod pick;\n#[cfg(feature = \"alternate\")]\n#[path = \"second.rs\"]\nmod pick;\npub mod item { pub struct Item; }\npub fn run() -> u8 { imp::read() + pick::read() }\n";
     let module =
@@ -1769,33 +1810,58 @@ fn test_rust_alternative_path_modules_keep_every_declaration_identity() {
             "missing {from} -> {to}"
         );
     }
-    // Inactive alternatives contribute no resolved facts, and the unrelated `item::Item`
-    // keeps its own identity.
-    let mut inactive = vec!["src/other.rs", "src/second.rs"];
-    for edge in owned_occurrences(&index) {
-        let unit = occurrence_support::binding(&edge.source).unit().to_string();
-        // Each inactive file still states that Item contains value.
-        if let Some(at) = inactive.iter().position(|path| unit.ends_with(path)) {
-            assert_eq!(edge.kinds, [EdgeKind::Contains]);
-            let owner = occurrence_owner(&edge).as_str();
-            assert!(owner.ends_with("#Item"));
-            assert_eq!(
-                edge.target.candidate.owner.as_str(),
-                format!("{owner}/value")
-            );
-            inactive.remove(at);
-            continue;
-        }
-        assert!(
-            !unit.ends_with("other.rs") && !unit.ends_with("second.rs"),
-            "fact from an inactive alternative: {edge:?}"
+    check_alternative_sites(&index);
+}
+
+fn check_alternative_sites(index: &WorkspaceIndex) {
+    let edges = owned_occurrences(index);
+    // Both files contain the same code. Each constructor, field use and
+    // containment site must select the declaration from its own file.
+    let internal = |path: &str| {
+        let mut rows = edges
+            .iter()
+            .filter(|edge| occurrence_support::path(&edge.source) == path)
+            .map(|edge| {
+                let target = edge.target.source.as_ref().expect("local declaration");
+                assert_eq!(occurrence_support::path(target), path, "{edge:?}");
+                let site = occurrence_support::binding(&edge.source).range();
+                (
+                    edge.kinds[0],
+                    site.start(),
+                    site.end(),
+                    occurrence_owner(edge).as_str(),
+                    edge.target.candidate.owner.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows
+    };
+    for (name, selected, alternative) in [
+        ("imp", "src/default.rs", "src/other.rs"),
+        ("pick", "src/first.rs", "src/second.rs"),
+    ] {
+        let rows = internal(selected);
+        assert_eq!(internal(alternative), rows);
+        let item = format!("rift://symbol/rust/fixture/{name}#Item");
+        let value = format!("{item}/value");
+        assert_eq!(
+            rows.iter()
+                .filter(|(kind, _, _, from, to)| {
+                    *kind == EdgeKind::Contains && *from == item && *to == value
+                })
+                .count(),
+            1
         );
         assert!(
-            !edge.target.candidate.owner.as_str().ends_with("/item#Item")
-                || edge.kinds[0] == EdgeKind::Contains
+            rows.iter()
+                .any(|(kind, _, _, _, to)| *kind == EdgeKind::Calls && *to == item)
         );
     }
-    assert!(inactive.is_empty(), "{inactive:?}");
+    assert!(edges.iter().all(|edge| {
+        !edge.target.candidate.owner.as_str().ends_with("/item#Item")
+            || edge.kinds[0] == EdgeKind::Contains
+    }));
 }
 
 const PLAIN_MANIFEST: &str = "[package]\nname='fixture'\nversion='0.1.0'\n";
@@ -1925,13 +1991,26 @@ fn test_rust_inactive_alternative_modules_are_never_endpoints() {
             .iter()
             .any(|part| part == "imp")
     };
+    // The module declaration belongs to io even in a disabled branch.
+    // No use of Write in the selected build may resolve through that declaration.
+    let mut declarations = 0;
     for edge in owned_occurrences(&index) {
-        assert!(
-            !in_alternative(&edge.target.candidate.owner)
-                || in_alternative(occurrence_owner(&edge)),
-            "inactive alternative endpoint: {edge:?}"
-        );
+        if in_alternative(&edge.target.candidate.owner) && !in_alternative(occurrence_owner(&edge))
+        {
+            assert_eq!(edge.kinds, [EdgeKind::Contains]);
+            assert_eq!(
+                occurrence_owner(&edge).as_str(),
+                "rift://symbol/rust/fixture/io"
+            );
+            assert_eq!(
+                edge.target.candidate.owner.as_str(),
+                "rift://symbol/rust/fixture/io/imp"
+            );
+            assert_eq!(occurrence_support::path(&edge.source), "src/io/mod.rs");
+            declarations += 1;
+        }
     }
+    assert_eq!(declarations, 1);
 }
 
 #[test]
@@ -1944,7 +2023,7 @@ fn test_rust_enclosing_trait_implementation_selects_its_member() {
         &index,
         EdgeKind::Calls,
         "#Error/wrap",
-        "#Error/make"
+        "#Error/make@trait(t::A)"
     ));
     let calls = owned_occurrences(&index)
         .into_iter()
@@ -1960,7 +2039,7 @@ fn test_rust_enclosing_trait_implementation_selects_its_member() {
             .candidate
             .owner
             .as_str()
-            .ends_with("#Error/make")
+            .ends_with("#Error/make@trait(t::B)")
     );
 }
 
@@ -1999,13 +2078,13 @@ fn test_rust_trait_path_calls_select_the_argument_implementation() {
         &index,
         EdgeKind::Calls,
         "#Reader/fmt",
-        "#Inner/fmt"
+        "#Inner/fmt@trait(std::fmt::Display)"
     ));
     assert!(has_edge(
         &index,
         EdgeKind::Calls,
         "#Reader/debug",
-        "#Inner/fmt"
+        "#Inner/fmt@trait(std::fmt::Debug)"
     ));
     // No local implementation answers them; the trait method itself is a standard-library
     // target (D23), spelled through `use std::fmt`.
@@ -2764,7 +2843,7 @@ fn test_rust_target_conditions_store_facts_of_the_host_target() {
         "[package]\nname='fixture'\nversion='0.1.0'\n[features]\ndefault=['std']\nstd=[]\n",
         &[(
             "src/lib.rs",
-            "pub struct Item { pub value: usize }\npub fn leaf() -> usize { 1 }\nimpl Item {\n    #[cfg(feature = \"std\")]\n    pub fn by_feature(&self) -> usize { leaf() + self.value }\n    #[cfg(unix)]\n    pub fn by_unix(&self) -> usize { leaf() + self.value }\n    #[cfg(any(unix, windows, target_os = \"wasi\"))]\n    pub fn by_any_target(&self) -> usize { leaf() + self.value }\n    #[cfg(all(feature = \"std\", any(unix, windows)))]\n    pub fn by_feature_and_target(&self) -> usize { leaf() + self.value }\n    #[cfg(not(target_os = \"emscripten\"))]\n    pub fn by_not_target(&self) -> usize { leaf() + self.value }\n    #[cfg(windows)]\n    pub fn by_windows(&self) -> usize { leaf() + self.value }\n    #[cfg(all(unix, custom))]\n    pub fn by_unknown(&self) -> usize { leaf() + self.value }\n    pub fn plain(&self) -> usize { leaf() + self.value }\n}\n#[cfg(unix)]\npub fn native() -> usize { 1 }\n#[cfg(windows)]\npub fn native() -> usize { 2 }\npub fn caller() -> usize { native() }\n",
+            "pub struct Item { pub value: usize }\npub fn leaf() -> usize { 1 }\nimpl Item {\n    #[cfg(feature = \"std\")]\n    pub fn by_feature(&self) -> usize { leaf() + self.value }\n    #[cfg(unix)]\n    pub fn by_unix(&self) -> usize { leaf() + self.value }\n    #[cfg(any(unix, windows, target_os = \"wasi\"))]\n    pub fn by_any_target(&self) -> usize { leaf() + self.value }\n    #[cfg(all(feature = \"std\", any(unix, windows)))]\n    pub fn by_feature_and_target(&self) -> usize { leaf() + self.value }\n    #[cfg(not(target_os = \"emscripten\"))]\n    pub fn by_not_target(&self) -> usize { leaf() + self.value }\n    #[cfg(windows)]\n    pub fn by_windows(&self) -> usize { leaf() + self.value }\n    #[cfg(all(unix, custom))]\n    pub fn by_unknown(&self) -> usize { leaf() + self.value }\n    pub fn plain(&self) -> usize { leaf() + self.value }\n}\n#[cfg(unix)]\npub fn native() -> usize { 1 }\n#[cfg(windows)]\npub fn native() -> usize { 2 }\npub fn caller() -> usize { native() }\npub fn probe(item: &Item) { item.by_feature(); item.by_unix(); item.by_any_target(); item.by_feature_and_target(); item.by_not_target(); item.by_windows(); item.by_unknown(); item.plain(); }\n",
         )],
     );
     for (method, active) in [
@@ -2783,12 +2862,15 @@ fn test_rust_target_conditions_store_facts_of_the_host_target() {
             (EdgeKind::Calls, from.as_str(), "/fixture#leaf"),
             (EdgeKind::Reads, from.as_str(), "#Item/value"),
         ] {
-            assert_eq!(
-                has_edge(&index, kind, from, to),
-                active,
-                "{kind:?} {from} -> {to}"
-            );
+            // leaf and value are available whenever the method is compiled.
+            assert!(has_edge(&index, kind, from, to), "{kind:?} {from} -> {to}");
         }
+        // A caller outside the condition sees only this host's methods.
+        assert_eq!(
+            has_edge(&index, EdgeKind::Calls, "/fixture#probe", &from),
+            active,
+            "{method}"
+        );
     }
     assert!(
         has_edge(
@@ -2797,7 +2879,7 @@ fn test_rust_target_conditions_store_facts_of_the_host_target() {
             "/fixture#caller",
             "/fixture#native"
         ),
-        "the inactive alternative leaves the active declaration as the one target"
+        "the host declaration remains a target of the unguarded caller"
     );
     let view = index.symbol_view().expect("symbols");
     assert!(
@@ -3071,43 +3153,14 @@ fn test_rust_target_conditions_on_modules_keep_every_row_of_the_active_target() 
             assert_eq!(found, expected, "{condition}");
         }
     }
-    // Only physical containment survives. The crate contains its own
-    // declarations even when the module or its items are inactive.
-    let contains = |module: &str, from: &str, to: &str| {
-        let path = format!("rift://symbol/rust/fixture{module}");
-        (
-            EdgeKind::Contains,
-            format!("{path}{from}"),
-            format!("{path}{to}"),
-        )
-    };
-    let nested = |module: &str| {
-        [
-            contains(module, "#Shape", "#Shape/area"),
-            contains(module, "#Square", "#Square/side"),
-        ]
-    };
-    let [area, side] = nested("/m");
-    let file = [area.clone(), side.clone(), contains("", "", "/m")];
-    let inline = [
-        contains("/m", "", "#Shape"),
-        area,
-        contains("/m", "", "#Square"),
-        side,
-        contains("/m", "", "#helper"),
-        contains("", "", "/m"),
-    ];
-    let [area, side] = nested("");
-    let root = [
-        area,
-        side,
-        contains("", "", "#Shape"),
-        contains("", "", "#Square"),
-        contains("", "", "#helper"),
-    ];
+    // In each placement all sites and their targets share the condition.
+    // The extra pass can add rows in a different order. Compare every copy.
     for condition in [other.to_owned(), format!("all(feature = \"std\", {other})")] {
-        let expected: [&[_]; 5] = [&file, &file, &inline, &root, &root];
-        for (found, reference) in conditioned(&condition).into_iter().zip(expected) {
+        let expected = [&file, &file, &inline, &root, &root];
+        for (mut found, reference) in conditioned(&condition).into_iter().zip(expected) {
+            let mut reference = reference.clone();
+            found.sort_unstable();
+            reference.sort_unstable();
             assert_eq!(found, reference, "{condition}");
         }
     }

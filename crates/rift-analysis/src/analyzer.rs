@@ -962,6 +962,12 @@ fn publish(
         PackagePublication {
             occurrences: records.occurrences,
             analyzer_revision: analyzer_revision(),
+            library: module::library(&input.module_placement_input()).map(|(_, name)| name),
+            target: input
+                .module_placement_input()
+                .rust_target()
+                .filter(|_| ShippedLanguage::of(input.language()) == Some(ShippedLanguage::Rust))
+                .map(|target| target.triple().to_owned()),
             namespace: package.clone(),
             revision,
 
@@ -1745,6 +1751,21 @@ impl Records {
         let path = ProjectPath(held.placement.unit().key().as_str().to_owned());
         let unit = wire_unit(held.placement.unit());
         let source = held.file.source();
+        if let Some(facts) = held.file.syntax().static_facts()
+            && !facts.unread_places().is_empty()
+        {
+            self.warn(PackageAnalysisWarning::SyntaxError {
+                path: path.clone(),
+                places: facts
+                    .unread_places()
+                    .iter()
+                    .map(|range| TextRange {
+                        start: range.start,
+                        end: range.end,
+                    })
+                    .collect(),
+            });
+        }
         let needs_document = documentation_format(held.file.path().as_str())
             != Some(DocumentationSourceFormat::Notebook);
         let utf8_to_original =
@@ -2212,11 +2233,15 @@ impl Records {
             {
                 continue;
             }
-            let assembled = semantics.assembled_record(record).ok_or_else(|| {
-                errors::analysis::package_provider_failed()
-                    .package(package_label(owner))
-                    .error()
-            })?;
+            // graph_edges reads relationships once. The symbol here uses only the
+            // declaration facts, including for records without a logical address.
+            let assembled = semantics
+                .assembled_declaration_facts(record)
+                .ok_or_else(|| {
+                    errors::analysis::package_provider_failed()
+                        .package(package_label(owner))
+                        .error()
+                })?;
             let facts = assembled.facts().ok_or_else(|| {
                 errors::analysis::package_provider_failed()
                     .package(package_label(owner))

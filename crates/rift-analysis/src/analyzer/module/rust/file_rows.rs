@@ -841,8 +841,12 @@ impl<'held> FileRows<'held> {
         anchors
     }
 
-    /// The [`path_key`] of each of `anchors` that stands outside the module of its file,
-    /// when the rows of the file at `path` say so.
+    /// The declared names and imports already collected for implementation placement.
+    pub(super) fn type_rows(&self) -> &BTreeMap<String, Arc<implementations::FileTypes>> {
+        &self.made.types
+    }
+
+    /// Paths of anchors moved outside the module of this file.
     pub(super) fn moved_paths(&self, path: &str, anchors: &FileAnchors) -> Option<Vec<String>> {
         if let Some(moved) = self.made.moved.get(path) {
             return Arc::ptr_eq(&moved.anchors, anchors)

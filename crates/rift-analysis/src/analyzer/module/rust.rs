@@ -34,12 +34,13 @@ mod manifest_changes;
 mod manifests;
 mod module_scope;
 mod module_sources;
+mod namespaces;
 mod reexports;
 mod shared;
 mod thread_locals;
 
 pub(crate) use manifest_changes::{CargoTargets, ManifestChanges};
-pub(crate) use manifests::{CargoManifest, CargoManifests};
+pub(crate) use manifests::CargoManifests;
 pub(crate) use shared::SharedRustModule;
 
 pub(crate) use module_scope::file_scope;
@@ -196,6 +197,7 @@ pub(super) fn prepare_with(
             retain_root_anchor(input, path, &inventory, namespace, &mut prepared);
         }
     }
+    namespaces::separate(selected, &mut prepared, rows);
     prepared
 }
 
@@ -3457,11 +3459,14 @@ fn external_target(
         if *work > work_max {
             return None;
         }
-        if dependency.name() != path.first()?.as_str() {
+        let Some((identity, declaration, unit)) = dependency.target(
+            path,
+            &ShippedLanguage::Rust.language(),
+            crate::input::DependencyUse::Import,
+            work,
+        ) else {
             continue;
-        }
-        let (identity, declaration, unit) =
-            dependency.target(path, &ShippedLanguage::Rust.language(), work)?;
+        };
         let name = SymbolAddress::parse(identity.as_str())
             .ok()?
             .qualified_path()

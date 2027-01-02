@@ -156,7 +156,7 @@ impl WorkspaceRules {
     }
 
     /// Whether the workspace holds the package in `directory`. The root is part of one.
-    fn holds(&self, directory: &str) -> bool {
+    pub(super) fn holds(&self, directory: &str) -> bool {
         !self.folders.is_empty()
             && (directory.is_empty()
                 || self

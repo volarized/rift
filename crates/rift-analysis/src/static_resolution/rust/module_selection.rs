@@ -193,7 +193,11 @@ impl NamedFile {
         if file.item_admission(symbol.item_range.start).admitted() != Some(true) {
             return None;
         }
-        let inline = inline_modules(file, symbol)?;
+        Self::written(file, symbol, false)
+    }
+
+    fn written(file: &File<'_>, symbol: &SyntaxSymbol, conditional: bool) -> Option<Self> {
+        let inline = inline_modules(file, symbol, conditional)?;
         let folders = module_folders(file, &inline)?;
         match &symbol.module_path {
             Some(RustModulePath::Literal { path, .. }) => {
@@ -248,12 +252,26 @@ impl NamedFile {
     }
 }
 
+/// The physical file selected by this outline if its predicate holds.
+pub(in crate::static_resolution) fn conditional_file(
+    file: &File<'_>,
+    symbol: &SyntaxSymbol,
+    paths: &[&ProjectPath],
+) -> Option<String> {
+    Some(
+        NamedFile::written(file, symbol, true)?
+            .among(paths)?
+            .to_owned(),
+    )
+}
+
 /// The names of the inline modules around a `mod` item, outermost first. `None` when one
 /// of them has a `#[path]` or a condition, or is no single module of the file: the folder
 /// they name is unknown.
 fn inline_modules<'a, 'source: 'a>(
     file: &File<'source>,
     symbol: &'a SyntaxSymbol,
+    conditional: bool,
 ) -> Option<Vec<&'a str>> {
     let mut names = Vec::new();
     let mut container = symbol.container.as_deref();
@@ -262,7 +280,7 @@ fn inline_modules<'a, 'source: 'a>(
         if !RustSymbolKind::Module.matches(module.kind)
             || module.body_range.is_none()
             || !matches!(module.module_path, None | Some(RustModulePath::Absent))
-            || file.conditional(module.item_range)
+            || (!conditional && file.conditional(module.item_range))
         {
             return None;
         }

@@ -610,6 +610,21 @@ fn rust_child_arguments_follow_edits_to_inherited_macros() {
     assert_eq!(calls(&warm), 0);
 }
 
+// The two conditional bodies can both call unconditional helpers.
+// Only the function selected by the compiling crate is visible from probe.
+fn configured_calls(view: &WorkspaceSemantics) -> Vec<&str> {
+    let mut calls = view
+        .static_occurrences()
+        .filter(|row| row.role == rift_core::ReferenceRole::Call)
+        .map(|row| match &row.target {
+            rift_provider::NormalizedTarget::Symbol(target) => target.as_str(),
+            rift_provider::NormalizedTarget::Contribution(_) => "unresolved",
+        })
+        .collect::<Vec<_>>();
+    calls.sort_unstable();
+    calls
+}
+
 #[test]
 fn shared_calls_reread_only_the_features_of_the_compiling_crate() {
     const LEFT: Text = (
@@ -635,27 +650,29 @@ fn shared_calls_reread_only_the_features_of_the_compiling_crate() {
             "left/right/src/shared.rs",
             r#"pub fn wide(){} pub fn narrow(){}
           #[cfg(feature="wide")] pub fn enabled(){wide();}
-          #[cfg(not(feature="wide"))] pub fn disabled(){narrow();}"#,
+          #[cfg(not(feature="wide"))] pub fn disabled(){narrow();}
+            pub fn probe(){enabled(); disabled();}"#,
         ),
     ]);
     let check = |view: &WorkspaceSemantics, right: &str| {
-        let mut found = view
-            .static_occurrences()
-            .filter(|row| row.role == rift_core::ReferenceRole::Call)
-            .map(|row| match &row.target {
-                rift_provider::NormalizedTarget::Symbol(target) => target.as_str(),
-                rift_provider::NormalizedTarget::Contribution(_) => "unresolved",
-            })
-            .collect::<Vec<_>>();
-        found.sort_unstable();
-        assert_eq!(found, ["rift://symbol/rust/left/shared#wide", right]);
+        assert_eq!(
+            configured_calls(view),
+            [
+                "rift://symbol/rust/left/shared#enabled",
+                "rift://symbol/rust/left/shared#narrow",
+                "rift://symbol/rust/left/shared#wide",
+                right,
+                "rift://symbol/rust/right/shared#narrow",
+                "rift://symbol/rust/right/shared#wide",
+            ]
+        );
     };
     let before = build(&files, &[ROOT, LEFT, RIGHT], 1, None);
-    check(&before, "rift://symbol/rust/right/shared#narrow");
+    check(&before, "rift://symbol/rust/right/shared#disabled");
     let warm = build(&files, &[ROOT, LEFT, WIDE], 2, Some(&before));
     let cold = build(&files, &[ROOT, LEFT, WIDE], 2, None);
     assert_equals_cold(&warm, &cold, "projected package features changed");
-    check(&warm, "rift://symbol/rust/right/shared#wide");
+    check(&warm, "rift://symbol/rust/right/shared#enabled");
 }
 
 #[test]
@@ -742,20 +759,20 @@ fn a_discovered_target_keeps_its_features_when_another_file_becomes_shared() {
                 "a/b/src/configured.rs",
                 r#"fn wide() {} fn narrow() {}
             #[cfg(feature="wide")] fn enabled(){wide();}
-            #[cfg(not(feature="wide"))] fn disabled(){narrow();}"#,
+            #[cfg(not(feature="wide"))] fn disabled(){narrow();}
+            pub fn probe(){enabled(); disabled();}"#,
             ),
         ])
     };
     let check = |view: &WorkspaceSemantics| {
-        let calls = view
-            .static_occurrences()
-            .filter(|row| row.role == rift_core::ReferenceRole::Call)
-            .map(|row| match &row.target {
-                rift_provider::NormalizedTarget::Symbol(target) => target.as_str(),
-                rift_provider::NormalizedTarget::Contribution(_) => "unresolved",
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(calls, ["rift://symbol/rust/check/configured#wide"]);
+        assert_eq!(
+            configured_calls(view),
+            [
+                "rift://symbol/rust/check/configured#enabled",
+                "rift://symbol/rust/check/configured#narrow",
+                "rift://symbol/rust/check/configured#wide",
+            ]
+        );
     };
     let before_files = files("pub fn helper() {}");
     let before = build(&before_files, MANIFESTS, 1, None);

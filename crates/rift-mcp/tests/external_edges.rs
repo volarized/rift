@@ -2917,6 +2917,33 @@ async fn an_installed_target_on_a_later_search_page_accepts_incoming_edges() -> 
 }
 
 #[tokio::test]
+async fn project_registry_settings_leave_only_public_npm_calls() -> TestResult {
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"@std/path":"jsr:^1.0.0","@acme/kit":"1.0.0","zod":"4.6.7"}}"#,
+        ),
+        (".npmrc", "@acme:registry=https://registry.example.test/\n"),
+        (
+            "src/app.ts",
+            "import { join } from '@std/path'; import { open } from '@acme/kit'; import { parse } from 'zod'; export function run() { join(); open(); parse(1); }",
+        ),
+    ];
+    let (_directory, client, task) = served_workspace(&files, None).await?;
+    captured_seed(&client, "run", "src/app.ts").await?;
+    let (result, warnings) =
+        answer_with_warnings(&client, "SELECT ?to { ?caller :calls ?to }").await?;
+    assert_eq!(
+        targets(&result)?,
+        BTreeSet::from(["rift://symbol/javascript/zod#parse".to_owned()])
+    );
+    assert!(warns_of(&warnings, "calls"), "{warnings:?}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn installed_pyyaml_without_a_lockfile_names_the_import_and_call() -> TestResult {
     for (metadata, text) in [
         ("RECORD", "yaml/__init__.py,,\n"),

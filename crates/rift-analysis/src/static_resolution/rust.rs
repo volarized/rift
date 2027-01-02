@@ -74,8 +74,8 @@ pub(super) use member_changes::{WrapperRows, lists_members};
 pub(super) use member_rows::Landings;
 use member_rows::{EarlierMembers, MemberRows, Reached};
 pub(super) use members::FileTypes;
-pub(super) use module_selection::ModuleSelection;
 use module_selection::Reselected;
+pub(super) use module_selection::{ModuleSelection, conditional_file};
 use returns::Opening;
 use stated_rows::{
     FileModulePaths, InlineModule, PathKey, Placed, Restated, STATED, Sources, Stated,
@@ -147,6 +147,7 @@ impl<'source> ReadCrate<'source> {
 /// state one file each. A pass reads the calls of its own file alone, and the bounds of a
 /// declaration it records with [`record_declaration`].
 pub(super) struct Namespaces<'source> {
+    assumed: Option<Arc<crate::analyzer::module::RustRequirements>>,
     /// What each file states by itself. The tables no later stage adds to are read here.
     pub(super) stated: Arc<StatedRows>,
     /// The names exports give declarations of other modules. With them the types and
@@ -208,6 +209,7 @@ pub(super) struct Namespaces<'source> {
 impl Default for Namespaces<'_> {
     fn default() -> Self {
         Self {
+            assumed: None,
             stated: Arc::default(),
             aliases: Arc::default(),
             item_stage: STATED,
@@ -465,6 +467,31 @@ impl<'source> Namespaces<'source> {
         }
     }
 
+    /// Reading conditional declarations changes only their files and the paths
+    /// that depend on them. Reuse the ordinary pass just as for a source edit.
+    pub(super) fn before_assumption(&self, changed: Vec<ProjectPath>) -> PreparedRust<'_> {
+        PreparedRust {
+            modules: Some(PriorModules {
+                selection: &self.module_selection,
+                targets: &self.cargo_targets,
+                stated: &self.stated,
+                aliases: &self.aliases,
+                changed: changed.clone(),
+                manifests: ManifestChanges::default(),
+            }),
+            tables: Some(PriorTables {
+                imports: Some(&self.imports),
+                crates: Some(&self.crate_rows),
+                member_types: self.held_types(),
+                landings: Some(&self.landings),
+                wrappers: Some(&self.wrapper_rows),
+                changed,
+                bodies: EditedBodies::default(),
+            }),
+            is_in_pass: false,
+        }
+    }
+
     /// The types the declarations of each file name; `None` where no later publication
     /// asks for them.
     pub(super) fn held_types(&self) -> Option<&Arc<FileTypes>> {
@@ -668,6 +695,7 @@ impl<'source> Namespaces<'source> {
         admitted_binding: &(impl Fn(Target<'source>) -> bool + Sync),
         work: &mut Work,
         previous: PreparedRust<'_>,
+        assumed: Option<Arc<crate::analyzer::module::RustRequirements>>,
     ) -> Option<Self> {
         let mut namespaces = Self {
             source_files: super::replay::Files(Arc::clone(files)),
@@ -686,7 +714,9 @@ impl<'source> Namespaces<'source> {
             { Arc::new(crate::analyzer::module::cargo_targets(input, files)) }
         );
         namespaces.cargo_targets = Arc::clone(&targets);
-        let configurations = RustConfigurations::new(input);
+        let mut configurations = RustConfigurations::new(input);
+        configurations.assumed.clone_from(&assumed);
+        namespaces.assumed = assumed;
         let modules = modules.map(|modules| PriorModules {
             manifests: modules.manifests.with_targets(modules.targets, &targets),
             ..modules
@@ -1319,7 +1349,8 @@ impl<'source> Namespaces<'source> {
         admitted_binding: &(impl Fn(Target<'source>) -> bool + Sync),
     ) {
         // The comparison must not open the retained files' lookup tables.
-        let configurations = RustConfigurations::new(input);
+        let mut configurations = RustConfigurations::new(input);
+        configurations.assumed.clone_from(&self.assumed);
         let files = self
             .source_files
             .0
@@ -1347,8 +1378,16 @@ impl<'source> Namespaces<'source> {
             ..PreparedRust::default()
         };
         let work = &mut Work::new();
-        let fresh = Self::new(files, shared, input, admitted_binding, work, none)
-            .expect("the tables are built within the same bounds");
+        let fresh = Self::new(
+            files,
+            shared,
+            input,
+            admitted_binding,
+            work,
+            none,
+            self.assumed.clone(),
+        )
+        .expect("the tables are built within the same bounds");
         let fresh = &fresh;
         assert_eq!(
             self.imports.every_import(),

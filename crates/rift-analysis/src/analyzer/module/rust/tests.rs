@@ -3053,6 +3053,20 @@ fn external_alias_analysis(
     manifest: &str,
     include_target: bool,
 ) -> crate::PackageAnalysis {
+    external_crate_analysis(
+        target,
+        selected,
+        manifest,
+        include_target.then_some("serde_core"),
+    )
+}
+
+fn external_crate_analysis(
+    target: &rift_protocol::index::PackagePublication,
+    selected: &[(&str, &str)],
+    manifest: &str,
+    binding: Option<&str>,
+) -> crate::PackageAnalysis {
     let package = PackageIdentity {
         manager: "cargo".to_owned(),
         registry: "crates.io".to_owned(),
@@ -3126,12 +3140,8 @@ fn external_alias_analysis(
                 .expect("original target source")
         })
         .collect::<Vec<_>>();
-    let dependencies = [crate::PackageDependency::new(
-        "serde_core",
-        metadata,
-        target,
-        &target_sources,
-    )];
+    let dependency =
+        binding.map(|name| crate::PackageDependency::new(name, metadata, target, &target_sources));
     let input = ExactPackageInput::new(
         &owner,
         &language,
@@ -3144,13 +3154,9 @@ fn external_alias_analysis(
     .expect("source manifest")
     .with_library(&owner, metadata, root)
     .expect("source library");
-    let input = if include_target {
-        input
-            .with_dependencies(&dependencies)
-            .expect("admitted dependency")
-    } else {
-        input
-    };
+    let input = input
+        .with_dependencies(dependency.as_slice())
+        .expect("admitted dependencies");
     crate::PackageAnalyzer::analyze(input, 1).expect("checked external binding")
 }
 
@@ -3418,6 +3424,61 @@ fn public_reexports_remain_when_an_external_crate_is_declared() {
             .ends_with("/serde_core#Round")
             && edge.to.as_str().ends_with("/serde_core/shapes#Circle"))
     );
+}
+
+#[test]
+fn dependency_library_names_and_explicit_renames_choose_the_same_export() {
+    use rift_protocol::read::{EdgeDerivation, EdgeKind};
+
+    let target = local_alias_analysis(
+        &[("src/lib.rs", "pub fn run() {}")],
+        "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\nname='engine'\npath='src/lib.rs'\n",
+    );
+    for (key, selector, binding) in [
+        ("serde_core", "'=1.0.228'", "engine"),
+        (
+            "my-api",
+            "{package='serde_core',version='=1.0.228'}",
+            "my_api",
+        ),
+    ] {
+        let manifest = format!(
+            "[package]\nname='serde'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n[dependencies]\n{key}={selector}\n"
+        );
+        let text = format!(
+            "pub use {binding}::run as exported; pub fn consumer() {{ {binding}::run(); }}"
+        );
+        let analysis = external_crate_analysis(
+            target.publication(),
+            &[("src/lib.rs", &text)],
+            &manifest,
+            Some(key),
+        );
+        let edges = &analysis.publication().edges;
+        let run = "rift://symbol/rust/engine#run";
+        let call = edges
+            .iter()
+            .find(|edge| {
+                edge.kinds.contains(&EdgeKind::Calls)
+                    && edge.from.as_str() == "rift://symbol/rust/serde#consumer"
+            })
+            .expect("dependency call");
+        assert_eq!(call.to.as_str(), run);
+        assert_eq!(call.derivation, EdgeDerivation::Resolution);
+        assert!(call.target_source.is_some());
+        assert_eq!(
+            call.target_revision.as_ref(),
+            Some(&target.publication().revision)
+        );
+        assert!(
+            edges.iter().any(|edge| {
+                edge.kinds.contains(&EdgeKind::Aliases)
+                    && edge.from.as_str() == "rift://symbol/rust/serde#exported"
+                    && edge.to.as_str() == run
+            }),
+            "{binding} re-export"
+        );
+    }
 }
 
 /// A package's calls, heritage, and type uses into a dependency and the standard library
@@ -8076,6 +8137,57 @@ fn the_crate_root_distinguishes_a_test_and_library_named_check() {
     assert_projected(&prepared, "a/b/src/narrow.rs", "Narrow", &[]);
     assert_eq!(prepared.rust_packages["a/b/src/wide.rs"], "a");
     assert_eq!(prepared.rust_packages["a/b/src/narrow.rs"], "a/b");
+}
+
+#[test]
+fn dependency_calls_reads_and_types_select_the_matching_declaration() {
+    use rift_protocol::read::{EdgeDerivation, EdgeKind};
+
+    let target = local_alias_analysis(
+        &[("src/lib.rs", "pub struct Make {} pub fn Make() {}")],
+        LOCAL_ALIAS_MANIFEST,
+    );
+    let manifest = "[package]\nname='serde'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n[dependencies]\nserde_core='=1.0.228'\n";
+    let source =
+        "pub fn run(_: serde_core::Make) { serde_core::Make(); let _ = serde_core::Make; }";
+    let analysis = external_alias_analysis(
+        target.publication(),
+        &[("src/lib.rs", source)],
+        manifest,
+        true,
+    );
+    for (kind, name) in [
+        (EdgeKind::Calls, "Make@value"),
+        (EdgeKind::Reads, "Make@value"),
+        (EdgeKind::HasType, "Make@type"),
+    ] {
+        let address = format!("rift://symbol/rust/serde_core#{name}");
+        let declaration = target
+            .publication()
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str() == address)
+            .expect("declaration in the selected namespace");
+        let edges = analysis
+            .publication()
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kinds.contains(&kind) && edge.to.as_str().contains("/serde_core#Make")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(edges.len(), 1, "{kind:?} {edges:?}");
+        let edge = edges[0];
+        assert_eq!(edge.to, declaration.symbol);
+        assert_eq!(edge.derivation, EdgeDerivation::Resolution);
+        assert_eq!(
+            edge.target_revision.as_ref(),
+            Some(&target.publication().revision)
+        );
+        let binding = edge.target_source.as_ref().expect("defining contribution");
+        assert_eq!(binding.unit, declaration.unit);
+        assert_eq!(binding.range, declaration.range);
+    }
 }
 
 #[test]

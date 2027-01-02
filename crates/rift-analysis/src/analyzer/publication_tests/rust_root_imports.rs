@@ -287,11 +287,26 @@ pub fn unknown() { platform::thread::yield_now(); }
             edge.kinds == [EdgeKind::Calls] && edge.from.as_str().ends_with(caller)
         }));
     }
-    assert!(
-        !publication
-            .edges
-            .iter()
-            .any(|edge| edge.kinds == [EdgeKind::Imports])
+    // The gated declaration itself names std. It does not make the alias
+    // available to the calls above, and untracked has no established target.
+    let imports = publication
+        .edges
+        .iter()
+        .filter(|edge| edge.kinds == [EdgeKind::Imports])
+        .collect::<Vec<_>>();
+    assert_eq!(imports.len(), 1);
+    let import = imports[0];
+    assert_eq!(import.from.as_str(), ROOT);
+    assert_eq!(import.to.as_str(), "rift://symbol/rust/std");
+    let site = import.occurrence.as_ref().expect("written import");
+    let start = u64::try_from(source.find("std as disabled").expect("alias")).expect("offset");
+    assert_eq!(site.unit, publication.units[0].unit);
+    assert_eq!(
+        site.range,
+        TextRange {
+            start,
+            end: start + 3
+        }
     );
 }
 
@@ -1038,7 +1053,10 @@ pub fn run() { crate::leaf(); imported(); }
         (
             "src/lib.rs",
             LIBRARY,
-            vec![LIBRARY.find("crate::").expect("written qualifier")],
+            LIBRARY
+                .match_indices("crate::")
+                .map(|(offset, _)| offset)
+                .collect::<Vec<_>>(),
         ),
         (
             "src/child.rs",

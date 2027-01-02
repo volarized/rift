@@ -543,7 +543,7 @@ mod tests {
     use super::super::CapturedAnalysis;
     use super::*;
 
-    const SOURCE: &str = "pub mod sys { #[cfg(unix)] pub fn native() {} #[cfg(windows)] pub fn other() {} }\n#[cfg(unix)] pub fn run() { sys::native() }\n#[cfg(windows)] pub fn call() { sys::other() }\n";
+    const SOURCE: &str = "pub mod sys { #[cfg(unix)] pub fn native() {} #[cfg(windows)] pub fn other() {} }\n#[cfg(unix)] pub fn run() { sys::native() }\n#[cfg(windows)] pub fn call() { sys::other() }\npub fn outside() { sys::native(); sys::other(); }\n";
 
     /// Installed sources of a package or runtime with [`SOURCE`].
     fn installed(
@@ -587,21 +587,25 @@ mod tests {
         PackageAnalyzer::analyze(input, 1).expect("installed analysis")
     }
 
-    /// Whether installed sources of a package or runtime store each of the two calls.
+    /// Guarded calls bind to their own target. An unguarded caller sees the host's target.
     fn calls(
         owner: SymbolNamespace,
         location: SourceLocation,
         target: Option<RustTarget>,
     ) -> [bool; 2] {
         let analysis = analyzed(&installed(owner, location, target));
-        ["native", "other"].map(|callee| {
+        let calls = |caller: &str, callee: &str| {
             analysis.publication().edges.iter().any(|edge| {
-                edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls)
+                edge.from.as_str().ends_with(caller)
+                    && edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls)
                     && SymbolAddress::parse(edge.to.as_str()).is_ok_and(|identity| {
                         identity.path().declarations().last().map(String::as_str) == Some(callee)
                     })
             })
-        })
+        };
+        assert!(calls("#run", "native") && !calls("#run", "other"));
+        assert!(calls("#call", "other") && !calls("#call", "native"));
+        ["native", "other"].map(|callee| calls("#outside", callee))
     }
 
     fn package() -> rift_protocol::read::PackageIdentity {

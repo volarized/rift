@@ -428,6 +428,7 @@ fn finish_context(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(PreparedModule, Option<Arc<PythonModuleCache>>), rift_error::RiftError> {
     prepared.anchors.extend(rust.anchors);
+    prepared.scoped_anchors.extend(rust.scoped_anchors);
     prepared.rust_package_roots = rust.rust_package_roots;
     prepared.rust_modules = rust.rust_modules;
     prepared.rust_packages = rust.rust_packages;
@@ -1131,6 +1132,11 @@ pub fn module_context_paths(path: &str) -> Vec<String> {
     loop {
         paths.push(rust::manifest_path(directory));
         paths.push(typescript::manifest_path(directory));
+        paths.push(if directory.is_empty() {
+            ".npmrc".to_owned()
+        } else {
+            format!("{directory}/.npmrc")
+        });
         if is_python {
             paths.extend(python::context_paths(directory));
         }
@@ -1188,10 +1194,10 @@ pub(crate) fn module_source_paths(
 
 pub(crate) use rust::configuration::{
     Admission as RustAdmission, Configuration as RustConfiguration,
-    Configurations as RustConfigurations,
+    Configurations as RustConfigurations, Requirements as RustRequirements,
 };
 pub(crate) use rust::file_scope as rust_file_scope;
 pub(crate) use rust::{
-    CargoManifest, CargoManifests, CargoTarget, CargoTargets, ManifestChanges, cargo_targets,
+    CargoManifests, CargoTarget, CargoTargets, ManifestChanges, cargo_targets,
     chain_modules as rust_chain_modules,
 };

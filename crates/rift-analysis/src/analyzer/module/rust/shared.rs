@@ -20,6 +20,23 @@ pub(crate) struct SharedRustModule {
     module: SymbolAddress,
     provider_suffix: String,
     anchors: super::file_rows::FileAnchors,
+    pub(super) scoped_anchors: Option<std::sync::Arc<rift_syntax::ScopedIdentityAnchors>>,
+}
+
+impl get_size2::GetSize for SharedRustModule {
+    fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (module, tracker) = self.module.get_heap_size_with_tracker(tracker);
+        let (anchors, tracker) = self.anchors.get_heap_size_with_tracker(tracker);
+        let (scoped, tracker) = self.scoped_anchors.get_heap_size_with_tracker(tracker);
+        let bytes = self
+            .provider_suffix
+            .capacity()
+            .saturating_add(self.package.as_ref().map_or(0, String::capacity))
+            .saturating_add(module)
+            .saturating_add(anchors)
+            .saturating_add(scoped);
+        (bytes, tracker)
+    }
 }
 
 impl SharedRustModule {
@@ -46,7 +63,7 @@ impl SharedRustModule {
             original.unit().clone(),
             provider_path,
         )
-        .with_shared_identity_anchors(Some(self.anchors), None)
+        .with_shared_identity_anchors(Some(self.anchors), self.scoped_anchors)
         .with_module(Some(self.module))
         .with_rust_package(self.package)
         .with_rust_replaced_scopes(
@@ -461,5 +478,6 @@ pub(super) fn project(
         module: module_identity(input, scope)?,
         provider_suffix: scope.join("::"),
         anchors: std::sync::Arc::clone(&declarations.declared),
+        scoped_anchors: None,
     })
 }
