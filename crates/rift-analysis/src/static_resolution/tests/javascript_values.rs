@@ -640,6 +640,31 @@ fn commonjs_literal_members_need_a_pair_and_closed_require_uses() {
 }
 
 #[test]
+fn commonjs_calls_to_another_literal_member_can_replace_the_selected_property() {
+    let source = "const lib = require('./lib.cjs');\nfunction use() { lib.run(); lib.arrow(); }\n";
+    for (body, stable) in [("return 1;", true), ("this.arrow = () => {};", false)] {
+        let library = format!(
+            "module.exports = {{ run: function () {{ {body} }}, arrow: () => {{}}, go() {{}} }};"
+        );
+        let result = resolution(
+            "javascript",
+            &[("main.cjs", source), ("lib.cjs", &library)],
+            &[],
+        );
+        let found = written(&result, "main.cjs", source);
+        for property in ["lib.run", "lib.arrow"] {
+            assert_eq!(
+                found
+                    .iter()
+                    .any(|(name, role, _)| *name == property && *role == ReferenceRole::Read),
+                stable,
+                "{library}: {found:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn typescript_destructured_and_returned_values_take_only_declared_types() {
     let source = "class Task { run() {} }\n\
                   class Box { item: Task = new Task(); }\n\

@@ -2040,10 +2040,15 @@ impl<'source> Index<'source> {
             &receiver_ranges,
             &requires,
             |name| {
-                // Calling another settled function of this literal does not let the
-                // receiver escape. An unknown member could have been replaced.
-                name == property
-                    || supplied
+                if name == property {
+                    return true;
+                }
+                // A different function may replace a member through its receiver.
+                // Both calls must still refer to the checked literal.
+                let receiver = EcmaScriptKeyword::This.as_str();
+                !supplied.javascript_reassigned(receiver, Some(property))
+                    && !supplied.javascript_reassigned(receiver, Some(name))
+                    && supplied
                         .qualified_target(&rift_syntax::ecmascript_qualified_name(
                             EcmaScriptKeyword::Default.as_str(),
                             name,
