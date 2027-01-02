@@ -19,6 +19,7 @@ use crate::{EcmaScriptKeyword, EcmaScriptNodeKind, EcmaScriptToken};
 
 mod class_checks;
 mod documentation;
+mod dynamic_imports;
 mod member_callbacks;
 mod written_lists;
 
@@ -94,6 +95,7 @@ pub(super) struct Kinds {
     new: u16,
     /// The string wrapper and an unescaped value fragment.
     string_literal: [u16; 2],
+    number_literal: u16,
     variable: u16,
     var: u16,
     /// The `var` keyword a loop head binds with.
@@ -481,6 +483,7 @@ impl Kinds {
             parenthesized: id(Kind::ParenthesizedExpression),
             new: id(Kind::NewExpression),
             string_literal: [id(Kind::String), id(Kind::StringFragment)],
+            number_literal: id(Kind::Number),
             variable: id(Kind::VariableDeclarator),
             var: id(Kind::VariableDeclaration),
             var_keyword: var_keyword_kind(grammar),
@@ -564,6 +567,7 @@ impl Kinds {
         self.record_member(syntax_element, source, facts)?;
         self.record_value(syntax_element, source, facts)?;
         self.record_promise(syntax_element, source, facts)?;
+        self.record_dynamic_value(syntax_element, source, facts)?;
         self.record_pattern_values(syntax_element, source, facts)?;
         self.record_element_value(syntax_element, source, facts)?;
         self.record_declared_type(syntax_element, source, facts)?;
@@ -1611,15 +1615,19 @@ impl Kinds {
         Ok(())
     }
 
+    /// The key of `element[key]` when it is written as one certain property name.
     fn literal_subscript<'tree>(&self, element: Node<'tree>, source: &str) -> Option<Node<'tree>> {
-        if self.type_shapes.is_some() {
-            return None;
+        let key = element.child_by_field_id(self.index)?;
+        if key.kind_id() == self.number_literal && !key.has_error() {
+            let value = text(key, source)?;
+            // A decimal integer up to `Number.MAX_SAFE_INTEGER` names the property it writes.
+            // Any other form, as `0x10` or `1e3`, names another text.
+            let canonical = value == "0" || !value.starts_with('0');
+            let exact = value.parse::<u64>().ok()? <= 9_007_199_254_740_991;
+            return (canonical && exact && value.bytes().all(|byte| byte.is_ascii_digit()))
+                .then_some(key);
         }
-        crate::ecmascript::literal_property_fragment(
-            element.child_by_field_id(self.index)?,
-            self.string_literal,
-            source,
-        )
+        crate::ecmascript::literal_property_fragment(key, self.string_literal, source)
     }
 
     fn record_function(
@@ -1674,6 +1682,7 @@ impl Kinds {
         if let Some(context) = self.function_context(value)? {
             facts.function_contexts.push((range, context));
         }
+        self.record_import_callback(element, value, source, facts)?;
         self.record_asserted_callback(element, value, source, facts)?;
         self.record_member_callback(element, value, facts)
     }
@@ -2243,7 +2252,7 @@ impl Kinds {
             });
             StaticCallee::Direct
         } else {
-            self.member(name)?
+            self.member(name, source)?
         };
         facts.calls.push(call(opening, name, shape)?);
         Ok(())
@@ -2289,7 +2298,7 @@ impl Kinds {
         } else if callee.kind_id() == self.receivers[1] {
             StaticCallee::Constructor
         } else {
-            self.member(callee)?
+            self.member(callee, source)?
         };
         facts.calls.push(call(syntax_element, callee, shape)?);
         if self.type_identifier.is_none()
@@ -2344,20 +2353,23 @@ impl Kinds {
         Ok(false)
     }
 
-    fn member(&self, syntax_element: Node<'_>) -> Result<StaticCallee, RiftError> {
-        if syntax_element.kind_id() != self.member {
-            return Ok(StaticCallee::Unsupported);
-        }
+    fn member(&self, syntax_element: Node<'_>, source: &str) -> Result<StaticCallee, RiftError> {
+        let member = if syntax_element.kind_id() == self.member {
+            syntax_element
+                .child_by_field_id(self.property)
+                .filter(|member| {
+                    [self.property_identifier, self.private_property].contains(&member.kind_id())
+                })
+        } else if syntax_element.kind_id() == self.subscript {
+            self.literal_subscript(syntax_element, source)
+        } else {
+            None
+        };
         // A call result and a constructed value are receivers too: a declared return type
         // or the constructed class names their members.
         let receiver = syntax_element
             .child_by_field_id(self.object)
             .filter(|receiver| !receiver.is_missing());
-        let member = syntax_element
-            .child_by_field_id(self.property)
-            .filter(|member| {
-                [self.property_identifier, self.private_property].contains(&member.kind_id())
-            });
         match receiver.zip(member) {
             Some((receiver, member)) => Ok(StaticCallee::Member {
                 receiver: byte_range(receiver)?,

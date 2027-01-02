@@ -236,6 +236,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.history.reference_format",
                 "rift.history.unversioned",
                 "rift.mcp.feedback_intake_unavailable",
+                "rift.server.read_text_only",
                 "rift.server.read_unclaimed_extension",
                 "rift.server.read_unsupported",
                 "rift.tracing.log_stream_unavailable",
@@ -443,7 +444,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.core.source_unit_id_invalid_key",
                 "rift.core.source_unit_id_invalid_resolver",
                 "rift.core.source_unit_id_non_canonical",
-                "rift.lsp.engine_refused_terminal",
                 "rift.mcp.arguments_not_object",
                 "rift.mcp.parameter_invalid",
                 "rift.provider.publication_duplicate_symbol",
@@ -700,6 +700,45 @@ mod tests {
     use rmcp::ErrorData;
 
     use super::{McpErrorExt as _, WireFailure};
+
+    #[test]
+    fn language_server_refusals_keep_operating_failure_guidance() {
+        use wire::{ErrorCode as Code, RetryDirective as Retry};
+        for (slug, code, retry) in [
+            (
+                "rift.lsp.engine_refused_terminal",
+                Code::CapabilityUnavailable,
+                Retry::OperatorAction,
+            ),
+            (
+                "rift.lsp.engine_launch_failed",
+                Code::CapabilityUnavailable,
+                Retry::OperatorAction,
+            ),
+            (
+                "rift.lsp.engine_refused_retryable",
+                Code::TemporarilyUnavailable,
+                Retry::SameRequest,
+            ),
+            (
+                "rift.lsp.engine_timed_out",
+                Code::TemporarilyUnavailable,
+                Retry::SameRequest,
+            ),
+            (
+                "rift.lsp.engine_ended",
+                Code::TemporarilyUnavailable,
+                Retry::SameRequest,
+            ),
+            (
+                "rift.mcp.parameter_invalid",
+                Code::InvalidRequest,
+                Retry::Never,
+            ),
+        ] {
+            assert_eq!(super::wire_guidance(slug), Some((code, retry)), "{slug}");
+        }
+    }
 
     #[test]
     fn every_registered_error_has_wire_guidance() {

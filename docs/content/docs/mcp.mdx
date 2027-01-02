@@ -440,8 +440,9 @@ occurs. Two calls at different ranges stay separate. `include: ["providers"]` ad
 that found each edge.
 
 For a symbol of a library, `in` lists the uses in your project that Rift's own analysis finds,
-and `out` stays empty. A standard library symbol that the project doesn't use names its library,
-and a symbol in a file or folder that Rift cannot open names that, as in `symbols`.
+with those a language engine found for an earlier question, and `out` stays empty. A standard
+library symbol that the project doesn't use names its library, and a symbol in a file or folder
+that Rift cannot open names that, as in `symbols`.
 
 When a [language engine](/docs/developer/configuration#languages-and-lsp), such as
 rust-analyzer, is configured for the language, `edges` waits for it and adds the edges it finds.

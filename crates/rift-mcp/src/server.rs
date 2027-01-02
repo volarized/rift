@@ -1193,6 +1193,7 @@ impl MatchedTree {
 /// What the reads of one answer share.
 #[derive(Default)]
 struct AnswerReads {
+    targets: candidates::EngineTargetReads,
     /// The publication every read uses, once the first of them resolved it: an edit
     /// published between two of them reaches the next answer, not a part of this one.
     publication: std::sync::OnceLock<ResolvedWorkspace>,

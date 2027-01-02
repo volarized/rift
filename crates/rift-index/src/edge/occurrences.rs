@@ -440,6 +440,14 @@ impl crate::WorkspaceIndex {
         claims: &super::ProviderClaims,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<OccurrencePublication, PublicationEnd> {
+        let language = request.fqdn.language();
+        if self.language_policy().languages().iter().any(|entry| {
+            entry.enabled()
+                && !entry.has_syntax()
+                && entry.identity() == language.identity_segment()
+        }) {
+            return Ok(self.admitted(context, Vec::new(), (claims, false))?);
+        }
         accept_language(&request.fqdn)?;
         look(0, cancelled)?;
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
@@ -504,8 +512,8 @@ impl crate::WorkspaceIndex {
 
     /// The captured uses of the address `request` names, or of one of the `written` names that
     /// stand for it in the project, when no candidate of this snapshot declares it: a symbol
-    /// of a library. `None` when the snapshot declares it, or when `request` selects one
-    /// source or binding.
+    /// of a library. An installed source selects only its own callers. A project declaration
+    /// or local selection is served by the regular publication.
     ///
     /// It reads the files that state such a use alone, and stops soon after `cancelled` holds.
     ///
@@ -520,8 +528,15 @@ impl crate::WorkspaceIndex {
         claims: &super::ProviderClaims,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<OccurrencePublication>, PublicationEnd> {
-        let whole = request.source.is_none() && request.binding.is_none();
-        if !whole || !self.selected_members(context, request)?.is_empty() {
+        let selected = request
+            .source
+            .as_ref()
+            .filter(|source| source.namespace() != SourceNamespace::Local);
+        if selected.is_none()
+            && (request.source.is_some()
+                || request.binding.is_some()
+                || !self.selected_members(context, request)?.is_empty())
+        {
             return Ok(None);
         }
         accept_owner(self.namespace(), context)?;
@@ -555,14 +570,28 @@ impl crate::WorkspaceIndex {
                 &BTreeMap::new(),
                 cancelled,
             )?;
-            let uses = rows.taken(&reach, &mut members)?;
+            let mut uses = rows.taken(&reach, &mut members)?;
+            uses.extend(reached::claimed_uses(
+                claims.rows.iter().filter(|row| {
+                    names.contains(&row.to)
+                        && Self::occurrence_language(&row.from.language()) == language
+                }),
+                &mut members,
+            )?);
             for (position, found) in uses.iter().enumerate() {
                 look(position, cancelled)?;
                 if !found.binds_member() {
                     continue;
                 }
                 for record in members.members().records(found, revision) {
-                    if names.contains(&record.target.candidate.owner) {
+                    // A name alone cannot identify one installed declaration among several.
+                    if names.contains(&record.target.candidate.owner)
+                        && selected.is_none_or(|source| {
+                            record.target.source.as_ref().is_some_and(|target| {
+                                SymbolCandidatesParams::accepts_selected_source(source, target)
+                            })
+                        })
+                    {
                         records.extend(ranges(record, found.callee)?);
                     }
                 }
@@ -627,6 +656,7 @@ pub(crate) struct Use {
         Option<rift_protocol::identity::SymbolAddressNamespace>,
     )>,
     revision: Option<rift_protocol::revision::Revision>,
+    target_source: Option<SourceAddress>,
 }
 
 impl Use {
@@ -880,6 +910,7 @@ impl OccurrenceMembers {
             provider: EdgeProvider::Static,
             owners,
             revision: row.target_revision.cloned(),
+            target_source: None,
             unresolved: unresolved(
                 &row.target,
                 &targets,
@@ -927,6 +958,7 @@ impl OccurrenceMembers {
                 .cloned()
                 .unwrap_or_default(),
             revision: None,
+            target_source: None,
             unresolved: unresolved(edge.target(), &targets, None),
             targets,
         }))
@@ -988,6 +1020,12 @@ impl OccurrenceMembers {
             provider: row.provider,
             owners,
             revision: row.target_revision.clone(),
+            target_source: row
+                .target_source
+                .as_ref()
+                .map(|span| span.unit.with_range(span.range.clone()))
+                .transpose()
+                .map_err(|_| SymbolUnavailableReason::CorruptPublication)?,
             unresolved: unresolved(
                 &NormalizedTarget::Symbol(row.to.clone()),
                 &targets,
@@ -1068,8 +1106,8 @@ impl OccurrenceMembers {
                 scope: scope.clone(),
             })
         });
-        // The snapshot selects no release publication and holds no file of the module, so
-        // the target names no source.
+        // A provider can establish an installed declaration even when the snapshot has no
+        // member for it. Keep its exact source alongside its selected release.
         let unresolved = found.unresolved.as_ref().map(|(symbol, owner)| {
             let candidate = if owner
                 .as_ref()
@@ -1083,7 +1121,7 @@ impl OccurrenceMembers {
                 revision: found.revision.clone(),
                 candidate,
                 symbol: symbol.clone(),
-                source: None,
+                source: found.target_source.clone(),
                 scope: None,
             })
         });

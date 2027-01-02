@@ -9,7 +9,8 @@ use rift_protocol::edge_read::QueryOccurrence;
 use rift_protocol::identity::{Registry, SymbolAddress, SymbolAddressNamespace, SymbolNamespace};
 use rift_protocol::occurrence::StoredOccurrence;
 use rift_protocol::read::{
-    EdgeKind, PackageIdentity, ReadWarning, RuntimeIdentity, Symbol, TraversalDirection,
+    EdgeKind, PackageIdentity, ReadWarning, RuntimeIdentity, SourceUnitSpan, Symbol,
+    TraversalDirection,
 };
 use rift_protocol::revision::RevisionPoint;
 use rift_protocol::symbol_read::CapturedView;
@@ -30,7 +31,9 @@ use super::installed::{InstalledAnalyses, InstalledTarget};
 
 mod remote;
 use remote::RemotePage;
-mod claims;
+pub(in crate::server::candidates) mod claims;
+pub(in crate::server) mod retained;
+pub(crate) use retained::EngineTargetReads;
 mod flows;
 mod inventory;
 pub(in crate::server::candidates) mod joined;
@@ -66,7 +69,13 @@ pub(super) struct AcquiredAdjacency {
     named_package_symbols: BTreeMap<SymbolAddress, (Symbol, RevisionIri)>,
     standard_targets: targets::StandardTargets,
     installed: BTreeMap<SymbolAddress, Arc<InstalledTarget>>,
-    installed_witnesses: Vec<Arc<InstalledTarget>>,
+    installed_witnesses: BTreeMap<SymbolAddress, Vec<Arc<InstalledTarget>>>,
+    /// What the global index named, by address and source, with the first position the engine
+    /// found it at.
+    published: BTreeMap<
+        (SymbolAddress, SourceUnitSpan),
+        (rift_server::PackageCallee, targets::NamedTarget),
+    >,
     revisions: RemoteRevisions,
     owners: BTreeMap<SymbolAddress, SymbolAddressNamespace>,
     view: Option<CapturedView>,
@@ -1524,7 +1533,7 @@ impl<'request> AdjacencyWalk<'request> {
             .acquired
             .installed
             .values()
-            .chain(&self.acquired.installed_witnesses)
+            .chain(self.acquired.installed_witnesses.values().flatten())
             .cloned()
             .collect();
         let changed = self
@@ -2039,7 +2048,7 @@ fn accept_changed_dependency(
     Ok(())
 }
 
-pub(super) fn coverage_failure() -> RiftError {
+pub(in crate::server::candidates) fn coverage_failure() -> RiftError {
     errors::server::search_coverage_unavailable()
         .operation("graph query adjacency")
         .error()

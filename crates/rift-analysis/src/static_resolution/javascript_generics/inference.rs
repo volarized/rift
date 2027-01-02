@@ -1,7 +1,17 @@
 //! Class arguments proven from bare or construct signature parameters.
 
 use super::{File, Index, Instance, ReferenceRole, Target, Work, js_binding};
-use rift_syntax::{ByteRange, EcmaScriptSymbolKind};
+use rift_syntax::{ByteRange, EcmaScriptSymbolKind, StaticCallee};
+
+impl File<'_> {
+    /// Whether the call at `range` constructs its value with `new`.
+    fn is_constructor_call(&self, range: ByteRange) -> bool {
+        self.callbacks
+            .calls
+            .get(&range)
+            .is_some_and(|call| call.callee == StaticCallee::Constructor)
+    }
+}
 
 impl<'source> Index<'source> {
     pub(super) fn javascript_inferred_argument(
@@ -35,6 +45,22 @@ impl<'source> Index<'source> {
                     return None;
                 }
                 continue;
+            }
+            let inferred_constructor = file.is_constructor_call(*argument)
+                && self
+                    .javascript_generic_receiver(file, *argument, work)
+                    .flatten()
+                    .is_none();
+            if inferred_constructor {
+                // Additional arguments and constraints require assignability inference.
+                let single = file.call_arguments(call)?.len() == 1;
+                let unconstrained = declared
+                    .declared_types
+                    .get(&parameter)
+                    .is_none_or(Option::is_none);
+                if !single || !unconstrained {
+                    return None;
+                }
             }
             let candidate = if constructor.is_some() {
                 let class = self.javascript_target(file, *argument, ReferenceRole::Read, work)?;
@@ -77,6 +103,15 @@ impl<'source> Index<'source> {
         {
             let actual = self.javascript_value_class(file, argument, None, work)?;
             return is_same_type(receiver.class, actual).then_some(receiver);
+        }
+        if file.is_constructor_call(argument) {
+            let class = self.javascript_call_result(file, argument, work)?;
+            let declared = self.files.of(class)?;
+            // A generic constructor without written arguments needs its own inference.
+            if declared.type_parameters(class.symbol.name_range?).is_some() {
+                return None;
+            }
+            return Some(Instance::new(class, Vec::new()));
         }
         let written = file.declared_types.get(&binding?.name).copied().flatten()?;
         let receiver = self.javascript_generic_type(file, written, &[], false, work)?;

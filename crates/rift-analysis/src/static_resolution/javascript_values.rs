@@ -101,7 +101,8 @@ impl<'source> Index<'source> {
         }
         match value.kind {
             StaticValueKind::Await => self.javascript_awaited_class(file, value.value, work),
-            StaticValueKind::Promise
+            StaticValueKind::DynamicImport
+            | StaticValueKind::Promise
             | StaticValueKind::Async
             | StaticValueKind::MapValue
             | StaticValueKind::ArrayElement => None,

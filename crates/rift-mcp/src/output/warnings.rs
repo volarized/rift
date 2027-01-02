@@ -4,7 +4,10 @@ use rift_protocol::read::ReadWarning;
 
 pub(crate) fn log_warnings(warnings: &[ReadWarning]) {
     for warning in warnings {
-        if !matches!(warning, ReadWarning::SourceChanging { .. }) {
+        if !matches!(
+            warning,
+            ReadWarning::SourceChanging { .. } | ReadWarning::CapabilityUnavailable { .. }
+        ) {
             log_warning(warning);
         }
     }
@@ -27,5 +30,10 @@ fn log_warning(warning: &ReadWarning) {
 
 pub(crate) fn record_warnings(warnings: &mut Vec<ReadWarning>) {
     log_warnings(warnings);
-    warnings.retain(|warning| matches!(warning, ReadWarning::SourceChanging { .. }));
+    warnings.retain(|warning| {
+        matches!(
+            warning,
+            ReadWarning::SourceChanging { .. } | ReadWarning::CapabilityUnavailable { .. }
+        )
+    });
 }

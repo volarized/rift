@@ -2325,7 +2325,8 @@ pub struct LanguageConfiguration {
     /// `stdlib/kotlin` and `stdlib/java` for `kotlin` and `kotlin:kts`. A library stays in
     /// the context while any language the workspace uses that names it keeps this key on.
     pub stdlib: bool,
-    /// Inline LSP process or name of one shared process.
+    /// Inline LSP process or name of one shared process. A language without built-in syntax
+    /// stays text only; Rift accepts this entry but does not start or use its server yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lsp: Option<LanguageLspConfiguration>,
 }

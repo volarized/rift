@@ -791,6 +791,11 @@ impl TryFrom<ObjectUnavailableInput> for ObjectUnavailable {
 #[serde(tag = "code", deny_unknown_fields, rename_all = "snake_case")]
 #[schemars(transform = schema::pair_identity_unresolved_source)]
 pub enum ReadWarning {
+    /// Syntax or a language server request was unavailable. Other evidence still answers.
+    CapabilityUnavailable {
+        /// The affected language and cause.
+        detail: String,
+    },
     /// One object crossed a public field bound. Its original facts remain retained;
     /// every other admitted object can answer.
     ObjectUnavailable(ObjectUnavailable),

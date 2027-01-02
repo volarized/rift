@@ -6,6 +6,29 @@ use serde_json::json;
 use super::text_of;
 
 #[test]
+fn workspace_map_explains_a_configured_text_only_language() {
+    let map: WorkspaceMap = serde_json::from_value(json!({
+        "revision": "8a4d20bc",
+        "languages": [{
+            "language": "go", "files": 2, "symbols": 0, "enabled": true,
+            "include": ["**/*.go"], "execution": false, "syntax": false,
+            "lsp": {"process": "gopls", "state": "stopped"}
+        }],
+    }))
+    .expect("map");
+    assert_eq!(
+        text_of(&map).expect("map renders"),
+        concat!(
+            "workspace map\nlanguages:\n",
+            "\tgo: 2 files | 0 symbols\n",
+            "\t\tinclude: **/*.go\n",
+            "\t\tenabled: true\n\t\tsyntax: false\n\t\texecution: false\n",
+            "\t\tRift reads go files as text only because no syntax provider is available for this language; use search for their text, or sources with the address of a file\n",
+        )
+    );
+}
+
+#[test]
 fn workspace_map_renders_indexed_totals_and_language_settings_together() {
     let map: WorkspaceMap = serde_json::from_value(json!({
         "revision": "8a4d20bc",

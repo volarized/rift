@@ -765,8 +765,13 @@ exclude = ["src/components/**/*.html"]
 include = ["src/components/**/*.html"]
 ```
 
-A language no shipped syntax provider knows must carry a nonempty `include` list. It can still
-select an LSP process. One visible path may match one exact language. A current path two entries
+A language no shipped syntax provider knows must carry a nonempty `include` list. Rift accepts
+its `lsp` entry. Without a syntax provider, Rift reads those files as text only and leaves the
+language server stopped. Use `search` to find text and `sources` to read a file. A `flows` endpoint
+in that language fails with the cause. In a mixed list, `symbols` and `edges` keep the other
+answers and explain the missing syntax provider. If all addresses use text-only languages,
+the request fails with that explanation.
+One visible path may match one exact language. A current path two entries
 claim refuses the index build, naming the path and both identities. The previously
 published revision keeps serving.
 A visible file no language claims remains available to generic reads, and joins lexical search as
@@ -1119,7 +1124,9 @@ there is cancelled the same way, and the server logs `engine_analysis_unavailabl
 `retry` bounds repeated requests while an answer stays unsettled. `attempts` includes the first
 request. Waits start at `delay`, double, and stop at `delay_limit`. `restart` bounds replacement
 processes after a process ends or stops answering. A process Rift replaces because a read was
-dropped midway is not counted. A replacement older than `window` stops counting. The server starts a process on its first request and keeps it across later requests.
+dropped midway is not counted. A replacement older than `window` stops counting. For a language
+with built-in syntax, the server starts a process on its first request and keeps it across later
+requests.
 Configuration reload reuses unchanged process definitions and ends replaced processes.
 
 `retry.attempts` defaults to `8` and takes `1` to `64`. `retry.delay` defaults to `"250ms"` and
@@ -1134,7 +1141,14 @@ list holds at most 64 patterns.
 
 A language server may decline a request it's already serving, report that the file moved under
 it, or answer before it has loaded the declaration. Every such refusal gets the configured retry
-schedule. If every attempt refuses, Rift returns the language server's latest words.
+schedule. If a running server refuses the request on every attempt, `edges` and `flows` keep
+Rift's own edges. A `capability_unavailable` warning names the language, configured program,
+request and cause. If the configured server cannot start, the request fails with the cause.
+Check the program path and its permissions before trying again. For a refusal, Rift shows at most 200 characters of
+the server's latest words, counting the escapes that keep them on one line, followed by `...`
+when more follows. Check the server's log or settings, or remove the `lsp` entry of that language
+from the project's `rift.toml` to use Rift's own edges. A retryable refusal that spends the wait
+still reports the language server's readiness.
 
 `settle_delay` decides when an answer stops being provisional. A language server reports what it
 is loading over work-done progress, and rust-analyzer ends and begins those reports in bursts:

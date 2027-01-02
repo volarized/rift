@@ -26,7 +26,7 @@ pub struct SymbolsResult {
     /// One entry for each requested address.
     #[schemars(length(min = 1, max = crate::symbol_read::SYMBOL_FQDNS_MAX))]
     pub symbols: Vec<SymbolEntry>,
-    /// Files the server left out of the index because they kept changing.
+    /// Files that kept changing and languages served as text only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<crate::read::ReadWarning>,
 }

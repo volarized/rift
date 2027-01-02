@@ -23,7 +23,7 @@ pub struct EdgesToolResult {
     /// One entry for each requested address.
     #[schemars(length(min = 1, max = crate::symbol_read::SYMBOL_FQDNS_MAX))]
     pub symbols: Vec<SymbolEdges>,
-    /// What kept library targets without a source. Absent when nothing did.
+    /// Unavailable capabilities and library sources. Absent when nothing did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<EdgeWarning>,
     /// Read conditions recorded in the server log.
@@ -31,10 +31,15 @@ pub struct EdgesToolResult {
     pub logged: Vec<crate::read::ReadWarning>,
 }
 
-/// Why targets in a library have no source in an answer. The rows stay as they are.
+/// Why an answer lacks a capability or a library source. The rows stay as they are.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "code", deny_unknown_fields, rename_all = "snake_case")]
 pub enum EdgeWarning {
+    /// A language or engine request could not provide edges.
+    CapabilityUnavailable {
+        /// The language and the reason its answer is missing.
+        detail: String,
+    },
     /// `[global] enabled = false`, so no source of the standard library is read.
     GlobalAccessDisabled {
         /// The number of standard library targets without a source.
@@ -74,6 +79,7 @@ impl EdgeWarning {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::CapabilityUnavailable { .. } => "capability_unavailable",
             Self::GlobalAccessDisabled { .. } => "global_access_disabled",
             Self::GlobalAnswerPending { .. } => "global_answer_pending",
             Self::GlobalApiUnavailable { .. } => "global_api_unavailable",
@@ -86,6 +92,7 @@ impl EdgeWarning {
     #[must_use]
     pub const fn targets(&self) -> u64 {
         match self {
+            Self::CapabilityUnavailable { .. } => 0,
             Self::GlobalAccessDisabled { targets }
             | Self::GlobalAnswerPending { targets }
             | Self::GlobalApiUnavailable { targets, .. }
@@ -98,7 +105,9 @@ impl EdgeWarning {
     #[must_use]
     pub const fn failure_class(&self) -> Option<crate::read::GlobalFailureClass> {
         match self {
-            Self::GlobalAccessDisabled { .. } | Self::GlobalAnswerPending { .. } => None,
+            Self::CapabilityUnavailable { .. }
+            | Self::GlobalAccessDisabled { .. }
+            | Self::GlobalAnswerPending { .. } => None,
             Self::GlobalApiUnavailable { failure_class, .. }
             | Self::GlobalPublicationIncompatible { failure_class, .. }
             | Self::GlobalResponseInvalid { failure_class, .. } => Some(*failure_class),
@@ -113,6 +122,7 @@ impl EdgeWarning {
         }
         let targets = self.targets().max(other.targets());
         match self {
+            Self::CapabilityUnavailable { .. } => return self == other,
             Self::GlobalAccessDisabled { targets: held }
             | Self::GlobalAnswerPending { targets: held }
             | Self::GlobalApiUnavailable { targets: held, .. }
@@ -145,8 +155,8 @@ pub struct SymbolEdges {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<crate::symbol_read::UnreadablePlace>,
     /// The project uses the symbol, and Rift finds no declaration of it there, as for a symbol
-    /// of a library. `in` lists the uses that Rift's own analysis finds. The edges that leave
-    /// the symbol are not listed.
+    /// of a library. `in` lists the uses that Rift's own analysis finds, and those a language
+    /// engine found for an earlier question. The edges that leave the symbol are not listed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undeclared: bool,
     /// The page. Starts at 1.

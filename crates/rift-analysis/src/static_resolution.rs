@@ -7,6 +7,7 @@ pub use external::standard_library_of;
 mod javascript;
 mod javascript_callbacks;
 mod javascript_class_checks;
+mod javascript_dynamic_imports;
 mod javascript_edges;
 pub(crate) use javascript_edges::commonjs_literal_require;
 mod javascript_exports;

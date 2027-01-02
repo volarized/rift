@@ -111,6 +111,24 @@ fn merge_library(held: &mut Vec<EdgeWarning>, found: Vec<EdgeWarning>) {
     }
 }
 
+fn merge_capabilities(
+    library: &mut Vec<EdgeWarning>,
+    warnings: &[rift_protocol::read::ReadWarning],
+) {
+    let unavailable = warnings
+        .iter()
+        .filter_map(|warning| match warning {
+            rift_protocol::read::ReadWarning::CapabilityUnavailable { detail } => {
+                Some(EdgeWarning::CapabilityUnavailable {
+                    detail: detail.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    merge_library(library, unavailable);
+}
+
 /// The edges of one requested symbol, one group for each direction.
 #[derive(Default)]
 struct Groups {
@@ -297,13 +315,16 @@ impl RiftMcp {
                 pages: pages_in.max(pages_out),
             });
         }
+        merge_capabilities(&mut library, &warnings);
         within(deadline)?;
-        Ok(EdgesToolResult {
+        let answer = EdgesToolResult {
             context: None,
             symbols,
             warnings: library,
             logged: warnings,
-        })
+        };
+        super::retained::remember_edges(&answer);
+        Ok(answer)
     }
 
     /// The items of `rows` without a file in the project, each with what `standard` and earlier

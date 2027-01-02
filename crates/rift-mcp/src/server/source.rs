@@ -225,6 +225,27 @@ impl RiftMcp {
         resolved: &ResolvedWorkspace,
         address: &SourceAddress,
     ) -> Result<SourceText, RiftError> {
+        let indexed = self.indexed_source_text(resolved, address).await;
+        if indexed.is_ok() {
+            return indexed;
+        }
+        if let Ok(Some(held)) = self.retained_source(resolved, address).await
+            && let Ok((text, first_line)) = text_of_range(address, held.as_bytes())
+        {
+            return Ok(SourceText {
+                address: address.clone(),
+                text,
+                first_line,
+            });
+        }
+        indexed
+    }
+
+    async fn indexed_source_text(
+        &self,
+        resolved: &ResolvedWorkspace,
+        address: &SourceAddress,
+    ) -> Result<SourceText, RiftError> {
         let client = self
             .global
             .client(&resolved.published.configuration.global_configuration())

@@ -112,6 +112,125 @@ const CONFIGURATION: &str = "\
 [languages.html]\nexclude = [\"component.html\"]\n\
 [languages.\"html:angular\"]\ninclude = [\"component.html\"]\n";
 
+/// A configured language without built-in syntax reports what the tools can read.
+#[tokio::test]
+async fn configured_go_reports_text_reads_and_map_counts() -> TestResult {
+    use workspace_client::{await_workspace_ready, failed_call, resource_json, resource_text};
+    let go = "package main\nfunc helper() {}\n";
+    let (_directory, client, server) = served_relative_workspace(
+        &[("main.go", go), ("leaf.go", go), ("main.py", "def helper():\n    return 1\n")],
+        Some("[languages.go]\ninclude = ['**/*.go']\nlsp = 'gopls'\n[lsp.gopls]\ncommand = ['gopls']\n".to_owned()),
+    ).await?;
+    await_workspace_ready(&client).await?;
+    let expected = "Rift reads go files as text only because no syntax provider is available for this language; use search for their text, or sources with the address of a file";
+    let symbol = "rift://symbol/go/main.go#helper";
+    let source = "rift://source?namespace=local&path=main.go";
+    for (tool, arguments) in [
+        ("symbols", json!({"symbol": symbol})),
+        ("edges", json!({"symbol": symbol})),
+        ("flows", json!({"from": symbol, "to": symbol})),
+        ("flows", json!({"from": source, "to": source})),
+    ] {
+        let failure = failed_call(client.call_tool(tool_request(tool, &arguments)).await)?;
+        assert_eq!(failure.message, expected, "{tool}: {failure:?}");
+        assert_eq!(
+            failure.code,
+            rift_protocol::error::ErrorCode::CapabilityUnavailable
+        );
+    }
+    let sources =
+        call_retrying_acceptance(&client, tool_request("sources", &json!({"source": source})))
+            .await?;
+    assert_eq!(sources["sources"][0]["path"], "main.go");
+    assert_eq!(sources["sources"][0]["text"], go.trim_end());
+    let search = search_after_population(
+        &client,
+        &json!({
+            "pattern": "helper", "target": "file", "paths": {"include": ["main.go"]}
+        }),
+    )
+    .await?;
+    assert_eq!(search["results"][0]["path"], "main.go", "{search}");
+    let python = call_retrying_acceptance(
+        &client,
+        tool_request(
+            "symbols",
+            &json!({
+                "symbol": "rift://symbol/python/main#helper"
+            }),
+        ),
+    )
+    .await?;
+    assert_eq!(python["symbols"][0]["name"], "helper", "{python}");
+    assert_eq!(
+        python["symbols"][0]["sources"][0]["path"], "main.py",
+        "{python}"
+    );
+    let map = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new("rift://map"))
+        .await?;
+    let text = resource_text(&map, "rift://map")?;
+    assert!(text.contains("go: 2 files | 0 symbols"), "{text}");
+    assert!(text.contains(expected), "{text}");
+    let body = resource_json(&map, "rift://map")?;
+    let go = body["languages"]
+        .as_array()
+        .ok_or("languages")?
+        .iter()
+        .find(|entry| entry["language"] == "go")
+        .ok_or("Go map entry")?;
+    assert_eq!(go["files"], 2);
+    client.cancel().await?;
+    server.await?;
+    Ok(())
+}
+
+/// An address of a text-only language takes no answer from the other addresses of its call.
+#[tokio::test]
+async fn text_only_address_keeps_the_other_answers_of_its_call() -> TestResult {
+    let (_directory, client, server) = served_relative_workspace(
+        &[
+            ("main.go", "package main\nfunc helper() {}\n"),
+            ("main.py", "def helper():\n    return 1\n"),
+        ],
+        Some("[languages.go]\ninclude = ['**/*.go']\n".to_owned()),
+    )
+    .await?;
+    workspace_client::await_workspace_ready(&client).await?;
+    let python = "rift://symbol/python/main#helper";
+    let go = "rift://symbol/go/main.go#helper";
+    for tool in ["symbols", "edges"] {
+        let alone =
+            call_retrying_acceptance(&client, tool_request(tool, &json!({"symbol": python})))
+                .await?;
+        assert!(alone["symbols"][0]["closest"].is_null(), "{tool}: {alone}");
+        for (addresses, place) in [([python, go], 0), ([go, python], 1)] {
+            let mixed = call_retrying_acceptance(
+                &client,
+                tool_request(tool, &json!({"symbol": addresses})),
+            )
+            .await?;
+            assert_eq!(mixed["symbols"][place], alone["symbols"][0], "{tool}");
+            assert_eq!(
+                mixed["warnings"][0]["code"], "capability_unavailable",
+                "{mixed}"
+            );
+            assert!(
+                mixed["warnings"][0]["detail"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("no syntax provider")),
+                "{mixed}"
+            );
+            let missing = &mixed["symbols"][1 - place];
+            assert_eq!(missing["symbol"], go, "{tool}: {mixed}");
+            assert!(missing["closest"].is_array(), "{tool}: {mixed}");
+        }
+    }
+    client.cancel().await?;
+    server.await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn workspace_discovers_native_web_and_explicit_template_languages() -> TestResult {
     let mut files: Vec<_> = SOURCE_CASES

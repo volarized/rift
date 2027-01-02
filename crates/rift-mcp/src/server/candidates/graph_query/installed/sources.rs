@@ -11,14 +11,14 @@ use rift_analysis::{
     PackageImportRoot, PackageSource, PackageSyntax, PackageSyntaxIdentity, RequestedSources,
     RustTarget,
 };
-use rift_core::{ContributionOrigin, FileStat, ProjectPath, SourceLocation};
+use rift_core::{ContributionOrigin, ProjectPath, SourceLocation};
 use rift_error::{ErrorContext, ErrorValue, RiftError, errors};
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::{Language, SourceKind};
 use rift_server::{CalleePackage, CalleeRoots, PackageCallee};
 use rift_syntax::{SyntaxProvider as _, SyntaxSource};
 
-use super::{coverage_failure, python_import_root};
+use super::{InstalledRecords, coverage_failure, python_import_root};
 
 /// Most places without a file that one analysis is kept with, and the bytes of their paths.
 /// Each is looked at again before the analysis answers another question.
@@ -294,19 +294,37 @@ impl Sources {
         callee: &PackageCallee,
         roots: &CalleeRoots,
         tree: &Path,
-    ) -> Option<Vec<FileStat>> {
+    ) -> Option<Arc<InstalledRecords>> {
         if self.is_over() {
             return None;
         }
-        let stats = self.stats(callee, roots, tree).ok()?;
+        let paths = self.files.keys().chain(self.context.keys());
+        let files = if callee.captured_source().is_some() {
+            Vec::new()
+        } else {
+            roots.package_file_stats(callee, &[tree], paths).ok()?
+        };
         self.verify(callee, roots, tree).ok()?;
-        Some(stats)
+        Some(Arc::new(InstalledRecords {
+            files,
+            absent: self
+                .absent
+                .paths
+                .iter()
+                .filter_map(|path| self.root.as_ref().map(|root| root.join(path)))
+                .collect(),
+            roots: if callee.captured_source().is_some() {
+                CalleeRoots::default()
+            } else {
+                roots.target_roots(callee, &[tree]).ok()?
+            },
+        }))
     }
 
     /// Whether a capture for `callee` under `accepted` would hold these files with this text.
     pub(super) fn still_current(
         &self,
-        stats: &[FileStat],
+        stats: &InstalledRecords,
         (callee, roots, tree): (&PackageCallee, &CalleeRoots, &Path),
         accepted: &rift_protocol::configuration::WorkspaceConfiguration,
     ) -> bool {
@@ -314,29 +332,13 @@ impl Sources {
         ExactPackageLimits::from_configuration(accepted).is_ok_and(|limits| limits == self.limits)
             && match callee.captured_source() {
                 Some(_) => self.verify(callee, roots, tree).is_ok(),
-                None => self
-                    .stats(callee, roots, tree)
-                    .is_ok_and(|current| current == stats),
+                None => stats.current(),
             }
             && !self
                 .absent
                 .paths
                 .iter()
                 .any(|path| root.is_some_and(|root| root.join(path).is_file()))
-    }
-
-    /// The stat records of these files, none for a source the engine carries.
-    fn stats(
-        &self,
-        callee: &PackageCallee,
-        roots: &CalleeRoots,
-        tree: &Path,
-    ) -> Result<Vec<FileStat>, RiftError> {
-        if callee.captured_source().is_some() {
-            return Ok(Vec::new());
-        }
-        let paths = self.files.keys().chain(self.context.keys());
-        roots.package_stats(callee, &[tree], paths)
     }
 
     /// Whether modules of these files were looked for at more places than are held, so a new
@@ -645,7 +647,7 @@ mod tests {
         let sources = installed(owner, location, RustTarget::host());
         let analysis = analyzed(&sources);
         let path = ProjectPath::new("src/lib.rs").expect("source path");
-        let stat = FileStat::of(&std::fs::metadata(".").expect("fixture metadata"));
+        let stat = rift_core::FileStat::of(&std::fs::metadata(".").expect("fixture metadata"));
         let mut held = CapturedAnalysis::of(sources, None, analysis, &path).expect("analysis");
         let text = "a".repeat(TEXT_BYTES);
         let mut before = held.retained_bytes();
@@ -666,7 +668,11 @@ mod tests {
         let sources = Arc::get_mut(&mut held.sources).expect("unshared sources");
         sources.absent.note(&text);
         assert_grown(&held, "place without a file");
-        held.stats = Some(vec![stat; TEXT_BYTES]);
+        held.stats = Some(Arc::new(InstalledRecords {
+            files: vec![(PathBuf::from("src/lib.rs"), stat); TEXT_BYTES],
+            absent: Vec::new(),
+            roots: CalleeRoots::default(),
+        }));
         assert_grown(&held, "stat records");
     }
 

@@ -113,6 +113,7 @@ text_enum! {
         Async => "async",
         Default => "default",
         Get => "get",
+        Set => "set",
         True => "true",
         False => "false",
         Const => "const",

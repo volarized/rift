@@ -1744,8 +1744,10 @@ fn engine_claims_compare_with_static_uses_at_one_call_site() -> TestResult {
         rows.push(row);
     }
     let claims = rift_index::ProviderClaims {
+        refusals: std::collections::BTreeSet::new(),
         rows,
         coverage: BTreeMap::from([(EdgeProvider::Engine, true)]),
+        declared: Vec::new(),
     };
     let both = read(&claims)?;
     assert!(both.complete);
@@ -1970,8 +1972,10 @@ fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
     let first = call.target.candidate.owner.as_str();
     let second = SymbolAddress::parse(&first.replace("#first", "#second"))?;
     let claims = rift_index::ProviderClaims {
+        refusals: std::collections::BTreeSet::new(),
         rows: vec![engine_call(owner, second, &call.key)?],
         coverage: BTreeMap::from([(EdgeProvider::Engine, true)]),
+        declared: Vec::new(),
     };
     let read = |cursor: Option<&str>| -> TestResult<SymbolEdgesResult> {
         let answer = service.symbol_edges_in_context(
@@ -2437,12 +2441,14 @@ fn flow_evidence_walks_callers_and_engine_claims_both_ways() -> TestResult {
     );
     let call = body.find("return 2").ok_or("extra body")?;
     let claims = rift_index::ProviderClaims {
+        refusals: std::collections::BTreeSet::new(),
         rows: vec![engine_call(
             &SymbolAddress::parse("rift://symbol/typescript/index#extra")?,
             SymbolAddress::parse("rift://symbol/typescript/index#leaf")?,
             &format!("{call}-{}", call + 8),
         )?],
         coverage: std::collections::BTreeMap::new(),
+        declared: Vec::new(),
     };
     let mut resolved = OccurrenceFlowEvidence::new(&service.index, &context)
         .and_then(|evidence| evidence.with_claims(&claims))
@@ -2716,6 +2722,7 @@ fn flows_name_only_callers_whose_calls_have_several_targets() -> TestResult {
     read.kind = ExactKind("reads".to_owned());
     read.kinds = vec![EdgeKind::Reads];
     let claims = rift_index::ProviderClaims {
+        refusals: std::collections::BTreeSet::new(),
         rows: vec![
             engine_call(
                 &address("busy")?,
@@ -2725,6 +2732,7 @@ fn flows_name_only_callers_whose_calls_have_several_targets() -> TestResult {
             read,
         ],
         coverage: std::collections::BTreeMap::from([(EdgeProvider::Engine, true)]),
+        declared: Vec::new(),
     };
     let request: FlowsToolParams = serde_json::from_value(serde_json::json!({
         "from": "rift://symbol/typescript/index#main",
@@ -2817,8 +2825,10 @@ fn flows_page_the_callers_whose_calls_have_several_targets() -> TestResult {
         )?);
     }
     let claims = rift_index::ProviderClaims {
+        refusals: std::collections::BTreeSet::new(),
         rows,
         coverage: std::collections::BTreeMap::from([(EdgeProvider::Engine, true)]),
+        declared: Vec::new(),
     };
     let read = |page: u64| -> TestResult<FlowsToolResult> {
         let request: FlowsToolParams = serde_json::from_value(serde_json::json!({

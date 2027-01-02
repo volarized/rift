@@ -853,6 +853,11 @@ impl<'source> Index<'source> {
         role: rift_core::ReferenceRole,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        if role != ReferenceRole::Type
+            && let Some(target) = self.javascript_dynamic_target(file, range, role, work)
+        {
+            return Some(target);
+        }
         if let Some(member) = file.members.get(&range) {
             let member = (*member)?;
             let name = file.text(member.member?)?;
@@ -867,7 +872,10 @@ impl<'source> Index<'source> {
                     return Some(target);
                 }
                 let chain = file.javascript_member_chain(range, work)?;
-                if !chain.plain || file.javascript_holds_value(chain.root) {
+                // An index read starts its own chain and has no name behind it.
+                if !chain.names.is_empty()
+                    && (!chain.plain || file.javascript_holds_value(chain.root))
+                {
                     return self.javascript_chained_member(file, &chain, role, work);
                 }
             }
@@ -1023,16 +1031,19 @@ impl<'source> Index<'source> {
             rift_core::ReferenceRole::Call,
             work,
         )?;
-        if call.callee == StaticCallee::Constructor {
-            return (EcmaScriptSymbolKind::Class.matches(target.symbol.kind)
+        // A tag constructs a class component and calls any other one.
+        if call.callee == StaticCallee::Constructor || call.is_tag() {
+            let constructs = EcmaScriptSymbolKind::Class.matches(target.symbol.kind)
                 || target
                     .symbol
                     .kinds
                     .contains(&rift_protocol::read::SymbolKind::Constructible)
                 || javascript_constructor_function(target)
                 || self.javascript_declared_signature(target, true, work)
-                || self.javascript_stable_class_value(target))
-            .then_some(target);
+                || self.javascript_stable_class_value(target);
+            if constructs || call.callee == StaticCallee::Constructor {
+                return constructs.then_some(target);
+            }
         }
         target
             .callable()
@@ -2115,7 +2126,7 @@ impl<'source> Index<'source> {
         self.javascript_export_value(resolved, role, work)
     }
 
-    fn javascript_export_value(
+    pub(super) fn javascript_export_value(
         &self,
         resolved: super::javascript_exports::ResolvedExport<'source>,
         role: rift_core::ReferenceRole,

@@ -3890,7 +3890,7 @@ fn class_method_arguments_keep_written_properties_beside_local_names() {
         "        return this.wrap(input, { mode: mode, length: 2 });\n",
         "      }\n",
         "      case 2: return this.wrap(input, { mode: 'fallback', length: 3 });\n",
-        "      case 3: return this['wrap'](input, { mode: 'computed' });\n",
+        "      case 3: return this[input](input, { mode: 'computed' });\n",
         "      default: return this.wrap(input, { mode: 'skip', mode: 'duplicate' });\n",
         "    }\n",
         "  }\n",

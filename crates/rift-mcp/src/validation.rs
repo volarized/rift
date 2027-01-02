@@ -462,6 +462,19 @@ pub(crate) struct PublishedWorkspace {
     pub(crate) epoch: u64,
 }
 
+/// The caches of the next publication: the installed declarations earlier answers printed,
+/// which hold as long as their installed files do, and no engine answer.
+fn previous_kept_targets(
+    previous: Option<&PublishedWorkspace>,
+    configuration: &ConfigurationState,
+) -> Arc<crate::server::candidates::EngineInventoryCache> {
+    previous
+        .filter(|previous| previous.configuration.file_state == configuration.file_state)
+        .map_or_else(Arc::default, |previous| {
+            Arc::new(previous.engine_inventory.after_edit())
+        })
+}
+
 impl PublishedWorkspace {
     /// Apply the request's captured changes to a private view while publication
     /// is queued. Only reads independent of the search store can use this view.
@@ -631,7 +644,7 @@ impl PublishedWorkspace {
             .dependency_context()
             .invalidates_occurrence(&context, None)
         {
-            twin.engine_inventory = Arc::default();
+            twin.engine_inventory = Arc::new(self.engine_inventory.after_edit());
         }
         twin.reads = Arc::new(self.reads.with_dependency_context(context));
         // Refresh packages and settings while retaining the map structure, including a
@@ -1793,6 +1806,10 @@ impl IndexValidation {
                 .retrieval_views
                 .get()
                 .is_some_and(|views| views.release_oldest())
+            || self
+                .current_publication()
+                .as_ref()
+                .is_some_and(|published| published.engine_inventory.release_target())
             || self.commit_snapshots.release_ready()
     }
 
@@ -1943,6 +1960,9 @@ impl IndexValidation {
                 || published.configuration.server_configuration().limits,
                 |settings| settings.current().limits,
             );
+            published
+                .engine_inventory
+                .bound_targets(limits.memory.bytes());
             rift_server::RetainedViewLimits::for_server(
                 &published.configuration.search_configuration().query,
                 limits.memory.bytes(),
@@ -4654,7 +4674,7 @@ fn whole_workspace_candidate(
             )
         })?;
     Ok(PublishedWorkspace {
-        engine_inventory: Arc::default(),
+        engine_inventory: previous_kept_targets(sharing, &configuration),
         revision: *reads.workspace_revision(),
         reads: Arc::new(reads),
         configuration,
@@ -4834,7 +4854,7 @@ fn shared_workspace_candidate(
         { previous.update_visible_keys(root, &reads, observed_paths) }
     )?;
     Ok(PublishedWorkspace {
-        engine_inventory: Arc::default(),
+        engine_inventory: previous_kept_targets(Some(previous), &configuration),
         revision: *reads.workspace_revision(),
         reads: Arc::new(reads),
         configuration,

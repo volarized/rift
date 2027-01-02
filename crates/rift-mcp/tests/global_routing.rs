@@ -726,6 +726,36 @@ fn assert_engine_edge(answer: &Value, index: usize, target: &str) -> TestResult 
 
 const GREET: &str = "rift://symbol/python/greeting/core#greet";
 
+#[tokio::test]
+async fn an_installed_target_keeps_the_outgoing_edges_of_its_release() -> TestResult {
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        edges: EdgeFixture::InstalledPython,
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let global = patient_global(&fixture.endpoint);
+    let (_directory, client, server_task) = served_engine_project(&FOLLOWED_CALL, &global).await?;
+    assert_engine_edge(&engine_edges(&client, &["hello"]).await?, 0, GREET)?;
+    let request = json!({
+        "symbol": GREET,
+        "source": global_api::named_source(&global_api::NAMED_POSITIONS[1]),
+        "direction": "out",
+    });
+    let answer = call_retrying_acceptance(&client, tool_request("edges", &request)).await?;
+    let rows = answer["symbols"][0]["edges"]["out"]["items"]
+        .as_array()
+        .ok_or("outgoing edges")?;
+    let target = global_api::named_identity(&global_api::NAMED_POSITIONS[2]);
+    assert!(
+        rows.iter()
+            .any(|row| row["symbol"] == target && row["kind"] == "references"),
+        "{answer:#}"
+    );
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
 /// Installed sources name what the engine found while the global API does not answer: the
 /// read does not wait for it until its deadline.
 #[tokio::test]

@@ -2576,268 +2576,15 @@ pub enum FlowsToolResult {
     /// Both endpoints are selected and the walk ran.
     Object2(FlowsToolResultObject2),
 }
-/// One path of edges between two endpoints.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct CandidateFlow {
-    /// Steps in order: the start first, the end last.
-    pub steps: Vec<CandidateFlowStep>,
-}
-/// One step of a candidate flow: the symbol it reaches and the exact kind that reached it.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct CandidateFlowStep {
-    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    pub symbol: String,
-    /// A provider-local kind preserving the construct name used by that language implementation.
-    pub kind: Option<String>,
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    pub source: Option<String>,
-    pub binding: Option<std::collections::HashMap<String, String>>,
-    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
-    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
-    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
-    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
-    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
-    /// fails the read that touches them with `content_unavailable`.
-    pub path: Option<String>,
-    /// One-based line where the step's declaration begins, with `path`.
-    pub line: Option<u64>,
-    /// Name of the package or runtime release that holds the declaration, when it is outside
-    /// the project, as in `stdlib/rust@1.98.1`.
-    pub release: Option<String>,
-}
-/// A symbol whose calls have several possible targets, so the walk does not follow them.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct SeveralTargets {
-    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    pub symbol: String,
-    /// Calls in the symbol that have several possible targets.
-    pub calls: u64,
-}
-/// Reads the edges of each selected candidate of one symbol address, or of a list, at one
-/// namespace and revision: the request of the global API and of a resolved `edges` call.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
-#[serde(deny_unknown_fields, default)]
-pub struct EdgesParams {
-    /// Owners and optional states selected before a read groups or pages its results.
-    #[validate(nested)]
-    pub context: Option<ReadContext>,
-    /// Public symbol address, or a bounded list of distinct addresses.
-    pub fqdn: SymbolsParamsFqdn,
-    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    #[validate(
-        length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_SYMBOLS_PARAMS_REVISION")
-    )]
-    pub revision: Option<String>,
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    pub source: Option<String>,
-    pub binding: Option<std::collections::HashMap<String, String>>,
-    /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
-    /// for edges leaving it.
-    pub direction: Option<TraversalDirection>,
-    /// Optional projections of an edge read. An omitted member is `false`.
-    pub include: Option<EdgesInclude>,
-    /// One-based candidate page after selection.
-    #[validate(range(min = 1))]
-    #[default(Some(1u64))]
-    pub page: Option<u64>,
-    /// Opaque continuation of one requested symbol's entries on the selected candidate page.
-    /// The caller **MUST** continue that symbol with the same selection, direction and `max_results`.
-    pub edge_cursor: Option<String>,
-    /// Candidates and edge entries per page, at most 10,000. A physical occurrence
-    /// with several claims stays together and can exceed the entry limit.
-    #[validate(range(min = 1, max = 10000))]
-    #[default(Some(10u64))]
-    pub max_results: Option<u64>,
-}
-/// Optional projections of an edge read. An omitted member is `false`.
-#[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgesInclude {
-    /// Attaches the sorted providers that reported each edge.
-    pub providers: Option<bool>,
-}
-/// Candidate edges in the same order as the requested addresses.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgesResult {
-    /// What one answer read: the context value and the checkout behind it.
-    ///
-    /// The text of an answer writes it as `context: <value>`, with ` (main worktree)` after a
-    /// value that names the main worktree. Passed back as `context`, the value reads the same
-    /// worktree or branch.
-    pub context: Option<AnswerContext>,
-    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: String,
-    /// Candidate edges for each requested address.
-    pub symbols: Vec<SymbolEdgesResult>,
-    /// Analyzer revision supplied by the operation that read the publication.
-    pub analyzer_revision: String,
-    /// Corpus revision covering the selected releases, artifacts and resolver inputs.
-    pub corpus_revision: String,
-}
-/// Candidate edges of one requested symbol address.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct SymbolEdgesResult {
-    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    pub fqdn: String,
-    /// Independent candidates in deterministic order.
-    pub candidates: Vec<CandidateEdges>,
-    /// The requested page and the size of its complete result set.
-    pub pagination: Pagination,
-    /// Opaque continuation of edge entries within this candidate page.
-    pub next_cursor: Option<String>,
-    /// The served symbols whose addresses come closest to a requested address that does not
-    /// exist, nearest first. Empty when the address has a candidate or names a library Rift
-    /// does not read.
-    pub closest: Option<Vec<String>>,
-}
-/// One selected candidate and its edges.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct CandidateEdges {
-    pub binding: Option<std::collections::HashMap<String, String>>,
-    /// Selected contributions of the candidate.
-    pub sources: Vec<String>,
-    /// This page of edges in the selected directions. Empty adjacency keeps its candidate.
-    pub edges: Vec<CandidateEdge>,
-}
-/// Occurrences of one source contribution reaching one target candidate under one exact kind.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct CandidateEdge {
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    pub from: String,
-    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    pub from_symbol: Option<String>,
-    pub from_binding: Option<std::collections::HashMap<String, String>>,
-    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    pub to: String,
-    /// Providers that reported these occurrences, with `include.providers`.
-    pub providers: Option<Vec<EdgeProvider>>,
-    /// A provider-local kind preserving the construct name used by that language implementation.
-    pub kind: String,
-    /// Portable relations. Empty keeps an unmapped exact kind.
-    pub kinds: Vec<EdgeKind>,
-    /// Physical occurrences in source order.
-    pub entries: Vec<EdgeEntry>,
-}
-/// One physical occurrence of an edge.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeEntry {
-    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
-    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
-    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
-    /// another, so that `end` is never below `start` is asserted by the surface
-    /// validation tests instead.
-    pub range: Option<TextRange>,
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    pub source: Option<String>,
-    /// One-based line where the occurrence is written, in the file that holds
-    /// it: the line of `range`, or where `from` begins when there is no range. Absent when the
-    /// file is not served.
-    pub line: Option<u64>,
-    /// How this edge was established. Every edge reaches Rift from a provider, and this field
-    /// records whether the provider resolved the edge semantically, read it from syntax, or
-    /// inferred it.
-    pub derivation: EdgeDerivation,
-    /// Likelihood of a `heuristic` occurrence, from 0 to 1.
-    pub confidence: Option<f64>,
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    pub target_source: Option<String>,
-    /// Exact target coordinates and resolver facts the provider established for one occurrence.
-    pub target_binding: Option<EdgeTargetBinding>,
-    /// The external program that produced a fact, and its revision. A fact without one was
-    /// produced by Rift's built-in analyzer.
-    pub producer: Option<FactProducer>,
-}
-/// Exact target coordinates and resolver facts the provider established for one occurrence.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeTargetBinding {
-    pub facts: Option<std::collections::HashMap<String, String>>,
-    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
-    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
-    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
-    /// another, so that `end` is never below `start` is asserted by the surface
-    /// validation tests instead.
-    pub range: Option<TextRange>,
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    pub source: Option<String>,
-}
-/// One edge operation the reader establishes from its existing collected facts.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeFeature {
-    /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
-    /// for edges leaving it.
-    pub direction: TraversalDirection,
-    /// Kinds whose complete selected-domain reads the reader supports.
-    pub kinds: Vec<EdgeKind>,
-    /// Positive count bounds for one raw edge operation.
-    pub bounds: Option<EdgeBounds>,
-}
-/// Positive count bounds for one raw edge operation.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeBounds {
-    /// Most symbol FQDNs one request's `fqdn` names.
-    pub max_ids: u64,
-    /// Most selected kinds in one request.
-    pub max_kinds: u64,
-    /// Most edge projections in one group.
-    pub max_edges: u64,
-    /// Most occurrence projections in one group.
-    pub max_occurrences: u64,
-    /// Most original symbol records in one page.
-    pub max_symbols: u64,
-    /// Most original source units in one page.
-    pub max_sources: u64,
-}
-/// The optional projections of read records. An omitted member is `false`.
-#[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeInclude {
-    /// Attaches the sorted analyses that produced each merged edge.
-    pub providers: Option<bool>,
-    /// Attaches source text to the selected records.
-    pub source: Option<bool>,
-}
-/// The captured selection cannot serve this search or pattern request.
-pub use rift_protocol::search_read::SearchUnavailable;
-/// The immutable serving view and the expiry promised by its namespace.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct CapturedView {
-    /// A service-issued key for one immutable view in one serving context.
-    pub id: String,
-    /// RFC 3339 expiry. The service retains the view's required facts until this time.
-    pub expires_at: chrono::DateTime<chrono::Utc>,
-}
-/// A service-issued key for one immutable view in one serving context.
-pub type CapturedViewId = String;
 /// One warning attached to a read result. The answer stands; the warning carries evidence
 /// of a condition the caller weighs before relying on it.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(default)]
 pub struct ReadWarning {
-    #[default(Some("object_unavailable".to_string()))]
+    #[default(Some("capability_unavailable".to_string()))]
     pub code: Option<String>,
+    /// The affected language and cause.
+    pub detail: Option<String>,
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: Option<String>,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
@@ -2855,8 +2602,6 @@ pub struct ReadWarning {
     /// Frameworks whose syntax depends on package or component context.
     #[default(Some("angular".to_string()))]
     pub framework: Option<String>,
-    /// The missing package version, configuration, or template source.
-    pub detail: Option<String>,
     /// One bounded warning with repeated conditions counted per source.
     pub warning: Option<DocumentationWarning>,
     /// The files past `max_chunk` the request's `paths` reach.
@@ -3240,6 +2985,261 @@ impl<'de> serde::Deserialize<'de> for PackageAvailability {
         }
     }
 }
+/// One path of edges between two endpoints.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateFlow {
+    /// Steps in order: the start first, the end last.
+    pub steps: Vec<CandidateFlowStep>,
+}
+/// One step of a candidate flow: the symbol it reaches and the exact kind that reached it.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateFlowStep {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub symbol: String,
+    /// A provider-local kind preserving the construct name used by that language implementation.
+    pub kind: Option<String>,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub source: Option<String>,
+    pub binding: Option<std::collections::HashMap<String, String>>,
+    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
+    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
+    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
+    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
+    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
+    /// fails the read that touches them with `content_unavailable`.
+    pub path: Option<String>,
+    /// One-based line where the step's declaration begins, with `path`.
+    pub line: Option<u64>,
+    /// Name of the package or runtime release that holds the declaration, when it is outside
+    /// the project, as in `stdlib/rust@1.98.1`.
+    pub release: Option<String>,
+}
+/// A symbol whose calls have several possible targets, so the walk does not follow them.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct SeveralTargets {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub symbol: String,
+    /// Calls in the symbol that have several possible targets.
+    pub calls: u64,
+}
+/// Reads the edges of each selected candidate of one symbol address, or of a list, at one
+/// namespace and revision: the request of the global API and of a resolved `edges` call.
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields, default)]
+pub struct EdgesParams {
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
+    /// Public symbol address, or a bounded list of distinct addresses.
+    pub fqdn: SymbolsParamsFqdn,
+    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    #[validate(
+        length(min = 1u64, max = 8_192u64),
+        regex(path = "REGEX_SYMBOLS_PARAMS_REVISION")
+    )]
+    pub revision: Option<String>,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub source: Option<String>,
+    pub binding: Option<std::collections::HashMap<String, String>>,
+    /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
+    /// for edges leaving it.
+    pub direction: Option<TraversalDirection>,
+    /// Optional projections of an edge read. An omitted member is `false`.
+    pub include: Option<EdgesInclude>,
+    /// One-based candidate page after selection.
+    #[validate(range(min = 1))]
+    #[default(Some(1u64))]
+    pub page: Option<u64>,
+    /// Opaque continuation of one requested symbol's entries on the selected candidate page.
+    /// The caller **MUST** continue that symbol with the same selection, direction and `max_results`.
+    pub edge_cursor: Option<String>,
+    /// Candidates and edge entries per page, at most 10,000. A physical occurrence
+    /// with several claims stays together and can exceed the entry limit.
+    #[validate(range(min = 1, max = 10000))]
+    #[default(Some(10u64))]
+    pub max_results: Option<u64>,
+}
+/// Optional projections of an edge read. An omitted member is `false`.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct EdgesInclude {
+    /// Attaches the sorted providers that reported each edge.
+    pub providers: Option<bool>,
+}
+/// Candidate edges in the same order as the requested addresses.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct EdgesResult {
+    /// What one answer read: the context value and the checkout behind it.
+    ///
+    /// The text of an answer writes it as `context: <value>`, with ` (main worktree)` after a
+    /// value that names the main worktree. Passed back as `context`, the value reads the same
+    /// worktree or branch.
+    pub context: Option<AnswerContext>,
+    /// One point on the history axis. A complete git commit id names that commit. A branch, a tag, or `HEAD`, with optional `~N` suffixes, is a reference that the server resolves to a commit. A Package URL such as `pkg:cargo/serde@1.0.228` names a package release, and `pkg:stdlib/cpython@3.12.9` a runtime release. `<origin>.<serial>` names one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    pub revision: String,
+    /// Candidate edges for each requested address.
+    pub symbols: Vec<SymbolEdgesResult>,
+    /// Analyzer revision supplied by the operation that read the publication.
+    pub analyzer_revision: String,
+    /// Corpus revision covering the selected releases, artifacts and resolver inputs.
+    pub corpus_revision: String,
+}
+/// Candidate edges of one requested symbol address.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolEdgesResult {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub fqdn: String,
+    /// Independent candidates in deterministic order.
+    pub candidates: Vec<CandidateEdges>,
+    /// The requested page and the size of its complete result set.
+    pub pagination: Pagination,
+    /// Opaque continuation of edge entries within this candidate page.
+    pub next_cursor: Option<String>,
+    /// The served symbols whose addresses come closest to a requested address that does not
+    /// exist, nearest first. Empty when the address has a candidate or names a library Rift
+    /// does not read.
+    pub closest: Option<Vec<String>>,
+}
+/// One selected candidate and its edges.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateEdges {
+    pub binding: Option<std::collections::HashMap<String, String>>,
+    /// Selected contributions of the candidate.
+    pub sources: Vec<String>,
+    /// This page of edges in the selected directions. Empty adjacency keeps its candidate.
+    pub edges: Vec<CandidateEdge>,
+}
+/// Occurrences of one source contribution reaching one target candidate under one exact kind.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateEdge {
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub from: String,
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub from_symbol: Option<String>,
+    pub from_binding: Option<std::collections::HashMap<String, String>>,
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub to: String,
+    /// Providers that reported these occurrences, with `include.providers`.
+    pub providers: Option<Vec<EdgeProvider>>,
+    /// A provider-local kind preserving the construct name used by that language implementation.
+    pub kind: String,
+    /// Portable relations. Empty keeps an unmapped exact kind.
+    pub kinds: Vec<EdgeKind>,
+    /// Physical occurrences in source order.
+    pub entries: Vec<EdgeEntry>,
+}
+/// One physical occurrence of an edge.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeEntry {
+    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
+    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
+    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
+    /// another, so that `end` is never below `start` is asserted by the surface
+    /// validation tests instead.
+    pub range: Option<TextRange>,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub source: Option<String>,
+    /// One-based line where the occurrence is written, in the file that holds
+    /// it: the line of `range`, or where `from` begins when there is no range. Absent when the
+    /// file is not served.
+    pub line: Option<u64>,
+    /// How this edge was established. Every edge reaches Rift from a provider, and this field
+    /// records whether the provider resolved the edge semantically, read it from syntax, or
+    /// inferred it.
+    pub derivation: EdgeDerivation,
+    /// Likelihood of a `heuristic` occurrence, from 0 to 1.
+    pub confidence: Option<f64>,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub target_source: Option<String>,
+    /// Exact target coordinates and resolver facts the provider established for one occurrence.
+    pub target_binding: Option<EdgeTargetBinding>,
+    /// The external program that produced a fact, and its revision. A fact without one was
+    /// produced by Rift's built-in analyzer.
+    pub producer: Option<FactProducer>,
+}
+/// Exact target coordinates and resolver facts the provider established for one occurrence.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeTargetBinding {
+    pub facts: Option<std::collections::HashMap<String, String>>,
+    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
+    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
+    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
+    /// another, so that `end` is never below `start` is asserted by the surface
+    /// validation tests instead.
+    pub range: Option<TextRange>,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub source: Option<String>,
+}
+/// One edge operation the reader establishes from its existing collected facts.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeFeature {
+    /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
+    /// for edges leaving it.
+    pub direction: TraversalDirection,
+    /// Kinds whose complete selected-domain reads the reader supports.
+    pub kinds: Vec<EdgeKind>,
+    /// Positive count bounds for one raw edge operation.
+    pub bounds: Option<EdgeBounds>,
+}
+/// Positive count bounds for one raw edge operation.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeBounds {
+    /// Most symbol FQDNs one request's `fqdn` names.
+    pub max_ids: u64,
+    /// Most selected kinds in one request.
+    pub max_kinds: u64,
+    /// Most edge projections in one group.
+    pub max_edges: u64,
+    /// Most occurrence projections in one group.
+    pub max_occurrences: u64,
+    /// Most original symbol records in one page.
+    pub max_symbols: u64,
+    /// Most original source units in one page.
+    pub max_sources: u64,
+}
+/// The optional projections of read records. An omitted member is `false`.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeInclude {
+    /// Attaches the sorted analyses that produced each merged edge.
+    pub providers: Option<bool>,
+    /// Attaches source text to the selected records.
+    pub source: Option<bool>,
+}
+/// The captured selection cannot serve this search or pattern request.
+pub use rift_protocol::search_read::SearchUnavailable;
+/// The immutable serving view and the expiry promised by its namespace.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct CapturedView {
+    /// A service-issued key for one immutable view in one serving context.
+    pub id: String,
+    /// RFC 3339 expiry. The service retains the view's required facts until this time.
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+/// A service-issued key for one immutable view in one serving context.
+pub type CapturedViewId = String;
 /// Reads one file or byte range in its selected state.
 #[serde_with::skip_serializing_none]
 #[derive(
@@ -4573,6 +4573,8 @@ pub struct FlowsToolResultObject {
     pub to: Box<FlowEndpoint>,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
+    /// Conditions affecting the available steps.
+    pub warnings: Option<Vec<ReadWarning>>,
 }
 /// Both endpoints are selected and the walk ran.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -4602,6 +4604,8 @@ pub struct FlowsToolResultObject2 {
     /// targets, when it found no flow: those of this page, in address order. Read their
     /// edges to see the targets.
     pub several_targets: Option<Vec<SeveralTargets>>,
+    /// Conditions affecting the available steps.
+    pub warnings: Option<Vec<ReadWarning>>,
 }
 
 /// Stable warning code.

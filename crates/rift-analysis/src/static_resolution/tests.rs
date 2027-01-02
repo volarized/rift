@@ -1032,7 +1032,9 @@ use rift_syntax::DocumentPlacement;
 
 mod ecmascript_large_files;
 mod external_owners;
+mod javascript_bracket_keys;
 mod javascript_class_checks;
+mod javascript_dynamic_imports;
 mod javascript_generics;
 mod javascript_jsx;
 mod javascript_modules;

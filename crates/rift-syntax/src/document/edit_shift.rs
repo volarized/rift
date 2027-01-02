@@ -1132,12 +1132,17 @@ fn declares_alike(
         && edit.same_optional(*name_range, new.name_range)
         && body
         && *signatures == new.signatures
-        && *documentation == new.documentation
-        && edit.rows(
-            documentation_ranges,
-            &new.documentation_ranges,
-            |edit, old, new| edit.same(*old, *new),
-        )
+        // The enclosing function hides a nested function's parameter documentation.
+        // The type references and declared types are checked separately.
+        && ((EcmaScriptSymbolKind::Function.matches(kind)
+            && edit.inside_body(*item_range)
+            && edit.rows(documentation_ranges, &new.documentation_ranges, |edit, old, new| {
+                edit.inside_body(*old) && edit.placed(*old, *new)
+            }))
+            || (*documentation == new.documentation
+                && edit.rows(documentation_ranges, &new.documentation_ranges, |edit, old, new| {
+                    edit.same(*old, *new)
+                })))
         && *ecmascript_implicit_export == new.ecmascript_implicit_export
         && (!receivers.contains(name.as_str())
             || edit.is_constant_alike(*item_range, new.item_range))
@@ -1868,6 +1873,20 @@ mod tests {
         ] {
             assert!(edits_a_body("src/shared.ts", SHARED, edit), "{edit:?}");
         }
+    }
+
+    #[test]
+    fn calls_through_import_namespaces_are_local_to_their_file() {
+        let source = "export async function use() { const m = await import('./k'); m.free(); import('./k').then(({ free }) => free()); }";
+        for edit in [("m.free();", "m.other();"), ("=> free()", "=> free(1)")] {
+            assert!(edits_a_body("main.ts", source, edit));
+        }
+    }
+
+    #[test]
+    fn documented_parameter_markers_are_local_to_their_file() {
+        let source = "export function use() {\n /** @param {{ other: number }} x */ function inner(x) {}\n }";
+        assert!(edits_a_body("main.js", source, (" x */", " y */")));
     }
 
     /// The type arguments of a local name and of a call, and those that name no declaration,

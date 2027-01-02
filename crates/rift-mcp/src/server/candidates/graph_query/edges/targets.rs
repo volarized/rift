@@ -18,7 +18,9 @@ use rift_server::{CalleePackage, PackageCallee, ReadService};
 
 use super::super::super::super::{ResolvedWorkspace, RiftMcp};
 use super::super::exact::candidate_owner;
+use super::super::installed::InstalledRecords;
 use super::joined::{EngineTarget, EngineTargets, JoinedUses};
+use super::retained::Record;
 use super::{
     AdjacencyWalk, candidate_pages, candidate_request, candidate_symbol, coverage_failure,
 };
@@ -68,7 +70,7 @@ impl IndexWait {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct NamedTarget {
     pub(super) id: SymbolAddress,
     pub(super) contribution: Option<SourceUnitSpan>,
@@ -142,6 +144,7 @@ impl AdjacencyWalk<'_> {
             let request = Box::pin(self.name_published_targets(callees, kind, lookup_details));
             match wait.answer(&client, "symbols", walk_end, request).await {
                 Some(Ok(named)) => {
+                    self.note_published(callees, &named);
                     return self.name_what_the_index_lacks(callees, named, kind).await;
                 }
                 Some(Err(error)) if is_index_failure(&error) => {
@@ -179,6 +182,69 @@ impl AdjacencyWalk<'_> {
             named[place] = target;
         }
         Ok(named)
+    }
+
+    /// Notes what the global index named for `callees`, each declaration once.
+    fn note_published(&mut self, callees: &[PackageCallee], named: &[Option<NamedTarget>]) {
+        for (callee, target) in callees.iter().zip(named) {
+            let Some((target, source)) = target
+                .as_ref()
+                .and_then(|target| Some((target, target.contribution.as_ref()?)))
+            else {
+                continue;
+            };
+            self.acquired
+                .published
+                .entry((target.id.clone(), source.clone()))
+                .or_insert_with(|| (callee.clone(), target.clone()));
+        }
+    }
+
+    /// The declarations the global index named in this walk, each with the installed file the
+    /// engine found it in, for the next question. Each file is looked up once and none is
+    /// analyzed. A declaration without a readable installed file is left out.
+    pub(super) async fn published_records(&mut self) -> BTreeMap<SymbolAddress, Vec<Arc<Record>>> {
+        let named = std::mem::take(&mut self.acquired.published);
+        let Some((_, roots)) = self.local.as_ref().filter(|_| !named.is_empty()) else {
+            return BTreeMap::new();
+        };
+        let (roots, tree) = (roots.clone(), self.server.root.clone());
+        let read = self
+            .server
+            .lanes
+            .read
+            .run("installed files of published targets", move || {
+                let mut files = BTreeMap::<String, Option<Arc<InstalledRecords>>>::new();
+                let mut records = BTreeMap::<_, Vec<_>>::new();
+                for (callee, target) in named.into_values() {
+                    let Some(document) = callee.document() else {
+                        continue;
+                    };
+                    let file = files
+                        .entry(document.as_str().to_owned())
+                        .or_insert_with(|| {
+                            InstalledRecords::of_file(&callee, &roots, &tree).map(Arc::new)
+                        });
+                    let record = file.clone();
+                    let record = record.and_then(|file| Record::published(callee, target, file));
+                    if let Some(record) = record {
+                        records
+                            .entry(record.address.clone())
+                            .or_default()
+                            .push(Arc::new(record));
+                    }
+                }
+                Ok(records)
+            });
+        read.await.unwrap_or_else(|error| {
+            rift_tracing::debug!(
+                component = "edges",
+                %error,
+                "the installed files of targets the global index named could not be read; the \
+                 next question does not know these targets"
+            );
+            BTreeMap::new()
+        })
     }
 
     /// Names from their installed sources the `callees` that `named`, the answer of the global
@@ -429,12 +495,6 @@ impl AdjacencyWalk<'_> {
                 continue;
             }
             let incumbent = self.acquired.installed.get(&identity);
-            if incumbent
-                .is_some_and(|held| held.revision == target.revision && !held.same_origin(&target))
-            {
-                named.push(None);
-                continue;
-            }
             named.push(Some(NamedTarget {
                 id: identity.clone(),
                 contribution: Some(target.target_source.clone()),
@@ -444,10 +504,21 @@ impl AdjacencyWalk<'_> {
                 None => {
                     self.acquired.installed.insert(identity, Arc::new(target));
                 }
-                Some(held) if !held.same_capture(&target) => {
-                    self.acquired.installed_witnesses.push(Arc::new(target));
+                Some(first) => {
+                    let others = self.acquired.installed_witnesses.get(&identity);
+                    let known = std::iter::once(first)
+                        .chain(others.into_iter().flatten())
+                        .any(|held| {
+                            held.same_capture(&target) && held.target_source == target.target_source
+                        });
+                    if !known {
+                        self.acquired
+                            .installed_witnesses
+                            .entry(identity)
+                            .or_default()
+                            .push(Arc::new(target));
+                    }
                 }
-                Some(_) => {}
             }
         }
         Ok(named)

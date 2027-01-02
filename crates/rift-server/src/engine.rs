@@ -167,6 +167,22 @@ impl EnginePool {
         definitions: BTreeMap<LspProcessKey, LspConfiguration>,
         bindings: BTreeMap<String, LspProcessKey>,
     ) -> Self {
+        for identity in bindings.keys() {
+            if let Ok(language) = Language::from_identity_segment(identity)
+                && rift_protocol::language::ShippedLanguage::of(&language).is_none()
+                && prior.is_none_or(|pool| !pool.served.contains_key(identity))
+            {
+                rift_tracing::warn!(
+                    component = "server",
+                    operation = "engine.configure",
+                    language = identity.as_str(),
+                    "{}",
+                    errors::server::read_text_only()
+                        .language(identity.as_str())
+                        .error()
+                );
+            }
+        }
         let engines = definitions
             .into_iter()
             .map(|(key, configuration)| {
@@ -1006,6 +1022,23 @@ impl EngineSlot {
         &self.configuration
     }
 
+    /// Names the configured server and language on a failed launch or refused request.
+    /// Only the executable is shown: arguments and environment can carry secrets.
+    pub(crate) fn request_failure(&self, language: &Language, error: RiftError) -> RiftError {
+        let error = match error.slug() {
+            errors::lsp::engine_launch_failed::SLUG => {
+                let cause = start_cause(&error);
+                error.with(rift_error::ErrorContext::new("cause", cause))
+            }
+            errors::lsp::engine_refused_terminal::SLUG => error,
+            _ => return error,
+        };
+        let language = language.identity_segment();
+        error
+            .with(rift_error::ErrorContext::new("language", language))
+            .with(rift_error::ErrorContext::new("command", self.program()))
+    }
+
     /// Runs one operation within the caller's read deadline.
     ///
     /// Empty answers receive requests through configured retry table.
@@ -1830,6 +1863,39 @@ mod tests {
     use rift_protocol::configuration::{ByteSize, CommandInput, Duration as ConfiguredDuration};
     use rift_protocol::retry::RetryPolicy;
     use rift_tracing::LogRecord;
+
+    #[test]
+    fn text_only_language_warns_once_per_pool_start() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let configuration: LspConfiguration = serde_json::from_value(serde_json::json!({
+            "command": ["gopls"]
+        }))
+        .expect("configuration");
+        let definitions = BTreeMap::from([(LspProcessKey::named("gopls"), configuration)]);
+        let bindings = BTreeMap::from([("go".to_owned(), LspProcessKey::named("gopls"))]);
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .install()
+            .expect("recorder");
+        let pool = EnginePool::new(directory.path(), definitions.clone(), bindings.clone());
+        let language = Language::from_identity_segment("go").expect("language");
+        for _read in 0..3 {
+            let slot = pool.engine_for(&language).expect("configured slot");
+            assert_eq!(pool.state_for_key(&slot.key), Some(LspState::Stopped));
+        }
+        let _reloaded = pool.reconfigure(directory.path(), definitions, bindings);
+        drop(recorder);
+        let records = drain.queued_records();
+        let warnings: Vec<_> = records
+            .iter()
+            .filter(|record| record.message().contains("go files as text only"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{records:?}");
+        assert_eq!(warnings[0].level(), "warn");
+        assert_eq!(
+            warnings[0].message(),
+            "Rift reads go files as text only because no syntax provider is available for this language; use search for their text, or sources with the address of a file"
+        );
+    }
 
     /// The one record whose message says `message`, or a panic naming every message seen.
     fn naming<'records>(records: &'records [LogRecord], message: &str) -> &'records LogRecord {
@@ -3559,7 +3625,12 @@ done
                         Some("initialize") => json!({"result": {"capabilities": {
                             "referencesProvider": true, "callHierarchyProvider": true
                         }}}),
-                        Some("textDocument/references" | "textDocument/prepareCallHierarchy") => {
+                        Some(
+                            "textDocument/references"
+                            | "textDocument/prepareCallHierarchy"
+                            | "callHierarchy/outgoingCalls"
+                            | "callHierarchy/incomingCalls",
+                        ) => {
                             let Some(code) = refusals.next().expect("scripted walk request") else {
                                 continue;
                             };
@@ -3599,6 +3670,90 @@ done
         .expect("engine initializes");
         slot.state.lock().await.session = Some(session);
         (pool, key, server)
+    }
+
+    /// Every call and reference refusal carries the configured executable and language.
+    #[tokio::test]
+    async fn refused_requests_name_the_server_without_starting_a_process() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let (pool, key, server) = refusing_slot(directory.path(), vec![Some(-32603); 4]).await;
+        let slot = pool.engine_by_key(&key).expect("slot");
+        let mut held = slot.state.lock().await;
+        let session = held.session.as_mut().expect("scripted session");
+        let path = ProjectPath::new("lib.rs").expect("document path");
+        let position = lsp_types::Position::new(0, 3);
+        let item: lsp_types::CallHierarchyItem = serde_json::from_value(serde_json::json!({
+            "name": "beacon", "kind": 12, "uri": "file:///lib.rs",
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 14}},
+            "selectionRange": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 9}}
+        })).expect("call hierarchy item");
+        let answers = [
+            session
+                .prepare_call_hierarchy(&path, position)
+                .await
+                .map(|_| ()),
+            session.outgoing_calls(item.clone()).await.map(|_| ()),
+            session.incoming_calls(item).await.map(|_| ()),
+            session.references(&path, position).await.map(|_| ()),
+        ];
+        for (answer, method) in answers.into_iter().zip([
+            "textDocument/prepareCallHierarchy",
+            "callHierarchy/outgoingCalls",
+            "callHierarchy/incomingCalls",
+            "textDocument/references",
+        ]) {
+            let error = slot.request_failure(&language("rust", None), answer.expect_err("refused"));
+            for text in [
+                method,
+                "code -32603: refused",
+                "language rust",
+                "command refusing-test-engine",
+                "check the language server's log or settings",
+                "remove the `lsp` entry of this language from the project's `rift.toml`",
+            ] {
+                assert!(error.to_string().contains(text), "missing {text}: {error}");
+            }
+        }
+        assert!(!session.is_ended(), "a refusal leaves the session serving");
+        drop(held);
+        pool.shutdown().await;
+        server.await.expect("scripted server exits");
+    }
+
+    #[test]
+    fn a_refusal_names_the_dialect_and_no_argument_or_environment() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let key = LspProcessKey::named("shared");
+        let configuration = serde_json::from_value(serde_json::json!({
+            "command": ["bin/language-server", "argument-secret"],
+            "environment": {"REFUSAL_TEST": "environment-secret"}
+        }))
+        .expect("configuration");
+        let pool = EnginePool::new(
+            directory.path(),
+            BTreeMap::from([(key.clone(), configuration)]),
+            BTreeMap::new(),
+        );
+        let slot = pool.engine_by_key(&key).expect("slot");
+        let refusal = errors::lsp::engine_refused_terminal()
+            .method("textDocument/references")
+            .code(-32603)
+            .message("refused")
+            .error();
+        let error = slot.request_failure(&language("typescript", Some("tsx")), refusal);
+        let text = error.to_string();
+        assert!(text.contains("command bin/language-server"), "{text}");
+        assert!(text.contains("language typescript:tsx"), "{text}");
+        assert!(
+            !text.contains("argument-secret") && !text.contains("environment-secret"),
+            "{text}"
+        );
+        let ended =
+            slot.request_failure(&language("rust", None), errors::lsp::engine_ended().error());
+        assert_eq!(
+            ended.to_string(),
+            errors::lsp::engine_ended().error().to_string()
+        );
     }
 
     /// One call hierarchy prepare at `lib.rs`'s `beacon`, counted: the item

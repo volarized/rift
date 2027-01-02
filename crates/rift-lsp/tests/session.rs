@@ -980,14 +980,14 @@ async fn result_outside_the_method_shape_is_typed_and_non_fatal() {
     join(engine_task).await;
 }
 
+/// A refusal's words are bounded and escaped before a read shows them (#2114).
 #[tokio::test]
 async fn refused_references_request_is_typed_and_leaves_the_session_serving() {
     let (_workspace, mut session, engine_task) = started(|mut engine| async move {
         engine.handshake(full_capabilities()).await;
         let (id, _params) = engine.expect_request("textDocument/references").await;
-        engine
-            .refuse(&id, -32602, "position is outside the document")
-            .await;
+        let message = format!("cannot build\n\u{1b}[31m\u{202e}{}", "x".repeat(400));
+        engine.refuse(&id, -32602, &message).await;
         let (id, _params) = engine.expect_request("textDocument/references").await;
         engine
             .respond(
@@ -1017,11 +1017,12 @@ async fn refused_references_request_is_typed_and_leaves_the_session_serving() {
             .context()
             .any(|(key, value)| key == "code" && value == "-32602")
     );
-    assert!(
-        refusal
-            .context()
-            .any(|(key, value)| key == "message" && value == "position is outside the document")
-    );
+    assert!(refusal.context().any(|(key, value)| key == "message"
+        && value
+            == format!(
+                "cannot build\\n\\u{{1b}}[31m\\u{{202e}}{}...",
+                "x".repeat(168)
+            )));
     session
         .references(
             &document,

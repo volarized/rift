@@ -100,6 +100,10 @@ impl<'source> Callbacks<'source> {
         Some(call)
     }
 
+    pub(super) fn parameter_function(&self, name: ByteRange) -> Option<ByteRange> {
+        self.positions.get(&name).map(|&(function, _)| function)
+    }
+
     pub(super) fn parameter(&self, owner: ByteRange, index: u32) -> Option<ByteRange> {
         self.owned.get(&(owner, index)).copied().flatten()
     }

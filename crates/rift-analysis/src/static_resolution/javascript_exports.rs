@@ -375,8 +375,29 @@ impl<'source> Exports<'_, 'source> {
         } else {
             self.imported_for(from, module, name, mode, work)?
         };
+        self.resolve_imported(
+            (from, module),
+            imported,
+            name,
+            (mode, ImportKind::Static),
+            role,
+            work,
+        )
+    }
+
+    pub(super) fn resolve_imported(
+        &self,
+        origin: (&File<'source>, &str),
+        imported: &File<'source>,
+        name: &'source str,
+        loading: (ModuleMode, ImportKind),
+        role: rift_core::ReferenceRole,
+        work: &mut Work,
+    ) -> Option<ResolvedExport<'source>> {
+        let (from, module) = origin;
+        let (mode, kind) = loading;
         let package_commonjs = mode == ModuleMode::Esm
-            && !module.starts_with(['.', '/', '#'])
+            && (kind == ImportKind::Dynamic || !module.starts_with(['.', '/', '#']))
             && self.modes.mode(imported.document.path.as_str(), work) == ModuleMode::CommonJs;
         let mode = if package_commonjs {
             // Node exposes the module value as default, and only statically named exports.

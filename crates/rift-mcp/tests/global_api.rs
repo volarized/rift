@@ -202,6 +202,8 @@ pub(crate) enum EdgeFixture {
     Unavailable,
     /// The API answers outgoing edges of a symbol.
     Outgoing,
+    /// The API answers one edge of an installed Python target in each direction.
+    InstalledPython,
     /// The API answers the edges of the Rust standard library function `read_to_string` in
     /// both directions, with the neighbors it holds declarations for.
     Library,
@@ -549,17 +551,18 @@ async fn global_handler(
         return state.response(declarations(&body));
     }
     if path.ends_with("/edges") {
-        state.hold_read().await;
-        return match options.edges {
-            EdgeFixture::Outgoing => state.response(symbol_edges(&body)),
-            EdgeFixture::Library => state.response(library_edges(&body)),
-            EdgeFixture::Unavailable => problem_response(StatusCode::NOT_FOUND),
-        };
+        return edge_response(&state, &body).await;
+    }
+    if path.ends_with("/flows") && options.edges == EdgeFixture::InstalledPython {
+        return json_response(&json!({
+            "from": body["from"], "to": body["to"], "flows": [],
+            "total": 0, "page": 1, "pages": 0
+        }));
     }
     if path.ends_with("/flows")
         && let Some(reason) = options.flows_unavailable
     {
-        return flows_unavailable_response(&state, &body, reason);
+        return flows_unavailable_response(&body, reason);
     }
     if path.ends_with("/search") && body.get("pattern").is_some() {
         return pattern_response(&state, &body, page_number, max_results);
@@ -600,6 +603,16 @@ async fn global_handler(
     StatusCode::NOT_FOUND.into_response()
 }
 
+async fn edge_response(state: &FixtureState, body: &Value) -> Response {
+    state.hold_read().await;
+    match state.options.edges {
+        EdgeFixture::Outgoing => state.response(symbol_edges(body)),
+        EdgeFixture::InstalledPython => state.response(installed_python_edges(body)),
+        EdgeFixture::Library => state.response(library_edges(body)),
+        EdgeFixture::Unavailable => problem_response(StatusCode::NOT_FOUND),
+    }
+}
+
 /// One page of a pattern search, under another analyzer revision for the changed pattern.
 fn pattern_response(
     state: &FixtureState,
@@ -629,17 +642,18 @@ fn pattern_response(
 
 /// The typed failure the flows endpoint answers for `body`.
 fn flows_unavailable_response(
-    state: &FixtureState,
     body: &Value,
     reason: rift_protocol::symbol_read::SymbolUnavailableReason,
 ) -> Response {
-    let request = serde_json::from_value(body.clone()).expect("flow request");
-    state.response(
-        serde_json::to_value(rift_protocol::mcp_flows::FlowsToolResult::unavailable(
-            &request, reason,
-        ))
-        .expect("flow failure"),
-    )
+    // The global client sends a read context. The refusal echoes the endpoints.
+    let answer = rift_protocol::mcp_flows::FlowsToolResult::Unavailable {
+        context: None,
+        from: serde_json::from_value(body["from"].clone()).expect("flow start"),
+        to: serde_json::from_value(body["to"].clone()).expect("flow end"),
+        reason,
+        warnings: Vec::new(),
+    };
+    json_response(&serde_json::to_value(answer).expect("flow failure"))
 }
 
 /// The answer the computed standard library slice gives to `body` at `path`, when the request
@@ -718,7 +732,10 @@ fn capabilities(options: &FixtureOptions) -> Value {
         (options.edges != EdgeFixture::Unavailable || options.computed_standard_library)
             .then_some("edges"),
     )
-    .chain(options.flows_unavailable.is_some().then_some("flows"))
+    .chain(
+        (options.flows_unavailable.is_some() || options.edges == EdgeFixture::InstalledPython)
+            .then_some("flows"),
+    )
     .filter(|feature| !withheld.contains(feature))
     .collect();
     let mut advertised = json!({
@@ -758,13 +775,15 @@ fn capabilities(options: &FixtureOptions) -> Value {
         EdgeFixture::Unavailable if options.computed_standard_library => &["in", "out"],
         EdgeFixture::Unavailable => &[],
         EdgeFixture::Outgoing => &["out"],
-        EdgeFixture::Library => &["in", "out"],
+        EdgeFixture::InstalledPython | EdgeFixture::Library => &["in", "out"],
     };
     if !directions.is_empty() {
         let kinds = if options.computed_standard_library {
             json!(["contains", "calls", "has_type", "references"])
         } else if options.edges == EdgeFixture::Library {
             json!(["contains", "calls", "has_type"])
+        } else if options.edges == EdgeFixture::InstalledPython {
+            json!(["references"])
         } else {
             json!(["contains"])
         };
@@ -1868,4 +1887,47 @@ fn empty_response(
         return state.response(json!({"results":results}));
     }
     StatusCode::NOT_FOUND.into_response()
+}
+
+/// The index has package edges in both directions even after a project kept its own incoming
+/// claim.
+fn installed_python_edges(request: &Value) -> Value {
+    let source = named_source(&NAMED_POSITIONS[1])
+        .with_range(rift_protocol::read::TextRange {
+            start: 0,
+            end: GREETING_SOURCE
+                .split("\n\n")
+                .next()
+                .expect("greet declaration")
+                .len() as u64,
+        })
+        .expect("greet source");
+    let target = named_address(&NAMED_POSITIONS[2]);
+    let symbols = requested_ids(&request["fqdn"])
+        .into_iter()
+        .map(|seed| {
+            let candidates = if seed == named_address(&NAMED_POSITIONS[1]) {
+                let mut edge = json!({"kind":"references","kinds":["references"],
+                    "entries":[{"range":{"start":0,"end":1},"derivation":"resolution"}]});
+                if request["direction"] == json!("in") {
+                    edge["from"] = json!(named_source(&NAMED_POSITIONS[2]));
+                    edge["from_symbol"] = json!(target);
+                    edge["to"] = seed.clone();
+                } else {
+                    edge["from"] = json!(source);
+                    edge["to"] = json!(target);
+                }
+                vec![json!({"sources":[source],"edges":[edge]})]
+            } else {
+                Vec::new()
+            };
+            let page = request["page"].as_u64().unwrap_or(1);
+            let max = request["max_results"].as_u64().unwrap_or(10);
+            let pagination =
+                rift_protocol::read::Pagination::new(page, max, candidates.len() as u64);
+            json!({"fqdn":seed,"candidates":candidates,"pagination":pagination})
+        })
+        .collect::<Vec<_>>();
+    json!({"revision":named_release(&NAMED_POSITIONS[1]),"symbols":symbols,
+        "analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1"})
 }

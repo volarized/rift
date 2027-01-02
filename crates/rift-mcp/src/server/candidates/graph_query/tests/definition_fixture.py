@@ -87,6 +87,15 @@ while True:
             result = [{'uri': sys.argv[4 if '/new/' in uri else 3],
                        'range': {'start': {'line': 0, 'character': 11},
                                  'end': {'line': 0, 'character': 16}}}]
+        elif name == 'Shared':
+            result = [{'uri': sys.argv[4 if '/second.' in uri else 3],
+                       'range': {'start': {'line': 1, 'character': 21},
+                                 'end': {'line': 1, 'character': 27}}}]
+        elif name == 'Twice':
+            line = 3 if '/second.' in uri else 2
+            result = [{'uri': sys.argv[3],
+                       'range': {'start': {'line': line, 'character': 21},
+                                 'end': {'line': line, 'character': 26}}}]
         elif name == 'local':
             result = [{'uri': uri, 'range': {'start': {'line': 0, 'character': 7},
                                              'end': {'line': 0, 'character': 12}}}]

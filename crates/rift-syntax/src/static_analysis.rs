@@ -242,15 +242,17 @@ pub enum StaticListKind {
     TypeParameters,
     /// The value arguments of a call or `new`, by the whole call.
     CallArguments,
+    /// Types a documentation comment writes for a parameter, by its name.
+    DocumentedType,
     /// The type that the written construct signature of a parameter gives, by its name.
     ConstructedType,
 }
 
 impl StaticListKind {
-    /// Whether the list is read only with the call that writes it.
-    pub(crate) const fn is_of_call(self) -> bool {
+    /// Whether only the file that writes the list reads it.
+    pub(crate) const fn is_read_locally(self) -> bool {
         match self {
-            Self::CalledTypeArguments | Self::CallArguments => true,
+            Self::CalledTypeArguments | Self::CallArguments | Self::DocumentedType => true,
             Self::TypeArguments | Self::TypeParameters | Self::ConstructedType => false,
         }
     }
@@ -278,6 +280,8 @@ pub enum StaticValueKind {
     NonNull,
     /// Awaiting selects the fulfilled value.
     Await,
+    /// A namespace fulfilled by a fixed import call, optionally selecting one export.
+    DynamicImport,
     /// A written Promise type argument.
     Promise,
     /// An async function's declaration name.
@@ -2765,6 +2769,7 @@ impl StaticFacts {
             && lists.iter().all(|(owner, kind, parts)| {
                 let is_beside = |part: ByteRange| match kind {
                     StaticListKind::CallArguments => owner.encloses(part),
+                    StaticListKind::DocumentedType => part.end <= owner.start,
                     _ => owner.end <= part.start,
                 };
                 valid(*owner)
@@ -3216,6 +3221,13 @@ impl StaticFacts {
 }
 
 impl StaticCall {
+    /// Whether an opening tag of an ECMAScript source makes this call. Behind `new` and in a
+    /// tag alone something stands before the callee.
+    #[must_use]
+    pub fn is_tag(&self) -> bool {
+        self.callee != StaticCallee::Constructor && self.range.start < self.callee_range.start
+    }
+
     fn valid(&self, valid: impl Fn(ByteRange) -> bool) -> bool {
         let inside = |range| valid(range) && contains(self.callee_range, range);
         let member = match self.callee {

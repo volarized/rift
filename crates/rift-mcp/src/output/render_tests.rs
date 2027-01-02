@@ -3634,7 +3634,8 @@ fn a_library_symbol_in_edges_names_its_library_or_its_uses_in_text() {
             "context: worktree=. (main worktree)",
             "",
             "The project uses this symbol, and Rift finds no declaration of it there. Only uses \
-             that Rift's own analysis finds are listed, and no edge that leaves it.",
+             that Rift's own analysis finds, or that a language engine found before, are listed, \
+             and no edge that leaves it.",
             "edges:",
             "  in 1/1:",
             "    calls | rift://symbol/python/app#load | app.py:4 | at app.py:5",

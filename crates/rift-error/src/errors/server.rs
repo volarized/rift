@@ -300,6 +300,14 @@ error_namespace! {
         },
     }
 
+    read_text_only {
+        message = "Rift reads {language} files as text only because no syntax provider is available for this language",
+        action = "use search for their text, or sources with the address of a file",
+        fields = {
+            language: required(string),
+        },
+    }
+
     read_unavailable {
         message = "cannot complete {operation} now",
         action = "resend the same request after a short delay",

@@ -182,8 +182,10 @@ fn claims(
     }
     assert!(!rows.is_empty(), "the fixture states claims");
     crate::ProviderClaims {
+        refusals: BTreeSet::new(),
         rows,
         coverage: BTreeMap::from([(EdgeProvider::Engine, true)]),
+        declared: Vec::new(),
     }
 }
 

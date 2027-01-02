@@ -145,6 +145,11 @@ impl<'source> BodyShift<'source> {
         }
     }
 
+    /// Whether a declaration lies entirely inside the function containing the edit.
+    pub(crate) fn inside_body(self, range: ByteRange) -> bool {
+        self.body.encloses(range)
+    }
+
     pub(crate) fn placed(self, old: ByteRange, new: ByteRange) -> bool {
         self.place(old) == Some(new)
     }
@@ -612,13 +617,15 @@ impl StaticFacts {
                     |locals, row| locals.holds(row.0),
                     |edit, old, new| edit.same(old.0, new.0) && old.1 == new.1,
                 )
-                // No other file reads a call inside a function, and so none reads its list. It
-                // can read one around the function, as `export const box = pair(() => 1, one)`.
-                // The named types of the parts are among the references above.
+                // No other file reads a call or the documentation of a parameter inside a
+                // function, and so none reads its list. It can read a call around the function,
+                // as `export const box = pair(() => 1, one)`. The named types of the parts are
+                // among the references above.
                 && edit.rows_beside(
                     (written_lists, &now.written_lists),
                     |locals, row| {
-                        row.1.is_of_call() && locals.around.encloses(row.0) || locals.holds(row.0)
+                        row.1.is_read_locally() && locals.around.encloses(row.0)
+                            || locals.holds(row.0)
                     },
                     |edit, old, new| {
                         edit.same(old.0, new.0)

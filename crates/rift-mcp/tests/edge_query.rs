@@ -1422,3 +1422,122 @@ async fn edges_name_the_line_of_each_call_and_page_each_direction() -> TestResul
     task.await?;
     Ok(())
 }
+
+/// Each tool makes the first request of a fresh server. Static analysis sees
+/// the call, but the configured engine cannot start to check it.
+async fn failed_launch(tool: &'static str) -> TestResult {
+    let (_directory, client, task) = served_workspace(
+        &[("index.ts", "export function main() { leaf(); }\nfunction leaf() {}\n")],
+        Some("[languages.typescript.lsp]\ncommand = ['rift_absent_engine', 'private-argument']\nrestart.attempts = 0\n".to_owned()),
+    )
+    .await?;
+    let main = captured_seed(&client, "main", "index.ts").await?;
+    let leaf = captured_seed(&client, "leaf", "index.ts").await?;
+    let arguments = match tool {
+        "edges" => json!({"symbol": main, "direction": "out"}),
+        "flows" => json!({"from": main, "to": leaf}),
+        _ => unreachable!(),
+    };
+    let request = workspace_client::tool_request(tool, &arguments);
+    let failure = workspace_client::failed_call(client.call_tool(request).await)?;
+    assert_eq!(
+        failure.code,
+        rift_protocol::error::ErrorCode::CapabilityUnavailable
+    );
+    assert_eq!(
+        failure.retry,
+        rift_protocol::error::RetryDirective::OperatorAction
+    );
+    let cause = std::process::Command::new("rift_absent_engine")
+        .output()
+        .expect_err("the configured program is absent")
+        .to_string();
+    for field in [
+        "language typescript",
+        "command rift_absent_engine",
+        cause.as_str(),
+    ] {
+        assert!(failure.message.contains(field), "{tool}: {failure:?}");
+    }
+    assert!(!failure.text.contains("private-argument"), "{failure:?}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn outgoing_edges_report_the_language_command_and_launch_cause() -> TestResult {
+    failed_launch("edges").await
+}
+
+#[tokio::test]
+async fn flows_report_the_language_command_and_launch_cause() -> TestResult {
+    failed_launch("flows").await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn edges_and_flows_keep_static_calls_when_the_server_refuses() -> TestResult {
+    let script = fake_engine::reading_messages(
+        r#"frame() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+messages | while IFS= read -r body; do
+  case "$body" in *'"id":'*) id=${body#*\"id\":}; id=${id%%[!0-9]*} ;; *) continue ;; esac
+  case "$body" in
+    *'"method":"initialize"'*)
+      frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"referencesProvider\":true,\"callHierarchyProvider\":true}}}"
+      frame '{"jsonrpc":"2.0","method":"$/progress","params":{"token":"load","value":{"kind":"begin","title":"analysis"}}}'
+      frame '{"jsonrpc":"2.0","method":"$/progress","params":{"token":"load","value":{"kind":"end"}}}' ;;
+    *'"method":"shutdown"'*) frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}" ;;
+    *) frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"cannot read declaration\"}}" ;;
+  esac
+done
+"#,
+    );
+    let (_engine, mut configuration) = fake_engine::rust_engine(&script)?;
+    configuration.push_str("retry.attempts = 2\n");
+    let (_directory, client, task) = served_workspace(&[
+        ("Cargo.toml", "[package]\nname='example'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n"),
+        ("lib.rs", "pub fn leaf() {}\npub fn root() { leaf(); }\n"),
+    ], Some(configuration)).await?;
+    let root = captured_seed(&client, "root", "lib.rs").await?;
+    let leaf = captured_seed(&client, "leaf", "lib.rs").await?;
+    for (tool, arguments) in [
+        ("edges", json!({"symbol":root,"direction":"out"})),
+        ("flows", json!({"from":root,"to":leaf})),
+    ] {
+        let answer = workspace_client::call_retrying_acceptance(
+            &client,
+            workspace_client::tool_request(tool, &arguments),
+        )
+        .await?;
+        if tool == "edges" {
+            let items = answer["symbols"][0]["edges"]["out"]["items"]
+                .as_array()
+                .ok_or("outgoing edges")?;
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item["kind"] == "calls" && item["symbol"] == leaf),
+                "{answer}"
+            );
+        } else {
+            assert!(
+                answer["flows"][0]["steps"].to_string().contains(&leaf),
+                "{answer}"
+            );
+        }
+        let warnings = answer["warnings"].to_string();
+        for detail in [
+            "capability_unavailable",
+            "language rust",
+            "command sh",
+            "textDocument/",
+            "cannot read declaration",
+        ] {
+            assert!(warnings.contains(detail), "{tool} {answer}");
+        }
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}

@@ -574,3 +574,116 @@ fn a_check_at_the_top_level_holds_to_the_end_of_an_edited_file() {
         const g = () => y.pulse(); function h() { y.pulse(); }";
     assert_eq!(owners(later), ["Bus", "Bus"]);
 }
+
+#[test]
+fn plain_declaration_parameters_narrow_only_where_the_check_holds() {
+    for (language, extension) in [("javascript", "js"), ("typescript", "ts")] {
+        let source = "class Failure { report() {} }
+            function branch(error) { if (error instanceof Failure) error.report(); else error.report(); error.report(); }
+            function early(error) { if (!(error instanceof Failure)) return; error.report(); }
+            function and(error) { error instanceof Failure && error.report(); }
+            class Handler { handle(error) { if (error instanceof Failure) error.report(); } }
+            function replaced(error) { if (error instanceof Failure) { error = 0; error.report(); } }
+            function outside(error) { if (error instanceof Failure) {} error.report(); }
+            take(error => { if (error instanceof Failure) error.report(); });
+            take(function named(error) { if (error instanceof Failure) error.report(); });
+            const callback = error => { if (error instanceof Failure) error.report(); };
+            const object = { handle(error) { if (error instanceof Failure) error.report(); } };
+            function defaulted(error = 1) { if (error instanceof Failure) error.report(); }
+            function around() { take(error => { if (error instanceof Failure) error.report(); });
+                return { handle(error) { if (error instanceof Failure) error.report(); } }; }";
+        let path = format!("main.{extension}");
+        let result = resolution(
+            language,
+            &[(&path, source)],
+            &[(
+                "tsconfig.json",
+                r#"{"compilerOptions":{"noImplicitAny":true}}"#,
+            )],
+        );
+        let found = super::calls(&result, &path)
+            .filter(|edge| target(edge).ends_with("#Failure/report"))
+            .map(|edge| edge.edge_from.as_ref().expect("caller").to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(found.len(), 4, "{language}: {found:?}");
+        for (from, owner) in found
+            .iter()
+            .zip(["#branch", "#early", "#and", "#Handler/handle"])
+        {
+            assert!(from.ends_with(owner), "{from}");
+        }
+    }
+}
+
+#[test]
+fn documented_parameters_keep_their_types_after_edits() {
+    let mut previous: Option<std::sync::Arc<crate::static_resolution::StaticReplay>> = None;
+    for (comment, check, expected) in [
+        ("", "if (error instanceof Failure) error.report();", 1),
+        (
+            "/** @param {number} error */",
+            "if (error instanceof Failure) error.report();",
+            0,
+        ),
+        (
+            "/** @param {Array.<number>} error */",
+            "if (error instanceof Failure) error.report();",
+            0,
+        ),
+        (
+            "/** @type {(error: number) => void} */",
+            "if (error instanceof Failure) error.report();",
+            0,
+        ),
+        (
+            "/** @param {{ other: number }} error */",
+            "if (error instanceof Failure) error.report();",
+            0,
+        ),
+        (
+            "",
+            "if (!(error instanceof Failure)) return; error.report();",
+            1,
+        ),
+        ("", "if (error instanceof Failure) {} error.report();", 0),
+    ] {
+        let source = format!(
+            "import {{ Failure }} from './failure.js'; {comment}
+export function handle(error) {{ {check} }}"
+        );
+        let sources = [
+            ("failure.js", "export class Failure { report() {} }"),
+            ("main.js", source.as_str()),
+        ];
+        let parsed = super::parse_sources(&sources);
+        let mut cold = super::resolution_from_parsed(
+            "javascript",
+            &sources,
+            &[],
+            &parsed,
+            &super::resolve_unshared,
+        );
+        let mut warm = super::resolution_from_parsed(
+            "javascript",
+            &sources,
+            &[],
+            &parsed,
+            &|graph, documents, namespace| {
+                crate::static_resolution::resolve_reusing(
+                    graph,
+                    documents,
+                    &[],
+                    namespace,
+                    previous.as_deref(),
+                )
+            },
+        );
+        previous = warm.replay.take();
+        cold.replay = None;
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+        let found = super::calls(&warm, "main.js")
+            .filter(|edge| target(edge).ends_with("#Failure/report"))
+            .count();
+        assert_eq!(found, expected, "{comment} {check}");
+    }
+}

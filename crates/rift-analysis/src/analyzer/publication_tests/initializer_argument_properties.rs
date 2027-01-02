@@ -96,7 +96,7 @@ fn immediate_initializer_properties_require_a_placed_stable_owner_and_direct_arg
         format!("export const outer = keep(function () {{ {CALL}; return 1; }});"),
         format!("export let outer = (() => {{ {CALL}; return 1; }})(); outer = 2;"),
         String::from(
-            "export const outer = (() => { keep['call']([{ tag: 1 }, { tag: 2 }]); return 1; })();",
+            "export const outer = (() => { keep[name]([{ tag: 1 }, { tag: 2 }]); return 1; })();",
         ),
     ];
     for (index, form) in forms.into_iter().enumerate() {

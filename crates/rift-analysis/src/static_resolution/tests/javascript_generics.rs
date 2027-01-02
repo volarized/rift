@@ -476,3 +476,122 @@ fn a_parameter_that_holds_the_type_in_another_form_proves_no_argument() {
         .collect::<Vec<_>>();
     assert_eq!(found, ["rift://symbol/typescript/k#Base/go"; 2]);
 }
+
+#[test]
+fn generic_method_result_substitution_survives_argument_edits() {
+    use super::{parse_sources, resolution_from_parsed, resolve_unshared};
+    let classes = "export class One { go() {} } export class Two { go() {} }
+        export class Box<T> { constructor(private value: T) {} get(): T { return this.value; } }";
+    let mut previous: Option<std::sync::Arc<crate::static_resolution::StaticReplay>> = None;
+    for kind in ["One", "Two", "One"] {
+        let source = format!(
+            "import {{ Box, One, Two }} from './k';
+            export function use(box: Box<{kind}>) {{ box.get().go(); }}"
+        );
+        let sources = [("k.ts", classes), ("use.ts", source.as_str())];
+        let parsed = parse_sources(&sources);
+        let mut cold =
+            resolution_from_parsed("typescript", &sources, &[], &parsed, &resolve_unshared);
+        let mut warm = resolution_from_parsed(
+            "typescript",
+            &sources,
+            &[],
+            &parsed,
+            &|graph, documents, namespace| {
+                crate::static_resolution::resolve_reusing(
+                    graph,
+                    documents,
+                    &[],
+                    namespace,
+                    previous.as_deref(),
+                )
+            },
+        );
+        previous = warm.replay.take();
+        cold.replay = None;
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+        let mut found = calls(&warm, "use.ts").map(target).collect::<Vec<_>>();
+        found.sort_unstable();
+        let mut expected = vec![
+            "rift://symbol/typescript/k#Box/get".to_owned(),
+            format!("rift://symbol/typescript/k#{kind}/go"),
+        ];
+        expected.sort_unstable();
+        assert_eq!(found, expected);
+    }
+}
+
+#[test]
+fn a_single_constructed_identity_argument_keeps_its_class_after_edits() {
+    use super::{parse_sources, resolution_from_parsed, resolve_unshared};
+    let classes = "export class One { one = 1; go() {} } export class Two { two = 2; go() {} }
+        export function id<T>(value: T): T { return value; }";
+    let mut previous: Option<std::sync::Arc<crate::static_resolution::StaticReplay>> = None;
+    for kind in ["One", "Two", "One"] {
+        let source = format!(
+            "import {{ id, One, Two }} from './k';
+            export function use() {{ id(new {kind}()).go(); }}"
+        );
+        let sources = [("k.ts", classes), ("use.ts", source.as_str())];
+        let parsed = parse_sources(&sources);
+        let mut cold =
+            resolution_from_parsed("typescript", &sources, &[], &parsed, &resolve_unshared);
+        let mut warm = resolution_from_parsed(
+            "typescript",
+            &sources,
+            &[],
+            &parsed,
+            &|graph, documents, namespace| {
+                crate::static_resolution::resolve_reusing(
+                    graph,
+                    documents,
+                    &[],
+                    namespace,
+                    previous.as_deref(),
+                )
+            },
+        );
+        previous = warm.replay.take();
+        cold.replay = None;
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+        let found = calls(&warm, "use.ts").map(target).collect::<Vec<_>>();
+        assert!(
+            found.contains(&format!("rift://symbol/typescript/k#{kind}/go").as_str()),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&"rift://symbol/typescript/k#id"),
+            "{found:?}"
+        );
+    }
+}
+
+#[test]
+fn constructed_arguments_do_not_guess_competing_or_constrained_types() {
+    let source = "class Base { base = 0; go() {} } class One { one = 1; go() {} } class Two { two = 2; go() {} }
+        declare function pair<T>(left: T, right: T): T;
+        declare function constrained<T extends Base>(value: T): T;
+        declare function unknown<T>(): T;
+        export function use() { pair(new One(), new Two()).go();
+            constrained(new One()).go(); unknown().go(); }";
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
+    let found = calls(&result, "main.ts").map(target).collect::<Vec<_>>();
+    assert!(
+        found.iter().all(|target| !target.ends_with("/go")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn written_constructed_arguments_keep_existing_constrained_inference() {
+    let source = "class Base { go() {} } class One { run() {} }
+        class Box<T> extends Base { constructor(private value: T) { super(); } go() {} }
+        function id<T extends Base>(value: T): T { return value; }
+        export function use(value: One) { id(new Box<One>(value)).go(); }";
+    let result = resolution("typescript", &[("main.ts", source)], &[]);
+    let found = calls(&result, "main.ts").map(target).collect::<Vec<_>>();
+    assert!(
+        found.contains(&"rift://symbol/typescript/main#Box/go"),
+        "{found:?}"
+    );
+}

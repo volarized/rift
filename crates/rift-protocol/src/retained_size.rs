@@ -536,6 +536,8 @@ impl GetSize for crate::read::EdgeKind {
     }
 }
 
+heap_fields!(crate::index::StoredEdge, from, kind, kinds => vector, to, occurrence, target_source, target_revision, producer, extensions);
+
 #[cfg(test)]
 mod tests {
     use super::*;

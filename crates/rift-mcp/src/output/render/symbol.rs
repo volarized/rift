@@ -15,7 +15,8 @@ const UNREAD_LIBRARY: &str =
 
 /// The line after the context of a symbol that the project uses and does not declare.
 const UNDECLARED: &str = "The project uses this symbol, and Rift finds no declaration of it \
-     there. Only uses that Rift's own analysis finds are listed, and no edge that leaves it.";
+     there. Only uses that Rift's own analysis finds, or that a language engine found before, are \
+     listed, and no edge that leaves it.";
 
 pub(super) fn canonical(
     out: &mut crate::output::text::TextWriter,
@@ -338,6 +339,10 @@ pub(super) fn edge_warnings(
     }
     out.raw_line(0, "warnings:")?;
     for warning in warnings {
+        if let EdgeWarning::CapabilityUnavailable { detail } = warning {
+            indented(out, 1, &format!("{}: {detail}", warning.code()))?;
+            continue;
+        }
         let targets = warning.targets();
         let library = match warning {
             EdgeWarning::GlobalAnswerPending { .. } => "library",

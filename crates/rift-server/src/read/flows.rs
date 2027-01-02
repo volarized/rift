@@ -103,6 +103,8 @@ impl ReadService {
         rift_protocol::mcp_flows::accept_flows_page(request.page, request.max_results)?;
         let served = self.served_revision()?;
         self.accept_revision(request.revision.as_ref())?;
+        self.require_endpoint_syntax(&request.from)?;
+        self.require_endpoint_syntax(&request.to)?;
         if let rift_protocol::revision::RevisionPoint::Commit(commit) = served.point()
             && context.source().selector("revision") != Some(commit)
         {
@@ -122,7 +124,7 @@ impl ReadService {
             Ok(evidence) => evidence.with_retarget(&retarget),
             Err(reason) => return unwalked(request, reason),
         };
-        let walked = walk_endpoints(self, &mut evidence, request, ends_at)?;
+        let walked = walk_endpoints(self, &mut evidence, request, claims, ends_at)?;
         let warnings = walk_warnings(&walked);
         let per_page = request.max_results.max(1);
         // Only an answer without a flow names the callers the walk did not follow.
@@ -232,18 +234,48 @@ fn flow_reach(
     Ok((addresses, uses))
 }
 
+/// Whether `endpoint` selects an installed declaration that an earlier answer named. It exists
+/// also where no claim of this read reaches it.
+fn is_declared(claims: &ProviderClaims, endpoint: &FlowEndpoint) -> bool {
+    let (symbol, source) = match endpoint {
+        FlowEndpoint::Symbol(symbol) => (Some(symbol), None),
+        FlowEndpoint::Source(source) => (None, Some(source)),
+        FlowEndpoint::Selection(selected) => {
+            let binding = selected.binding.as_ref();
+            if binding.is_some_and(|binding| !binding.is_empty()) {
+                return false;
+            }
+            (Some(&selected.fqdn), selected.source.as_ref())
+        }
+    };
+    claims.declared.iter().any(|(address, declared)| {
+        symbol.is_none_or(|symbol| symbol == address)
+            && source.is_none_or(|source| {
+                SymbolCandidatesParams::accepts_selected_source(source, declared)
+            })
+    })
+}
+
 /// Selects both endpoints, then walks between them.
 fn walk_endpoints(
     reads: &ReadService,
     evidence: &mut OccurrenceFlowEvidence<'_>,
     request: &FlowsToolParams,
+    claims: &ProviderClaims,
     ends_at: Option<Instant>,
 ) -> Result<FlowWalk, RiftError> {
-    let starts = endpoint_visits(evidence, &request.from, request)
-        .map_err(|reason| endpoint_error(reads, "from", &request.from, reason))?;
+    let starts = match endpoint_visits(evidence, &request.from, request) {
+        Ok(starts) => starts,
+        Err(SymbolUnavailableReason::NoResultsFound) if is_declared(claims, &request.from) => {
+            Vec::new()
+        }
+        Err(reason) => return Err(endpoint_error(reads, "from", &request.from, reason)),
+    };
     let ends = match endpoint_visits(evidence, &request.to, request) {
         Ok(ends) => ends,
-        Err(SymbolUnavailableReason::NoResultsFound) if outside_symbol(&request.to).is_some() => {
+        Err(SymbolUnavailableReason::NoResultsFound)
+            if outside_symbol(&request.to).is_some() || is_declared(claims, &request.to) =>
+        {
             Vec::new()
         }
         Err(reason) => return Err(endpoint_error(reads, "to", &request.to, reason)),
@@ -289,6 +321,7 @@ fn walk_endpoints(
         && let Some(symbol) = end.external.first()
         && reads.declares_first_module(symbol)?
         && reads.external_target_owner(symbol).is_none()
+        && !is_declared(claims, &request.to)
     {
         return Err(endpoint_error(
             reads,

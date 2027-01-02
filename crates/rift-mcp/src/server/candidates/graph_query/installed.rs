@@ -20,8 +20,10 @@ use rift_server::{CalleePackage, CalleeRoots, PackageCallee};
 use super::edges::coverage_failure;
 
 mod kept;
+mod records;
 mod sources;
 use kept::Kept;
+pub(in crate::server) use records::InstalledRecords;
 use sources::Sources;
 
 /// Most bytes of package analyses a served workspace keeps between questions. Past it the
@@ -29,15 +31,16 @@ use sources::Sources;
 const KEPT_BYTES_MAX: usize = 64 << 20;
 
 #[derive(Debug)]
-pub(super) struct InstalledTarget {
+pub(in crate::server) struct InstalledTarget {
     pub(super) callee: PackageCallee,
     pub(super) symbol: InstalledSymbol,
     pub(super) revision: Revision,
     pub(super) unit: SourceAddress,
     pub(super) target_source: SourceUnitSpan,
-    pub(super) source: Arc<String>,
+    pub(in crate::server) source: Arc<String>,
     sources: Arc<Sources>,
     declarations: Vec<InstalledDeclaration>,
+    pub(in crate::server) records: Option<Arc<InstalledRecords>>,
 }
 
 /// The package analyses one inventory walk captured, one per source set.
@@ -47,7 +50,7 @@ pub(super) struct InstalledTarget {
 /// walk's targets landed in, and lives only as long as the walk. [`KeptAnalyses`] serves the
 /// next walk.
 #[derive(Debug, Default)]
-pub(super) struct InstalledAnalyses {
+pub(in crate::server) struct InstalledAnalyses {
     analyses: BTreeMap<SourceSet, Option<Arc<CapturedAnalysis>>>,
 }
 
@@ -138,7 +141,7 @@ impl fmt::Display for SourcePackage {
 /// refusal, so the first one of a package is logged and the later ones are not. The set
 /// holds at most one entry per installed package or runtime release.
 #[derive(Debug, Default)]
-pub(super) struct InstalledRefusals {
+pub(in crate::server) struct InstalledRefusals {
     logged: Mutex<BTreeSet<SourcePackage>>,
 }
 
@@ -210,7 +213,7 @@ impl SourceSet {
 struct CapturedAnalysis {
     sources: Arc<Sources>,
     /// The stat records of `sources`, absent when a file changed while it was analyzed.
-    stats: Option<Vec<rift_core::FileStat>>,
+    stats: Option<Arc<InstalledRecords>>,
     file: AnalyzedFile,
     revision: Revision,
     declarations: Vec<InstalledDeclaration>,
@@ -234,7 +237,7 @@ impl CapturedAnalysis {
     /// What `analysis`, the one of `sources`, says about the document at `path`.
     fn of(
         sources: Sources,
-        stats: Option<Vec<rift_core::FileStat>>,
+        stats: Option<Arc<InstalledRecords>>,
         analysis: PackageAnalysis,
         path: &rift_core::ProjectPath,
     ) -> Result<Self, RiftError> {
@@ -270,7 +273,9 @@ impl CapturedAnalysis {
     fn retained_bytes(&self) -> usize {
         let parts = [
             std::mem::size_of::<Self>(),
-            self.stats.as_deref().map_or(0, std::mem::size_of_val),
+            self.stats
+                .as_ref()
+                .map_or(0, |records| records.retained_bytes()),
             self.file.retained_bytes(),
             self.sources.retained_bytes(),
         ];
@@ -293,6 +298,62 @@ impl CapturedAnalysis {
 }
 
 impl InstalledAnalyses {
+    /// Rehydrates a checked small record through the bounded analyses. A retained analysis
+    /// with this exact record needs no second file check; a miss captures the sources anew.
+    /// A record of the global index holds one file, so an analysis answers for it when it
+    /// finds the same address and release at the position in that unchanged file.
+    pub(in crate::server) fn reread(
+        &mut self,
+        record: &super::edges::retained::Record,
+        kept: &KeptAnalyses,
+        tree: &Path,
+        accepted: &rift_protocol::configuration::WorkspaceConfiguration,
+        refusals: &InstalledRefusals,
+    ) -> Option<InstalledTarget> {
+        let set = SourceSet::of(&record.callee)?;
+        let captured = self
+            .analyses
+            .entry(set.clone())
+            .or_insert_with(|| {
+                let held = kept.lock().get(&set).cloned();
+                let held = held.filter(|held| {
+                    if record.is_published {
+                        let at = (&record.callee, &record.files.roots, tree);
+                        return held.still_current(at, accepted);
+                    }
+                    held.stats
+                        .as_ref()
+                        .is_some_and(|files| Arc::ptr_eq(files, &record.files))
+                });
+                held.or_else(|| {
+                    let captured = CapturedAnalysis::capture(
+                        &record.callee,
+                        &record.files.roots,
+                        tree,
+                        accepted,
+                    )
+                    .inspect_err(|error| refusals.log(&set.package, record.callee.path(), error))
+                    .ok()
+                    .map(Arc::new)?;
+                    kept.keep(&set, &captured);
+                    Some(captured)
+                })
+            })
+            .as_ref()?;
+        let target = InstalledTarget::select(record.callee.clone(), captured).ok()?;
+        if target.id() != &record.address || target.revision != record.revision {
+            return None;
+        }
+        let files = target.records.as_ref()?;
+        let is_same = if record.is_published {
+            files.hold(&record.files)
+        } else {
+            let source = target.unit.with_range(target.target_source.range.clone());
+            source.is_ok_and(|source| source == record.source) && files.same(&record.files)
+        };
+        is_same.then_some(target)
+    }
+
     /// Places `callee` in its source set's analysis, which is taken from `kept` or captured
     /// the first time a target of this walk lands in it. A set whose capture or analysis
     /// failed names none of its targets, and `refusals` logs why once per package.
@@ -424,18 +485,89 @@ impl InstalledTarget {
             .filter(|item| item.symbol == selected.symbol && item.unit == selected.unit)
             .cloned()
             .collect();
+        // The publication's unit is shared by every release. A source
+        // offered for a later selection must name this particular release.
+        let origin = match callee.package() {
+            CalleePackage::Installed(package) => {
+                Some(rift_protocol::identity::ReleaseOrigin::from(
+                    rift_protocol::identity::Registry::parse(&package.registry)?,
+                ))
+            }
+            CalleePackage::Runtime(_) => None,
+            CalleePackage::StandardLibrary(_) => return Err(coverage_failure()),
+        };
+        let mut target_source = SourceUnitSpan {
+            unit: selected.unit.clone(),
+            range: selected.range.clone(),
+        };
+        let unit = rift_protocol::source_bytes::selected_source_address(
+            &target_source,
+            &captured.revision,
+            origin.as_ref(),
+        )?
+        .without_range();
+        target_source.unit.clone_from(&unit);
         Ok(Self {
             callee,
             symbol,
             revision: captured.revision.clone(),
-            unit: selected.unit.clone(),
-            target_source: SourceUnitSpan {
-                unit: selected.unit.clone(),
-                range: selected.range.clone(),
-            },
+            unit,
+            target_source,
             source,
             sources: Arc::clone(&captured.sources),
+            records: captured.stats.clone(),
             declarations,
+        })
+    }
+
+    /// The kept declaration, without asking a language engine.
+    pub(in crate::server) fn candidate(
+        &self,
+    ) -> Result<rift_protocol::symbol_read::SymbolCandidate, RiftError> {
+        use rift_protocol::read::{ExactKind, SourceKind, SourceLocationKind, SymbolOrigin};
+        use rift_protocol::symbol_read::{CandidateSymbol, SymbolCandidate, SymbolSource};
+        let (package, runtime, location) = match self.callee.package() {
+            CalleePackage::Installed(package) => {
+                (Some(package.clone()), None, SourceLocationKind::Dependency)
+            }
+            CalleePackage::Runtime(runtime) => {
+                (None, Some(runtime.clone()), SourceLocationKind::Stdlib)
+            }
+            CalleePackage::StandardLibrary(_) => return Err(coverage_failure()),
+        };
+        let range = &self.target_source.range;
+        let start = usize::try_from(range.start).map_err(|_| coverage_failure())?;
+        let end = usize::try_from(range.end).map_err(|_| coverage_failure())?;
+        let before = self.source.get(..start).ok_or_else(coverage_failure)?;
+        let text = self.source.get(start..end).ok_or_else(coverage_failure)?;
+        Ok(SymbolCandidate {
+            symbol: CandidateSymbol {
+                fqdn: self.id().clone(),
+                name: self.symbol.name.clone(),
+                kind: ExactKind(self.symbol.kind.clone()),
+                kinds: self.symbol.kinds.clone(),
+            },
+            binding: None,
+            sources: vec![SymbolSource {
+                uri: self.unit.with_range(range.clone())?,
+                language: self.symbol.language.clone(),
+                origin: SymbolOrigin {
+                    location: Some(location),
+                    package,
+                    runtime,
+                    source_kind: SourceKind::Authored,
+                },
+                line: Some(
+                    u64::try_from(before.bytes().filter(|byte| *byte == b'\n').count())
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(1),
+                ),
+                visibility: None,
+                signatures: Vec::new(),
+                documentation: Vec::new(),
+                preview: Some(text.lines().take(5).collect::<Vec<_>>().join("\n")),
+                lines: Some(u64::try_from(text.lines().count()).unwrap_or(u64::MAX)),
+            }],
         })
     }
 
@@ -443,7 +575,7 @@ impl InstalledTarget {
         &self.symbol.id
     }
 
-    pub(super) fn same_origin(&self, other: &Self) -> bool {
+    pub(in crate::server) fn same_origin(&self, other: &Self) -> bool {
         self.sources.same_origin(&other.sources)
     }
 

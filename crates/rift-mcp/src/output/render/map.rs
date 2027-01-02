@@ -235,6 +235,15 @@ fn language_lines(sections: &mut Sections<'_>, language: &MapLanguage) -> Result
     sections.entry(1, &format!("enabled: {}", language.enabled))?;
     sections.entry(1, &format!("syntax: {}", language.syntax))?;
     sections.entry(1, &format!("execution: {}", language.execution))?;
+    if !language.syntax && language.lsp.is_some() {
+        return sections.entry(
+            1,
+            &rift_error::errors::server::read_text_only()
+                .language(language.language.identity_segment())
+                .error()
+                .to_string(),
+        );
+    }
     if let Some(lsp) = &language.lsp {
         sections.entry(
             1,
