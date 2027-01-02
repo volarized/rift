@@ -55,6 +55,7 @@ mod text;
 pub use text::{
     PythonBuiltin, PythonExtension, PythonKeyword, PythonModule, PythonName, PythonNodeKind,
 };
+pub(crate) mod unread;
 mod variable_scopes;
 
 pub(crate) use overload::OverloadNames;
@@ -66,6 +67,8 @@ pub(crate) use scoped_aliases::{KIND as SCOPED_ALIAS_KIND, body as scoped_alias_
 
 #[cfg(test)]
 mod declaration_tests;
+#[cfg(test)]
+mod error_tests;
 #[cfg(test)]
 mod name_tests;
 
@@ -688,7 +691,9 @@ impl PythonRules {
         let mut holder = statement.parent()?;
         loop {
             let id = holder.syntax_element().kind_id();
-            if id == self.kinds.module {
+            if id == self.kinds.module
+                || (holder.syntax_element().is_error() && holder.parent().is_none())
+            {
                 return Some(DeclarationScope::Module);
             }
             if id != self.kinds.block {
@@ -1315,7 +1320,7 @@ impl GrammarRules for PythonRules {
     ) -> Result<Option<Declaration>, RiftError> {
         let syntax_element = visited.syntax_element();
         let id = syntax_element.kind_id();
-        if id == self.kinds.module {
+        if id == self.kinds.module || (syntax_element.is_error() && visited.parent().is_none()) {
             return self.module_declaration(syntax_element, text);
         }
         if id == self.kinds.function {
@@ -1545,7 +1550,8 @@ impl PythonSyntaxProvider {
             source.text,
         )?);
         export_bindings.sort_by_key(|binding| binding.range.start);
-        let (mut static_facts, invalid_default) = capture.finish_python(tree.root_node())?;
+        let (mut static_facts, invalid_default) =
+            capture.finish_python(tree.root_node(), limits)?;
         retain_expression_bindings(&mut symbols, &static_facts);
         variable_scopes::apply(&mut symbols, &static_facts, source.text, limits)?;
         retain_loop_bindings(&mut symbols, &static_facts, source.text);

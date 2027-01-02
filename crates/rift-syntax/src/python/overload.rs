@@ -96,7 +96,6 @@ impl OverloadContext {
         stub: bool,
     ) -> Result<(), RiftError> {
         let kinds = python_kinds();
-        let stub = stub && !root.has_error();
         let mut work = vec![(root, 0_usize)];
         let mut guarded = Vec::new();
         while let Some((syntax_element, depth)) = work.pop() {
@@ -123,7 +122,10 @@ impl OverloadContext {
                 }
                 id if id == kinds.function || id == kinds.class => {
                     if syntax_element.kind_id() == python_kinds().function {
-                        if stub && written_stub_signature(syntax_element) {
+                        if stub
+                            && !syntax_element.has_error()
+                            && written_stub_signature(syntax_element)
+                        {
                             self.stub_signatures.insert(byte_range(syntax_element)?);
                         }
                         if let Some((suite, condition)) = guarded_suite(syntax_element) {
@@ -428,6 +430,7 @@ fn wrapper(function: Node<'_>) -> Node<'_> {
 fn direct_suite(suite: Node<'_>) -> bool {
     let kinds = python_kinds();
     suite.kind_id() == kinds.module
+        || (suite.is_error() && suite.parent().is_none())
         || (suite.kind_id() == kinds.block
             && suite
                 .parent()

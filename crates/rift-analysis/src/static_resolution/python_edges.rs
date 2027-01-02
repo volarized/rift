@@ -27,7 +27,7 @@ use std::sync::Arc;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
     ByteRange, PythonBuiltin, PythonClassCheck, PythonExtension, PythonKeyword, PythonName,
-    StaticBinding, StaticBindingKind, StaticCall, StaticCallee, SyntaxSymbol,
+    ShippedLanguage, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, SyntaxSymbol,
 };
 
 pub(super) use self::star_imports::Read;
@@ -904,7 +904,7 @@ impl<'source> Index<'source> {
         };
         if implementation.document.facts.has_errors()
             || implementation.python_globals.contains_key(name)
-            || implementation.blocked(0)
+            || implementation.python_module_unread()
             || !matches!(
                 self.python_star_export(implementation, name, work),
                 StarName::None
@@ -933,6 +933,9 @@ impl<'source> Index<'source> {
         name = imported;
         let mut open = Vec::new();
         loop {
+            if file.python_module_unread() {
+                return None;
+            }
             let at = (file.document.path.as_str(), name);
             let is_back = names::is_open(&open, at);
             if is_back {
@@ -1125,6 +1128,22 @@ impl<'source> Index<'source> {
             ScopeLookup::Missing => return Binding::Missing,
             ScopeLookup::Blocked => return Binding::Blocked,
         };
+        if file.python_unread_between(selected.scope.range, position) {
+            return Binding::Blocked;
+        }
+        // A write redirected by global can replace a module binding even when
+        // the damaged suite is outside the chain of scopes around this read.
+        if selected.scope.module
+            && file.document.facts.has_errors()
+            && file.python_globals.get(name).is_some_and(|writes| {
+                writes.iter().any(|write| {
+                    work.charge();
+                    file.python_unread_between(write.scope, write.name.start)
+                })
+            })
+        {
+            return Binding::Blocked;
+        }
         self.python_scope_binding(file, name, &selected, bindings, position, work)
             .map_or(Binding::Blocked, Binding::Found)
     }
@@ -1180,6 +1199,75 @@ impl<'source> Index<'source> {
 }
 
 impl File<'_> {
+    /// Whether unread text can hold module bindings that no name tells: a star import.
+    pub(super) fn python_module_unread(&self) -> bool {
+        if self.unread_ranges.is_empty() {
+            return self
+                .unsupported()
+                .any(|unread| self.python_whole_range() == Some(*unread));
+        }
+        self.python_whole_range().is_some_and(|whole| {
+            self.unread_around(whole.start, whole.end)
+                .any(|unread| unread == whole)
+        })
+    }
+
+    /// Whether a damaged class can hold members that no name tells.
+    fn python_class_unread(&self, class: &SyntaxSymbol) -> bool {
+        let class = class.item_range;
+        self.unread_around(class.start, class.end)
+            .any(|unread| unread == class)
+    }
+
+    /// Whether a damaged file has unread text in a scope from the one at `selected` to the
+    /// one at `position`. It can bind any name again.
+    fn python_unread_between(&self, selected: ByteRange, position: u64) -> bool {
+        self.unread_around(position, position.saturating_add(1))
+            .any(|unread| {
+                selected.encloses(unread)
+                    && !(self.class_scopes.contains(&unread)
+                        && self.python_class_hidden(unread, position))
+            })
+    }
+
+    /// Whether `position` lies in a scope of its own inside `outer`, a definition of a
+    /// damaged file with unread text. A read there asks each scope up to the binding.
+    pub(super) fn python_inner_scope(&self, outer: ByteRange, position: u64) -> bool {
+        if !self.document.facts.has_errors()
+            || self.language != Some(ShippedLanguage::Python)
+            || self.python_whole_range() == Some(outer)
+        {
+            return false;
+        }
+        let is_definition = self.class_scopes.contains(&outer)
+            || self
+                .callable_at(outer.start, outer.end)
+                .is_some_and(|symbol| symbol.item_range == outer);
+        if !is_definition {
+            return false;
+        }
+        let end = position.saturating_add(1);
+        let nested = |inner: ByteRange| {
+            outer != inner
+                && outer.encloses(inner)
+                && !self.python_evaluated_outside(inner, position)
+        };
+        self.callable_at(position, end).is_some_and(|symbol| {
+            nested(symbol.item_range)
+                && symbol
+                    .body_range
+                    .is_some_and(|body| body.contains(position))
+        }) || self.classes.resolve(position, end).is_some_and(|symbol| {
+            nested(symbol.item_range)
+                && symbol
+                    .body_range
+                    .is_some_and(|body| body.contains(position))
+        }) || self
+            .python_expressions
+            .resolve(position, end)
+            .is_some_and(|&scope| nested(scope))
+    }
+
     /// The last deletion before a read in the same function and block.
     fn python_deletion_before(
         &self,

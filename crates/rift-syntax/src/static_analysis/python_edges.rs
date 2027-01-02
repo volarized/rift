@@ -1,5 +1,6 @@
 //! Captured Python call sites and lexical import bindings.
 
+mod errors;
 mod guards;
 mod initializers;
 mod lists;
@@ -240,9 +241,10 @@ impl EdgePythonKinds {
             let node = parent.syntax_element();
             let id = node.kind_id();
             let at = parent.position();
-            if self.scopes.contains(&id) {
+            let error_root = node.is_error() && parent.parent().is_none();
+            if self.scopes.contains(&id) || error_root {
                 context.scope = Some(at);
-                if self.scopes[..4].contains(&id) {
+                if self.scopes[..4].contains(&id) || error_root {
                     context.outer = Some(at);
                 }
                 context.reference = if id == self.definitions[1]
@@ -362,7 +364,7 @@ impl EdgePythonKinds {
         } else if (id == self.global || id == self.nonlocal)
             && let Some(scope) = owner
         {
-            if scope.kind_id() != self.scopes[0] {
+            if scope.kind_id() != self.scopes[0] && !scope.is_error() {
                 let kind = if id == self.global {
                     StaticBindingKind::PythonGlobal
                 } else {
@@ -452,7 +454,7 @@ impl EdgePythonKinds {
     /// leaves out the spaces, line ends and byte order mark before the first token.
     fn scope_range(&self, scope: Node<'_>) -> Result<ByteRange, RiftError> {
         let range = byte_range(scope)?;
-        Ok(if scope.kind_id() == self.scopes[0] {
+        Ok(if scope.kind_id() == self.scopes[0] || scope.is_error() {
             ByteRange { start: 0, ..range }
         } else {
             range

@@ -729,7 +729,8 @@ fn library_root_requires_a_checked_source_even_when_edges_are_available() {
     let unresolved = "use untracked::Thing;\npub fn run() {}";
     for (path, source, manifest, anchored) in [
         ("src/lib.rs", cycle, MANIFEST, true),
-        ("src/lib.rs", malformed, MANIFEST, false),
+        // The manifest still identifies the library and the preceding items are complete.
+        ("src/lib.rs", malformed, MANIFEST, true),
         ("src/lib.rs", SOURCE, missing.as_str(), false),
         ("src/main.rs", SOURCE, binary.as_str(), false),
         ("src/lib.rs", local, MANIFEST, true),

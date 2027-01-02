@@ -20,6 +20,7 @@ strum.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 rift-provider.workspace = true
+unicode-ident.workspace = true
 tree-sitter.workspace = true
 tree-sitter-angular.workspace = true
 tree-sitter-c.workspace = true

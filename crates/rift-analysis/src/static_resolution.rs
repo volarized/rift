@@ -382,9 +382,9 @@ impl EdgeCallCoverage {
             omitted: BTreeMap::new(),
         };
         if document.facts.has_errors()
-            && document
-                .language()
-                .is_some_and(ShippedLanguage::is_ecmascript)
+            && document.language().is_some_and(|language| {
+                language.is_ecmascript() || language == ShippedLanguage::Python
+            })
         {
             if let Ok(end) = u64::try_from(document.source.len()) {
                 coverage.unresolved.push(ByteRange { start: 0, end });
@@ -1289,6 +1289,8 @@ struct FileTables<'source> {
     python_evaluated_outside: BTreeMap<(ByteRange, u64), u64>,
     /// The Python lambdas, comprehensions and generator expressions around a position.
     python_expressions: EnclosingDefinitions<ByteRange>,
+    /// The unread ranges of a Rust file, or of a Python file with an error, around a position.
+    unread_ranges: EnclosingDefinitions<ByteRange>,
     /// The Python, JavaScript and TypeScript loop statements around a position.
     python_loops: EnclosingDefinitions<ByteRange>,
     /// The star imports of a Python file, the last one first.
@@ -1522,6 +1524,7 @@ impl<'source> FileTables<'source> {
             python_deletions: BTreeMap::new(),
             python_evaluated_outside: BTreeMap::new(),
             python_expressions: EnclosingDefinitions::new([]),
+            unread_ranges: EnclosingDefinitions::new([]),
             python_loops: EnclosingDefinitions::new([]),
             python_stars: Vec::new(),
             python_class_checks: EnclosingDefinitions::new([]),
@@ -1836,6 +1839,7 @@ impl<'source> File<'source> {
         }
         self.index_rust_runtime_aliases(runtime_aliases);
         self.index_python_stars();
+        self.index_unread_ranges();
         if has_python_global {
             self.index_python_globals(work);
         }
@@ -2506,7 +2510,40 @@ impl<'source> File<'source> {
     }
 
     fn blocked(&self, position: u64) -> bool {
-        self.unsupported().any(|scope| scope.contains(position))
+        if self.unread_ranges.is_empty() {
+            return self.unsupported().any(|scope| scope.contains(position));
+        }
+        self.unread_around(position, position.saturating_add(1))
+            .any(|scope| !self.python_inner_scope(scope, position))
+    }
+
+    /// Indexes the unread ranges, so a lookup in a file with many of them does not read each.
+    fn index_unread_ranges(&mut self) {
+        let indexed = match self.language {
+            Some(ShippedLanguage::Python) => self.document.facts.has_errors(),
+            Some(ShippedLanguage::Rust) => true,
+            _ => false,
+        };
+        if indexed {
+            let unread = self
+                .unsupported()
+                .map(|range| (range.start, range.end, *range))
+                .collect::<Vec<_>>();
+            self.unread_ranges = EnclosingDefinitions::new(unread);
+        }
+    }
+
+    /// The unread ranges around `start..end` in a file that has an index of them; none for
+    /// any other file.
+    fn unread_around(&self, start: u64, end: u64) -> impl Iterator<Item = ByteRange> {
+        let nested = self.unread_ranges.containing(start, end);
+        let every = nested.is_none().then(|| {
+            self.unsupported()
+                .copied()
+                .filter(move |range| range.start <= start && end <= range.end)
+        });
+        let nested = nested.into_iter().flatten().copied();
+        nested.chain(every.into_iter().flatten())
     }
 
     /// The bindings of `name` whose scope encloses `range`, each scope's in declaration
@@ -4239,7 +4276,8 @@ fn admitted_facts<'source>(
         || (document.facts.has_errors()
             && (document.facts.symbols().is_empty()
                 || !document.language().is_some_and(|language| {
-                    language.is_ecmascript() || language == ShippedLanguage::Rust
+                    language.is_ecmascript()
+                        || matches!(language, ShippedLanguage::Rust | ShippedLanguage::Python)
                 })))
     {
         return None;

@@ -421,6 +421,45 @@ fn rust_receivers_asked_for_twice_are_read_once() {
     }
 }
 
+/// Each macro call and each damaged place of a Rust file is an unread range. A lookup finds the
+/// ones around a position in an index, which answers like a scan over all of them.
+#[test]
+fn rust_unread_ranges_are_indexed_and_answer_like_a_scan() {
+    const PARTS: usize = 40;
+
+    let part = "note!(v); let v = ; { note!(v); @ } leaf(); ";
+    let source = format!(
+        "fn leaf() {{}}\nfn draft() {{ {}}}\nfn top() {{ leaf(); }}\n",
+        part.repeat(PARTS)
+    );
+    let blocked = Cell::new(0);
+    resolution_by(
+        "rust",
+        &[("src/lib.rs", &source)],
+        &[CARGO],
+        &|graph, documents, input| {
+            resolve_by(graph, (documents, &[]), input, |index, _, _| {
+                let file = index.files.get("src/lib.rs").expect("the file");
+                let ranges = file.unsupported().collect::<Vec<_>>();
+                assert!(ranges.len() >= 4 * PARTS, "{}", ranges.len());
+                assert_eq!(file.unread_ranges.len(), ranges.len());
+                for (position, _) in source.char_indices() {
+                    let position = u64::try_from(position).expect("position");
+                    let mut around = file
+                        .unread_ranges
+                        .containing(position, position + 1)
+                        .expect("ranges that nest");
+                    let scanned = ranges.iter().any(|range| range.contains(position));
+                    assert_eq!(around.next().is_some(), scanned, "{position}");
+                    assert_eq!(file.blocked(position), scanned, "{position}");
+                    blocked.set(blocked.get() + usize::from(scanned));
+                }
+            })
+        },
+    );
+    assert!((1..source.len()).contains(&blocked.get()), "{source}");
+}
+
 /// A type whose method gives a value of the same type.
 const LINKED: &str = "pub struct K;\nimpl K {\n    pub fn next(&self) -> K { K }\n    \
                       pub fn go(&self) {}\n}\n";

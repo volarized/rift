@@ -1,3 +1,5 @@
+mod python_errors;
+
 std::thread_local! {
     pub(super) static PRIMARY_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PRIMARY_BATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

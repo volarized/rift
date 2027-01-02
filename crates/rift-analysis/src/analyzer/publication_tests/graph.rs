@@ -1141,7 +1141,22 @@ fn package_preserves_python_edges_beside_type_parameter_defaults() {
         "class A[**P = *tuple[int]]: pass\n",
         "def invalid(value: list[T = int]): pass\n",
     ] {
-        assert!(report(suffix).edges.is_empty(), "{suffix}");
+        // The malformed header cannot bind either function in the preceding suite.
+        let result = report(suffix);
+        let calls = result
+            .edges
+            .iter()
+            .filter(|edge| edge.kinds == [EdgeKind::Calls])
+            .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(calls, [(f.as_str(), leaf.as_str())], "{suffix}");
+        assert!(
+            !result
+                .edges
+                .iter()
+                .any(|edge| edge.kinds == [EdgeKind::HasType]),
+            "{suffix}"
+        );
     }
 }
 

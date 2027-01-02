@@ -1383,7 +1383,6 @@ fn retain_root_anchor(
 ) {
     if let Some(path) = root
         && let Some(file) = inventory.get(path.as_str())
-        && !file.syntax.has_errors()
         && file.syntax.left_out_declaration_count() == 0
         && prepared.anchors.contains_key(&path)
         && let Some(namespace) = assigned.get(&path)
