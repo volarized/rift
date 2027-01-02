@@ -47,6 +47,15 @@ impl WindowCommit {
     }
 }
 
+/// The short name and object ID a tag ref names before peeling.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TagTarget {
+    name: String,
+    id: gix::ObjectId,
+}
+
+type TagReference<'repo> = (TagTarget, gix::Reference<'repo>);
+
 /// One tag and the commit it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaggedCommit {
@@ -473,47 +482,91 @@ impl Repository {
         Ok(window)
     }
 
-    /// Every tag naming a commit, by short name, sorted: an annotated tag is
-    /// peeled through to its commit, and a tag naming a tree or a blob is left
-    /// out.
+    /// The object IDs named by the selected tags, sorted by short name.
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when the reference store cannot be read, or
-    /// when a tag cannot be decoded.
-    pub fn tagged_commits(&self) -> Result<Vec<TaggedCommit>, RiftError> {
-        self.require_history()?;
-        let references = self.inner.references().map_err(|error| {
-            errors::history::storage()
-                .operation("read references")
-                .detail(&error)
-                .error()
-        })?;
-        let tags = references.tags().map_err(|error| {
-            errors::history::storage()
-                .operation("read tags")
-                .detail(&error)
-                .error()
-        })?;
-        let mut tagged = Vec::new();
-        for reference in tags {
-            let mut reference = reference.map_err(|error| {
-                errors::history::storage()
-                    .operation("read tag")
-                    .detail(&error)
-                    .error()
-            })?;
-            let name = reference.name().shorten().to_str_lossy().into_owned();
-            let Ok(commit) = reference.peel_to_commit() else {
-                continue;
-            };
-            tagged.push(TaggedCommit {
-                name,
-                revision: ResolvedRevision { commit: commit.id },
-            });
+    /// Returns an error when the reference store cannot be read.
+    pub fn tag_targets(&self, include: impl Fn(&str) -> bool) -> Result<Vec<TagTarget>, RiftError> {
+        self.tag_references(include)
+            .map(|tags| tags.into_iter().map(|(target, _)| target).collect())
+    }
+
+    /// The selected tags and their target IDs before peeling, with the commits they name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the reference store cannot be read.
+    pub fn tagged_commits_and_targets(
+        &self,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<(Vec<TaggedCommit>, Vec<TagTarget>), RiftError> {
+        let tags = self.tag_references(include)?;
+        let mut commits = Vec::new();
+        let mut targets = Vec::with_capacity(tags.len());
+        for (target, mut reference) in tags {
+            if let Ok(commit) = reference.peel_to_commit() {
+                commits.push(TaggedCommit {
+                    name: target.name.clone(),
+                    revision: ResolvedRevision { commit: commit.id },
+                });
+            }
+            targets.push(target);
         }
-        tagged.sort_by(|left, right| left.name.cmp(&right.name));
-        Ok(tagged)
+        Ok((commits, targets))
+    }
+
+    /// Every tag naming a commit, sorted by short name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the reference store cannot be read.
+    pub fn tagged_commits(&self) -> Result<Vec<TaggedCommit>, RiftError> {
+        self.tagged_commits_and_targets(|_| true)
+            .map(|(commits, _)| commits)
+    }
+
+    fn tag_references(
+        &self,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<Vec<TagReference<'_>>, RiftError> {
+        self.require_history()?;
+        let error = |operation, detail: String| {
+            errors::history::storage()
+                .operation(operation)
+                .detail(detail)
+                .error()
+        };
+        let references = self
+            .inner
+            .references()
+            .map_err(|source| error("read references", source.to_string()))?;
+        let tags = references
+            .tags()
+            .map_err(|source| error("read tags", source.to_string()))?;
+        let mut selected = Vec::new();
+        for reference in tags {
+            let mut reference =
+                reference.map_err(|source| error("read tag", source.to_string()))?;
+            let name = reference.name().shorten().to_str_lossy().into_owned();
+            if !include(&name) {
+                continue;
+            }
+            if let Some(id) = reference
+                .try_id()
+                .or_else(|| reference.follow_to_object().ok())
+            {
+                selected.push((
+                    TagTarget {
+                        name,
+                        id: id.detach(),
+                    },
+                    reference,
+                ));
+            }
+        }
+        selected.sort_by(|left, right| left.0.name.cmp(&right.0.name));
+        Ok(selected)
     }
 
     /// The facts `revision`'s commit records: its author, committer time, and

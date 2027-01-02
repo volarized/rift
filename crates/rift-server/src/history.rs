@@ -21,6 +21,7 @@ use rift_protocol::read::{
 };
 use rift_protocol::revision::Revision;
 
+use crate::history_fill::{FillPlan, HistoryAnalysis, ReleasePatterns};
 use crate::read::RiftError;
 
 /// The history store a symbol-history read answers from, the signal that
@@ -30,6 +31,7 @@ use crate::read::RiftError;
 pub struct StoredHistory {
     reader: StoreReader,
     strategy: HistoryStrategy,
+    releases: Option<Arc<ReleasePatterns>>,
     lagging: Arc<dyn Fn() + Send + Sync>,
     progress: Arc<FillProgress>,
 }
@@ -46,9 +48,17 @@ impl StoredHistory {
         Self {
             reader,
             strategy,
+            releases: None,
             lagging,
             progress: Arc::default(),
         }
+    }
+
+    /// Uses the same release patterns as the fill that publishes this store's plans.
+    #[must_use]
+    pub fn with_release_selection(mut self, analysis: &HistoryAnalysis) -> Self {
+        self.releases = analysis.release_patterns();
+        self
     }
 
     /// Opens one read connection to the store.
@@ -73,20 +83,24 @@ impl StoredHistory {
     }
 
     fn ready_with(&self, reads: &StoreReads, root: &Path) -> Result<bool, RiftError> {
-        let Some(counts) = self.progress.counts() else {
+        let Some(plan) = self.progress.lock().clone() else {
             return Ok(false);
         };
-        let head_missing = match self.strategy {
-            HistoryStrategy::Everything => {
+        let selection_changed = match (&self.strategy, &self.releases) {
+            (HistoryStrategy::Everything, _) => {
                 let head = Repository::open(root)?.resolve("HEAD")?.commit_id();
                 !holds(reads, &head)?
             }
-            HistoryStrategy::Selective => false,
+            (HistoryStrategy::Selective, Some(releases)) => {
+                let targets = Repository::open(root)?.tag_targets(|tag| releases.matches(tag))?;
+                plan.release_targets.as_deref() != Some(targets.as_slice())
+            }
+            (HistoryStrategy::Selective, None) => false,
         };
-        if head_missing {
+        if selection_changed || plan.trimming {
             (self.lagging)();
         }
-        Ok(counts.analyzed() == counts.total() && !head_missing)
+        Ok(!selection_changed && !plan.trimming && plan.counts.owed == 0)
     }
 
     /// Refuses a synchronous read whose caller has not established history readiness.
@@ -130,34 +144,77 @@ fn holds(reads: &StoreReads, id: &str) -> Result<bool, RiftError> {
 /// plan and each written batch; readers take a consistent copy.
 #[derive(Debug, Default)]
 pub struct FillProgress {
-    latest: Mutex<Option<FillCounts>>,
+    latest: Mutex<Option<FillState>>,
     changed: tokio::sync::Notify,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FillState {
+    counts: FillCounts,
+    release_targets: Option<Arc<[rift_history::TagTarget]>>,
+    trimming: bool,
+}
+
 impl FillProgress {
-    /// Records one plan: it selects `selected` commits, and no fill has tried
-    /// `owed` of them.
+    /// Records counts for a store populated independently of the history fill.
     pub fn record_plan(&self, selected: usize, owed: usize) {
+        self.record(selected, owed, None, false);
+    }
+
+    /// Records one fill plan and the release refs from which it was built.
+    pub fn record_fill_plan(&self, plan: &FillPlan, owed: usize) {
+        let targets = plan.release_targets();
+        self.record(
+            plan.keep().len(),
+            owed,
+            targets.map(Arc::from),
+            targets.is_some() && plan.needs_trim(),
+        );
+    }
+
+    fn record(
+        &self,
+        selected: usize,
+        owed: usize,
+        release_targets: Option<Arc<[rift_history::TagTarget]>>,
+        trimming: bool,
+    ) {
         let counts = FillCounts {
             total: u64::try_from(selected).unwrap_or(u64::MAX),
             owed: u64::try_from(owed.min(selected)).unwrap_or(u64::MAX),
         };
+        let state = FillState {
+            counts,
+            release_targets,
+            trimming,
+        };
         // Each wake takes a read reservation. Repeating a pending plan after
         // yielding to that reservation would wake the same read again. Once
         // settled, always wake it to check whether its HEAD has arrived.
-        let previous = self.lock().replace(counts);
-        if counts.owed == 0 || previous != Some(counts) {
+        let mut plan = self.lock();
+        let repeated = counts.owed != 0 && plan.as_ref() == Some(&state);
+        *plan = Some(state);
+        drop(plan);
+        if !repeated {
             self.changed.notify_waiters();
         }
     }
 
-    /// Records one written batch of `commits` commits, analyzed or failed. A plan orders
-    /// the commits a fill tries again last, so they count after nothing is owed any more.
+    /// Records one written batch of analyzed or failed commits.
     pub fn record_written(&self, commits: usize) {
-        if let Some(counts) = self.lock().as_mut() {
-            counts.owed = counts
+        if let Some(plan) = self.lock().as_mut() {
+            plan.counts.owed = plan
+                .counts
                 .owed
                 .saturating_sub(u64::try_from(commits).unwrap_or(u64::MAX));
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Records the removal of rows outside the selected releases.
+    pub fn record_trimmed(&self) {
+        if let Some(plan) = self.lock().as_mut() {
+            plan.trimming = false;
         }
         self.changed.notify_waiters();
     }
@@ -170,12 +227,12 @@ impl FillProgress {
     /// The latest plan's counts, or `None` before the first plan lands.
     #[must_use]
     pub fn counts(&self) -> Option<FillCounts> {
-        *self.lock()
+        self.lock().as_ref().map(|plan| plan.counts)
     }
 
     /// The counts, whatever a panicking holder left: each write replaces or
     /// decrements whole values, so no holder can leave them half-written.
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<FillCounts>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<FillState>> {
         self.latest
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

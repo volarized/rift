@@ -72,19 +72,36 @@ fn has_project_edge(
     Ok(false)
 }
 
+/// A commit message needs only the history store. Every other producer,
+/// including a flow acquisition, needs the selected workspace too.
+fn tree_searches(query: &GraphQuery) -> impl Iterator<Item = &rift_protocol::read::SearchParams> {
+    query
+        .retrieval_requests()
+        .iter()
+        .filter(|service| {
+            service.request.target != rift_protocol::read::SearchParamsTarget::Commit
+                || service.flow_limit.is_some()
+        })
+        .map(|service| &service.request)
+}
+
+fn needs_local_ranking(query: &GraphQuery) -> bool {
+    tree_searches(query).any(|request| {
+        request.pattern.is_none() && request.scope != rift_protocol::read::SearchScope::Global
+    })
+}
+
 /// What `query` reads beside the published tree. A query whose searches all match a
 /// `pattern` reads file text alone.
 fn store_read(query: &GraphQuery) -> StoreRead {
     if query.history_selection().is_some() {
-        StoreRead::History
-    } else {
-        StoreRead::searches(
-            query
-                .retrieval_requests()
-                .iter()
-                .map(|search| &search.request),
-        )
+        return StoreRead::History;
     }
+    let mut tree = tree_searches(query).peekable();
+    if !query.reads_base() && !query.retrieval_requests().is_empty() && tree.peek().is_none() {
+        return StoreRead::Commits;
+    }
+    StoreRead::searches(tree)
 }
 
 /// What the dependencies answered for the addresses the project does not declare.
@@ -407,6 +424,9 @@ impl RiftMcp {
         deadline: RequestDeadline,
     ) -> Result<super::super::ResolvedWorkspace, ToolFailure> {
         let files = crate::server::git_files(params.revision.as_ref());
+        if read == StoreRead::Commits && params.context.is_local() && files.is_none() {
+            return self.commit_workspace().await;
+        }
         if files.is_none() {
             note_later_comparison();
         }
@@ -426,14 +446,7 @@ impl RiftMcp {
         };
         // A staged ranking cannot answer even with a known dependency context.
         // Leave global searches and patterns independent of the local ranking.
-        if resolved.staged_search_rows
-            && params.revision.is_none()
-            && query.retrieval_requests().iter().any(|search| {
-                let request = &search.request;
-                request.pattern.is_none()
-                    && request.scope != rift_protocol::read::SearchScope::Global
-            })
-        {
+        if resolved.staged_search_rows && params.revision.is_none() && needs_local_ranking(query) {
             return Err(Self::first_text_index_pending());
         }
         let owner = named_dependency(params);
@@ -487,7 +500,9 @@ impl RiftMcp {
         if let Some(files) = files {
             // Only queries without retrieval can share the commit index with symbols and edges.
             let documentation = match read {
-                StoreRead::Unread | StoreRead::Code => rift_index::SnapshotDocumentation::LeftOut,
+                StoreRead::Unread | StoreRead::Code | StoreRead::Commits => {
+                    rift_index::SnapshotDocumentation::LeftOut
+                }
                 StoreRead::Rows
                 | StoreRead::Text
                 | StoreRead::CodeRows
@@ -717,7 +732,7 @@ impl RiftMcp {
         let answered = answer
             .as_ref()
             .is_ok_and(|output| !matches!(output.result, QueryReadResult::Unavailable(_)));
-        if !answered {
+        if !answered && resolved.read != StoreRead::Commits {
             self.note_tree_moved_under(&resolved, deadline).await;
         }
         let mut output = answer?;
@@ -929,7 +944,8 @@ impl RiftMcp {
             Ok(acquired) => acquired,
             Err(reason) => return Ok(Err(reason)),
         };
-        let reads_current_tree = !resolved.published.serves_git_files();
+        let reads_current_tree =
+            resolved.read != StoreRead::Commits && !resolved.published.serves_git_files();
         // The searches take over the publication this query compared with the tree only where
         // the comparison after them starts the query over for a tree that moved meanwhile.
         let compared = reads_current_tree.then_some(resolved);

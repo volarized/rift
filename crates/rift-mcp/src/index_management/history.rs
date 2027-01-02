@@ -219,8 +219,8 @@ impl PruneRun {
         let mut history_kept = false;
         let path = rift_index::WorkspaceContentCache::index_path_in(&repository);
         let before = state::index_file_bytes(&path)?;
-        // A window length is not part of the scope key. An unreadable checkout
-        // could share any of these stores, so none of them can be shortened safely.
+        // First-parent windows of different lengths share a scope. An unreadable
+        // checkout could need a wider window than the ones we could inspect.
         let mut revisions = 0_usize;
         let mut visited = false;
         if self.skipped.is_empty() || !readable {

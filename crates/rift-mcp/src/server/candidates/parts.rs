@@ -188,7 +188,9 @@ impl RiftMcp {
         // a commit or of the staged files answers beside it.
         let phase = wire::ErrorPhase::Read;
         let read = super::super::StoreRead::Unread;
-        let resolved = if params.change.is_some() && params.view.is_none() {
+        let resolved = if params.target == rift_protocol::read::SearchParamsTarget::Commit {
+            self.commit_workspace().await?
+        } else if params.change.is_some() && params.view.is_none() {
             // The comparison starts the tool clock once both checkouts are ready.
             self.wait_for_publication(phase, deadline, read).await?
         } else {

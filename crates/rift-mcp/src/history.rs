@@ -31,7 +31,7 @@ use rift_error::errors;
 use rift_history_store::{
     CommitRecord, HeldCommit, HistoryStore, StoreFiller, StoreLocation, UnanalyzedCommit,
 };
-use rift_protocol::configuration::HistoryConfiguration;
+use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
 use rift_server::{
     AnalysisTurn, AnalyzedCommit, FillPlan, FillProgress, HistoryAnalysis, PendingCommit,
     RiftError, StoredHistory,
@@ -109,11 +109,17 @@ pub(crate) fn store_revision(
     configuration: &ConfigurationState,
 ) -> String {
     let history = configuration.history_configuration();
+    // The oldest selected release is compared with the empty tree. Its base
+    // therefore depends on the window, unlike a first-parent comparison.
+    let releases = match history.strategy {
+        HistoryStrategy::Everything => serde_json::json!(history.releases),
+        HistoryStrategy::Selective => serde_json::json!([history.releases, history.max_revisions]),
+    };
     serde_json::json!([
         derivation_revision(analyzer_revision, configuration),
         configuration.source_configuration(),
         history.strategy,
-        history.releases,
+        releases,
     ])
     .to_string()
 }
@@ -760,10 +766,11 @@ impl HistoryLane {
             opened.store.reader(),
             history.strategy,
             Arc::new(move || signal.notify_one()),
-        );
+        )
+        .with_release_selection(&opened.analysis);
         let progress = stored.progress();
         if let Some(plan) = &opened.plan {
-            progress.record_plan(plan.keep().len(), plan.pending().len());
+            progress.record_fill_plan(plan, plan.pending().len());
         }
         let writer = StoreWriter::of(&opened.store);
         let store = Arc::new(opened.store);
@@ -1139,7 +1146,7 @@ impl HistoryTask {
             });
         }
         self.record_releases(&plan);
-        self.progress.record_plan(plan.keep().len(), plan.owed());
+        self.progress.record_fill_plan(&plan, plan.owed());
         // A plan that owes nothing is the steady state of every later fill: only a fill
         // with commits to write records its start, and `fill_planned` its end.
         let pending = plan.pending().len();
@@ -1161,7 +1168,7 @@ impl HistoryTask {
         let store = Arc::clone(&self.store);
         let analysis = Arc::clone(&self.analysis);
         match blocking(move || observed_plan(&store, &analysis)).await {
-            Some(Ok(plan)) => self.progress.record_plan(plan.keep().len(), plan.owed()),
+            Some(Ok(plan)) => self.progress.record_fill_plan(&plan, plan.owed()),
             Some(Err(error)) => fill_failed(&error),
             None => {}
         }
@@ -1281,6 +1288,7 @@ impl HistoryTask {
                 fill_failed(&error.to_string());
                 return Some(filler);
             }
+            self.progress.record_trimmed();
         }
         if plan.owed() > 0 || written > 0 {
             let selected = plan.pending().len() + plan.left_failed();

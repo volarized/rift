@@ -53,7 +53,8 @@ fn head_of(root: &Path) -> TestResult<String> {
 fn lane_store(root: &Path, analyzer_revision: &str) -> TestResult<HistoryStore> {
     let configuration = ConfigurationState::accept(root);
     let revision = store_revision(analyzer_revision, &configuration);
-    let location = StoreLocation::repository(&root.join(".git"), &revision);
+    let repository = rift_history::Repository::open(root)?;
+    let location = StoreLocation::repository(repository.common_directory(), &revision);
     Ok(off_the_runtime(|| HistoryStore::open(&location))?)
 }
 
@@ -646,6 +647,54 @@ async fn a_pass_writes_after_another_lane_stopped_in_the_middle_of_a_batch() -> 
         "the pass wrote with the filler the stopped lane handed back"
     );
     cancellation.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_narrower_linked_fill_preserves_the_older_release_and_its_comparison() -> TestResult {
+    let settings = |limit: u64| {
+        format!(
+            "[providers.history]\nstrategy = 'selective'\nreleases = ['v*']\nmax_revisions = {limit}\n"
+        )
+    };
+    let directory = committed_workspace(&settings(2))?;
+    let root = directory.path();
+    git(root, &["tag", "v1.0.0", "HEAD~1"]);
+    git(root, &["tag", "v2.0.0", "HEAD"]);
+    let head = head_of(root)?;
+    let parent = tempfile::tempdir()?;
+    let linked = parent.path().join("linked");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().ok_or("linked path")?,
+        ],
+    );
+    crate::server::hermetic_workspace(&linked, &settings(1))?;
+
+    let mut wide = history_task(root, None)?;
+    let mut narrow = history_task(&linked, None)?;
+    let stop = CancellationToken::new();
+    tokio::time::timeout(FILL_WAIT_MAX, wide.fill(None, &stop)).await?;
+    assert_eq!(held(&wide)?, 2);
+    tokio::time::timeout(FILL_WAIT_MAX, narrow.fill(None, &stop)).await?;
+
+    let reads = wide.store.reader().connect()?;
+    let newest = reads.commit(&head)?.ok_or("newest release")?;
+    let base = newest.base.ok_or("the wider comparison still has a base")?;
+    assert!(reads.commit(&base)?.is_some());
+    assert_eq!(held(&narrow)?, 1);
+    let newest = narrow
+        .store
+        .reader()
+        .connect()?
+        .commit(&head)?
+        .ok_or("only release")?;
+    assert!(newest.boundary && newest.base.is_none());
     Ok(())
 }
 
