@@ -6360,8 +6360,8 @@ impl WorkspaceIndex {
     /// Derives the rows of `changes` and publishes them as this checkout's generation.
     ///
     /// Changes within the transaction bounds commit as one transaction. Larger ones are
-    /// staged: each group is derived, written in bounded transactions and dropped before
-    /// the next one, and the last transaction publishes the generation. Other writers of
+    /// staged: each group is written in bounded transactions. The next group can be
+    /// derived during the last write. A final transaction publishes the generation. Other writers of
     /// the shared database take their turns in between.
     fn write_repository_generation(
         &self,
@@ -6390,23 +6390,18 @@ impl WorkspaceIndex {
         let mut replaced = BTreeSet::new();
         let mut latest = self.revision;
         let mut groups = groups.peekable();
+        let mut ready = None;
+        let gather = projection.units_max == 1 && work.transaction.units_max > 1;
         while let Some(mut group) = groups.next() {
             let whole = staged.is_none() && groups.peek().is_none();
-            group.retain(|change| {
-                let skip = replaced.contains(change.path);
-                if skip && change.file.is_some() {
-                    files.advance(crate::WriteStep::Artifacts, 1);
-                    files.advance(crate::WriteStep::Rows, 1);
-                }
-                !skip
-            });
-            let mut derived = self.derived_rows(&group, bounds, work, files)?;
-            if projection.units_max == 1 && work.transaction.units_max > 1 {
+            keep_unreplaced(&mut group, &replaced, ready.is_some(), files);
+            let mut derived = self.derived_rows(&group, bounds, work, files, ready.take())?;
+            if gather {
                 derived.gather(&mut group, &mut groups, &replaced, |next| {
                     if cancelled() {
                         return errors::index::workspace_cancelled().fail();
                     }
-                    self.derived_rows(next, bounds, work, files)
+                    self.derived_rows(next, bounds, work, files, None)
                 })?;
             }
             let mut batches = derived.batches(group, work.transaction);
@@ -6433,44 +6428,45 @@ impl WorkspaceIndex {
                     None => return Ok(None),
                 }
             };
-            for mut batch in batches {
+            let mut batches = batches.into_iter().peekable();
+            let mut projected = false;
+            while let Some(mut batch) = batches.next() {
                 // A stopped write leaves a generation no checkout names; the next one
                 // deletes it.
                 if cancelled() {
                     return errors::index::workspace_cancelled().fail();
                 }
-                batch.retain(|change| {
-                    let skip = replaced.contains(change.path);
-                    if skip && change.file.is_some() {
-                        files.advance(crate::WriteStep::Rows, 1);
+                keep_unreplaced(&mut batch, &replaced, true, files);
+                if !batch.is_empty() {
+                    let next = groups
+                        .peek()
+                        .filter(|_| !gather && batches.peek().is_none())
+                        .filter(|group| derived.can_overlap(group, &replaced))
+                        .map(|group| (group, derived.retained_bytes()));
+                    let (written, rows) =
+                        self.project_during_write(next, (bounds, work), files, || {
+                            derived.write_batch(batch, |rows| stage.write(rows, &wait))
+                        })?;
+                    if !written {
+                        return Ok(None);
                     }
-                    !skip
-                });
-                if !batch.is_empty()
-                    && !derived.write_batch(batch, |rows| stage.write(rows, &wait))?
-                {
+                    if let Some(rows) = rows {
+                        derived = rows;
+                        projected = true;
+                    }
+                }
+                if !derived.publish_pending_edit(
+                    stage,
+                    (&mut latest, &mut replaced),
+                    (bounds, work),
+                    (files, cancelled),
+                    &wait,
+                )? {
                     return Ok(None);
                 }
-                // Give one queued edit the next worker and write turn. Resume
-                // the original batches even if another edit arrives meanwhile.
-                if let Some((index, paths)) = derived.pending_edit(work.edits, &latest) {
-                    latest = index.revision;
-                    if !index.write_queued_edit(
-                        &paths,
-                        stage,
-                        (bounds, work),
-                        (files, cancelled, &wait),
-                    )? {
-                        return Ok(None);
-                    }
-                    if !stage.expose_edit(&wait)? {
-                        return Ok(None);
-                    }
-                    if let Some(edits) = work.edits {
-                        edits.visible();
-                    }
-                    replaced = paths;
-                }
+            }
+            if projected {
+                ready = Some(derived);
             }
         }
         match staged {
@@ -6480,6 +6476,48 @@ impl WorkspaceIndex {
             None => Ok(PublishResult::Conflict),
         }
         .map(|result| matches!(result, PublishResult::Published(_)).then_some(latest))
+    }
+
+    /// Keep the writer on its blocking thread. Lend its worker to at most
+    /// one projection, and join before a queued save can replace those rows.
+    fn project_during_write(
+        &self,
+        next: Option<(&GenerationChanges<'_>, usize)>,
+        (bounds, work): CheckoutProjections<'_>,
+        files: &crate::FileProgress,
+        write: impl FnOnce() -> Result<bool, RiftError>,
+    ) -> Result<(bool, Option<DerivedRows>), RiftError> {
+        let ahead = next.and_then(|(group, retained)| {
+            if self.content_cache.under_pressure() {
+                return None;
+            }
+            // The input bound limits source bytes. Encoded rows can be wider.
+            // Reserve room for the retained group while the worker derives the next.
+            let (pool, permit) = work
+                .capacity?
+                .lend_projection(retained.max(PROJECTION_BYTES))?;
+            Some((group, pool, permit))
+        });
+        let Some((group, pool, permit)) = ahead else {
+            return Ok((write()?, None));
+        };
+        let parent = rift_tracing::Span::current();
+        let mut ready = None;
+        let output = &mut ready;
+        let written = pool.in_place_scope(|scope| {
+            scope.spawn(move |_| {
+                let _permit = permit;
+                *output = Some(parent.in_scope(|| {
+                    let admitted = crate::repository_generation::PublicationWork::default();
+                    self.derived_rows(group, bounds, admitted, files, None)
+                }));
+            });
+            write()
+        })?;
+        if !written {
+            return Ok((false, None));
+        }
+        Ok((true, ready.transpose()?))
     }
 
     /// Bound the rows waiting for a write separately from the database transaction.
@@ -6527,7 +6565,7 @@ impl WorkspaceIndex {
         files.grow(crate::WriteStep::Rows, added);
         let transaction = self.projection_bounds(work);
         for group in transaction.runs(changes, |change| (1, source_bytes(change))) {
-            let mut rows = self.derived_rows(&group, bounds, work, files)?;
+            let mut rows = self.derived_rows(&group, bounds, work, files, None)?;
             for batch in rows.batches(group, work.transaction) {
                 if cancelled() {
                     return errors::index::workspace_cancelled().fail();
@@ -6550,6 +6588,7 @@ impl WorkspaceIndex {
         bounds: crate::repository_generation::RepositoryLexicalBounds,
         work: crate::repository_generation::PublicationWork<'_>,
         files: &crate::FileProgress,
+        ready: Option<DerivedRows>,
     ) -> Result<DerivedRows, RiftError> {
         let paths = || {
             changes
@@ -6563,6 +6602,10 @@ impl WorkspaceIndex {
             && paths().next().is_some()
         {
             capacity.take()?;
+        }
+        // A prepared group still needs a worker to count its lexical units.
+        if let Some(rows) = ready {
+            return Ok(rows);
         }
         let derive_group = || {
             let (projections, records) = rift_tracing::traced!(
@@ -8689,6 +8732,26 @@ const PROJECTION_BYTES: usize = 1024 * 1024;
 
 type GenerationChanges<'a> = Vec<crate::repository_generation::GenerationChange<'a>>;
 
+/// A save already wrote its replacement rows. A projected group also
+/// counted each file's replay artifact before the save took its turn.
+fn keep_unreplaced(
+    group: &mut GenerationChanges<'_>,
+    replaced: &BTreeSet<ProjectPath>,
+    projected: bool,
+    files: &crate::FileProgress,
+) {
+    group.retain(|change| {
+        let skip = replaced.contains(change.path);
+        if skip && change.file.is_some() {
+            if !projected {
+                files.advance(crate::WriteStep::Artifacts, 1);
+            }
+            files.advance(crate::WriteStep::Rows, 1);
+        }
+        !skip
+    });
+}
+
 /// The derived rows of one group of changed files.
 struct DerivedRows {
     /// The encoded rows of the files that are not large.
@@ -8699,6 +8762,18 @@ struct DerivedRows {
 }
 
 impl DerivedRows {
+    fn can_overlap(
+        &self,
+        next: &[crate::repository_generation::GenerationChange<'_>],
+        replaced: &BTreeSet<ProjectPath>,
+    ) -> bool {
+        self.records.is_empty()
+            && next.iter().all(|change| {
+                !replaced.contains(change.path)
+                    && source_bytes(change) < crate::repository_lexical::KEPT_SOURCE_BYTES_MIN
+            })
+    }
+
     /// Pressure serializes projection, but SQLite can flush the completed
     /// rows together. Charge retained rows against the same budget as source
     /// bytes. Only the current file can overrun it. Never queue another file
@@ -8786,6 +8861,32 @@ impl DerivedRows {
             self.release(path);
         }
         Ok(result)
+    }
+
+    /// Give a queued edit the next write turn, even for a path prepared ahead.
+    fn publish_pending_edit(
+        &mut self,
+        stage: &mut crate::repository_generation::StagedGeneration,
+        (latest, replaced): (&mut WorkspaceRevision, &mut BTreeSet<ProjectPath>),
+        projections: CheckoutProjections<'_>,
+        (files, cancelled): CheckoutProgress<'_>,
+        wait: &crate::repository_generation::BusyWait<'_>,
+    ) -> Result<bool, RiftError> {
+        let edits = projections.1.edits;
+        let Some((index, paths)) = self.pending_edit(edits, latest) else {
+            return Ok(true);
+        };
+        if !index.write_queued_edit(&paths, stage, projections, (files, cancelled, wait))?
+            || !stage.expose_edit(wait)?
+        {
+            return Ok(false);
+        }
+        *latest = index.revision;
+        *replaced = paths;
+        if let Some(edits) = edits {
+            edits.visible();
+        }
+        Ok(true)
     }
 
     /// A later batch may already hold rows for an edited path. Give them
