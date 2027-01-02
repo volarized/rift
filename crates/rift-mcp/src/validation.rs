@@ -16616,6 +16616,91 @@ pub(crate) mod tests {
         }
     }
 
+    /// Both workers have started a file. Queue a save on the served checkout,
+    /// then let just one worker go. It must take the save before another file.
+    #[tokio::test]
+    async fn a_save_in_another_worktree_runs_between_source_files() -> TestResult {
+        use futures_util::FutureExt as _;
+        use std::sync::atomic::AtomicUsize;
+
+        let directory = pinned_workspace()?;
+        let root = fs::canonicalize(directory.path())?;
+        rift_history::fixture::init(&root);
+        let path = root.join("lib.rs");
+        fs::write(&path, "pub fn before() {}\n")?;
+        rift_history::fixture::commit_all(&root, "first");
+        let parent = tempfile::tempdir()?;
+        let linked = parent.path().join("linked");
+        rift_history::fixture::git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().ok_or("linked path")?,
+            ],
+        );
+        let linked = fs::canonicalize(linked)?;
+        let (served, _live) = initial_preparation_context(&root)?;
+        super::prepare_initial_workspace(&served).await?;
+        let (mut cold, _starting) = initial_preparation_context(&linked)?;
+        cold.lanes = served.lanes.clone();
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        for n in 0..32 {
+            let file = linked.join(format!("file{n}.rs"));
+            fs::write(&file, "fn read() {}\n")?;
+            let count = Arc::clone(&started);
+            let entered = entered.clone();
+            rift_index::on_catalog_read(
+                &file,
+                Box::new(move || {
+                    if count.fetch_add(1, Ordering::SeqCst) < 2 {
+                        let (release, paused) = std::sync::mpsc::channel::<()>();
+                        if entered.send(release).is_ok() {
+                            let _ = paused.recv();
+                        }
+                    }
+                }),
+            );
+        }
+        let preparing = tokio::spawn(async move { super::prepare_initial_workspace(&cold).await });
+        let first = tokio::time::timeout(LANE_WAIT_MAX, arrivals.recv())
+            .await?
+            .ok_or("first read")?;
+        let second = tokio::time::timeout(LANE_WAIT_MAX, arrivals.recv())
+            .await?
+            .ok_or("second read")?;
+        fs::write(&path, "pub fn after_save() {}\n")?;
+        let at_save = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&at_save);
+        rift_index::on_catalog_read(
+            &path,
+            Box::new(move || observed.store(started.load(Ordering::SeqCst), Ordering::SeqCst)),
+        );
+        served
+            .validation
+            .observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
+        let mut save = std::pin::pin!(super::rebuild_workspace(
+            &served,
+            served.validation.take_pending(),
+            super::workspace_capture(),
+        ));
+        assert!(save.as_mut().now_or_never().is_none());
+        drop(second);
+        let outcome = tokio::time::timeout(LANE_WAIT_MAX, save).await??;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let published = Arc::clone(&served.published.read().await.current);
+        assert_eq!(declarations_named(&published, "after_save")?, 1);
+        assert_eq!(declarations_named(&published, "before")?, 0);
+        drop(first);
+        preparing.await??;
+        assert_eq!(at_save.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
     /// The build of a checkout whose pages are read ahead of its sources still owns the
     /// selection it prepared: the complete publication owes no whole capture, and the
     /// whole-workspace check that follows finds the tree unchanged, so it shares the

@@ -3049,7 +3049,10 @@ impl WorkspaceIndexPreparation {
         target: usize,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
-        let end = self.batch_end(self.source_position, paths.source.len(), target);
+        let end = paths
+            .source
+            .len()
+            .min(self.source_position + (target - self.prepared()));
         let completed = self.contents.hold_parsed_sources_progress(
             &self.root,
             &paths.source[self.source_position..end],
@@ -3468,11 +3471,9 @@ impl IndexContents {
 
     /// Reads and parses every source path a provider claimed, in walk order.
     ///
-    /// Each batch of [`SOURCE_BATCH_FILES`] paths is read and parsed across the rayon
-    /// pool, then held in walk order: `workspace_bytes` counts each kept file before its
-    /// parse outcome is held, so the `workspace_bytes_max` refusal and every other failure
-    /// name the path a sequential read would name. The workers of a batch together read no
-    /// more bytes than the bound leaves, and the fold reads each file they left in its turn.
+    /// Workers share the bytes remaining in the workspace across all source batches.
+    /// The fold counts each file before accepting its parse result, so a failure names
+    /// the same path as a sequential read.
     #[expect(
         clippy::too_many_arguments,
         reason = "Inputs carry one bounded source-read operation through the batch."
@@ -3487,17 +3488,20 @@ impl IndexContents {
         content_cache: &WorkspaceContentCache,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
-        for batch in sources.chunks(content_cache.batch_size(SOURCE_BATCH_FILES)) {
-            self.hold_parsed_sources_progress(
-                root,
-                batch,
-                limits,
-                workspace_bytes,
-                previous,
-                content_cache,
-                (&PreparationProgress::default(), cancelled),
-            )
-            .map_err(|(_, error)| error)?;
+        let mut remaining = sources;
+        while !remaining.is_empty() {
+            let count = self
+                .hold_parsed_sources_progress(
+                    root,
+                    remaining,
+                    limits,
+                    workspace_bytes,
+                    previous,
+                    content_cache,
+                    (&PreparationProgress::default(), cancelled),
+                )
+                .map_err(|(_, error)| error)?;
+            remaining = &remaining[count..];
         }
         Ok(())
     }
@@ -3516,8 +3520,9 @@ impl IndexContents {
         content_cache: &WorkspaceContentCache,
         (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
+        let mut accepted = progress.symbols.load(Ordering::Relaxed);
         let parse = |path: &Path, provider: &dyn SyntaxProvider, read: &BuildRead| {
-            ParsedSource::read(
+            let result = ParsedSource::read(
                 root,
                 path,
                 provider,
@@ -3525,54 +3530,110 @@ impl IndexContents {
                 previous,
                 content_cache,
                 cancelled,
-            )
-        };
-        let ahead = read.ahead(bytes_left(*workspace_bytes, limits));
-        let parsed: Vec<Result<IndexRead<ParsedSource>, RiftError>> = sources
-            .par_iter()
-            .map(|(path, provider)| {
-                check_cancelled(cancelled)?;
-                let parsed = parse(path, *provider, &ahead);
-                progress.found_file();
-                parsed
-            })
-            .collect();
-        let mut completed = 0;
-        let mut symbols = 0_usize;
-        for ((path, provider), parsed) in sources.iter().zip(parsed) {
-            if let Err(error) = check_cancelled(cancelled) {
-                return Err((completed, error));
+            );
+            if let Ok(IndexRead::Included(file)) = &result
+                && let Ok(IndexRead::Included(source)) = &file.parsed
+            {
+                progress.add_symbols(source.syntax().symbols().len());
             }
-            let read = match read_in_turn(parsed, || parse(path, *provider, read)) {
-                Ok(read) => read,
-                Err(error) => return Err((completed, error)),
+            result
+        };
+        let left = bytes_left(*workspace_bytes, limits);
+        let ahead = read.ahead(left);
+        let parse_ahead = |path: &Path, provider: &dyn SyntaxProvider| {
+            check_cancelled(cancelled)?;
+            let result = parse(path, provider, &ahead);
+            progress.found_file();
+            result
+        };
+        // Keep one output slot per path, even for empty files. A worker can take
+        // a file from the next batch while an earlier file is still parsing.
+        let slots = source_slots(content_cache, left, sources.len());
+        let sources = &sources[..slots];
+        let mut parsed = Vec::with_capacity(slots);
+        parsed.resize_with(slots, || None);
+        // Hand out a prefix in path order. No worker holds the cursor during a read.
+        // On pressure, finish only the files already taken. The next pass sizes
+        // the batch again, even if the pressure lasted less than one file.
+        // Stop all helpers at the same boundary. A slower helper must not
+        // take the rest alone if pressure clears while it finishes a file.
+        let pending = Mutex::new(
+            sources
+                .iter()
+                .zip(&mut parsed)
+                .take_while(|_| slots == 1 || !content_cache.under_pressure()),
+        );
+        let next = || {
+            if cancelled() {
+                return false;
+            }
+            let item = pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .next();
+            let Some(((path, provider), result)) = item else {
+                return false;
             };
-            match read {
-                IndexRead::Included(ParsedSource { text_file, parsed }) => {
-                    let length = text_file.content().len();
-                    let bytes_before_file = *workspace_bytes;
-                    if let Err(error) = count_workspace_bytes(workspace_bytes, length, path, limits)
-                    {
-                        return Err((completed, error));
-                    }
-                    let parsed = match parsed {
-                        Ok(parsed) => parsed,
-                        Err(error) => {
-                            *workspace_bytes = bytes_before_file;
-                            return Err((completed, error));
-                        }
-                    };
-                    if let IndexRead::Included(file) = &parsed {
-                        symbols += file.syntax().symbols().len();
-                    }
-                    self.hold_parsed_source(text_file, parsed);
+            *result = Some(parse_ahead(path, *provider));
+            true
+        };
+        if slots == 1 {
+            next();
+        } else {
+            rayon::scope(|scope| {
+                for _ in 0..slots.min(rayon::current_num_threads().max(2)) {
+                    scope.spawn(|scope| parse_source_turn(scope, &next));
                 }
-                IndexRead::Skipped(warning) => self.leave_out(warning),
+            });
+        }
+        let mut completed = 0;
+        for ((path, provider), parsed) in sources.iter().zip(parsed) {
+            let Some(parsed) = parsed else {
+                check_cancelled(cancelled).map_err(|error| (completed, error))?;
+                break;
+            };
+            let one = check_cancelled(cancelled).and_then(|()| {
+                let source = read_in_turn(parsed, || parse(path, *provider, read))?;
+                self.accept_source(path, source, workspace_bytes, limits)
+            });
+            match one {
+                Ok(symbols) => accepted = accepted.saturating_add(symbols),
+                Err(error) => {
+                    // A retry starts at the end of the accepted prefix.
+                    progress.symbols.store(accepted, Ordering::Relaxed);
+                    return Err((completed, error));
+                }
             }
             completed += 1;
         }
-        progress.add_symbols(symbols);
         Ok(completed)
+    }
+
+    fn accept_source(
+        &mut self,
+        path: &Path,
+        source: IndexRead<ParsedSource>,
+        workspace_bytes: &mut usize,
+        limits: WorkspaceIndexLimits,
+    ) -> Result<u64, RiftError> {
+        match source {
+            IndexRead::Included(ParsedSource { text_file, parsed }) => {
+                let mut bytes = *workspace_bytes;
+                count_workspace_bytes(&mut bytes, text_file.content().len(), path, limits)?;
+                let parsed = parsed?;
+                let count = match &parsed {
+                    IndexRead::Included(file) => file.syntax().symbols().len(),
+                    IndexRead::Skipped(_) => 0,
+                };
+                *workspace_bytes = bytes;
+                self.hold_parsed_source(text_file, parsed);
+                Ok(u64::try_from(count).unwrap_or(u64::MAX))
+            }
+            IndexRead::Skipped(warning) => {
+                self.leave_out(warning);
+                Ok(0)
+            }
+        }
     }
 
     /// Reads every text path, in walk order, batched across the rayon pool the way
@@ -12115,9 +12176,36 @@ fn read_text_file(
 
 /// Source or text paths one parallel batch of the index build reads.
 ///
-/// A batch is the unit the build reads ahead of its in-order fold. [`bytes_left`] bounds the
-/// bytes its workers read before that fold.
+/// Text files and lockfiles are still read one batch at a time.
 const SOURCE_BATCH_FILES: usize = 512;
+
+/// A stolen job ends after one file. Offer queued work a turn before posting
+/// its successor. Otherwise Rayon prefers the next local file to a saved edit
+/// submitted from outside the pool. Only one job per helper is ever outstanding.
+fn parse_source_turn<'scope>(
+    scope: &rayon::Scope<'scope>,
+    next: &'scope (impl Fn() -> bool + Sync),
+) {
+    if next() {
+        let _ = rayon::yield_now();
+        scope.spawn(move |scope| parse_source_turn(scope, next));
+    }
+}
+
+/// Bound the extra slots for parse outcomes by available memory and the remaining
+/// workspace bytes. The sources themselves use one shared read allowance. Under
+/// pressure, finish a single file and release its scratch space before the next.
+fn source_slots(cache: &WorkspaceContentCache, left: usize, paths: usize) -> usize {
+    if cache.under_pressure() {
+        return paths.min(1);
+    }
+    let room = cache.memory_limit.map_or(left, |limit| {
+        let spare = limit.saturating_sub(rift_tracing::server_memory_bytes());
+        left.min(usize::try_from(spare).unwrap_or(usize::MAX))
+    });
+    let slots = room / size_of::<Option<Result<IndexRead<ParsedSource>, RiftError>>>();
+    paths.min(slots.max(1))
+}
 
 /// The manifest whose entry paths a workspace observes.
 const PACKAGE_MANIFEST: &str = "package.json";
@@ -13414,6 +13502,112 @@ mod tests {
                 "reuse the file counts after reporting progress"
             );
         }
+    }
+
+    /// On one worker a yield runs the queued files to completion before returning.
+    /// No scheduler timing is involved. The first file has not even finished its
+    /// catalog read when the worker reaches the next batch.
+    #[test]
+    fn source_parsing_crosses_a_batch_boundary_before_the_first_file_finishes() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().expect("workspace");
+        for i in 0..=SOURCE_BATCH_FILES {
+            fs::write(dir.path().join(format!("{i:04}.rs")), "// file\n").expect("source");
+        }
+        let mut preparation = WorkspaceIndexPreparation::new(
+            dir.path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation");
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("discovery");
+        let sources = &preparation.discovered.as_ref().expect("paths").source;
+        assert_eq!(sources.len(), SOURCE_BATCH_FILES + 1);
+        let reached = Arc::new(AtomicBool::new(false));
+        let next = Arc::clone(&reached);
+        crate::capture::on_catalog_read(
+            &sources[SOURCE_BATCH_FILES].0,
+            Box::new(move || next.store(true, Ordering::Relaxed)),
+        );
+        let overlapped = Arc::new(AtomicBool::new(false));
+        let witnessed = Arc::clone(&overlapped);
+        crate::capture::on_catalog_read(
+            &sources[0].0,
+            Box::new(move || {
+                assert!(!reached.load(Ordering::Relaxed));
+                while rayon::yield_local() == Some(rayon::Yield::Executed) {}
+                witnessed.store(reached.load(Ordering::Relaxed), Ordering::Relaxed);
+            }),
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("pool");
+        let index = pool
+            .install(|| preparation.advance_to(total, &|| false))
+            .expect("index");
+        assert_eq!(index.file_count(), total);
+        assert_eq!(preparation.workspace_bytes, total * 8);
+        assert!(overlapped.load(Ordering::Relaxed));
+    }
+
+    /// Pressure arrives during the first read and clears during the next one.
+    /// The remaining files must be back on the pool, even within the same walk.
+    #[test]
+    fn a_brief_memory_shortage_returns_the_remaining_sources_to_the_pool()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        for file in 0..4 {
+            fs::write(
+                directory.path().join(format!("{file}.rs")),
+                "fn read() {}\n",
+            )?;
+        }
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build()?);
+        let pressure = Arc::new(AtomicUsize::new(0));
+        let cache = WorkspaceContentCache::default().with_workers(
+            Arc::clone(&pool),
+            u64::MAX,
+            Arc::clone(&pressure),
+            |_| Some(Box::new(())),
+            || false,
+            || Some(Box::new(())),
+        );
+        let mut preparation = WorkspaceIndexPreparation::new(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )?
+        .with_content_cache(cache);
+        let total = preparation.discover(&SourceVisibility::default(), &|| false)?;
+        let paths = &preparation.discovered.as_ref().expect("discovered").source;
+        for (i, level) in [1, 0].into_iter().enumerate() {
+            let pressure = Arc::clone(&pressure);
+            crate::capture::on_catalog_read(
+                &paths[i].0,
+                Box::new(move || pressure.store(level, Ordering::Release)),
+            );
+        }
+        let progress = preparation.progress();
+        let during = Arc::clone(&progress);
+        crate::capture::on_catalog_read(
+            &paths[2].0,
+            Box::new(move || {
+                assert_eq!(during.files(), 2);
+                assert_eq!(rayon::yield_local(), Some(rayon::Yield::Executed));
+                assert_eq!(during.files(), 3, "the fourth file ran alongside the third");
+            }),
+        );
+        let index = pool.install(|| preparation.advance_to(total, &|| false))?;
+        assert_eq!(index.file_count(), 4);
+        assert_eq!(progress.files(), 4);
+        assert_eq!(preparation.workspace_bytes, 4 * "fn read() {}\n".len());
+        Ok(())
     }
 
     #[test]
