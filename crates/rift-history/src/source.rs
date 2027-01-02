@@ -945,6 +945,49 @@ mod tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+    /// Repeating a coverage check must reuse the buffers of the same two trees.
+    #[test]
+    fn comparison_memory_reuses_tree_buffers() -> TestResult {
+        let root = tempfile::tempdir()?;
+        init(root.path());
+        fs::create_dir(root.path().join("src"))?;
+        for i in 0..128 {
+            fs::write(root.path().join(format!("entry_{i}")), "")?;
+        }
+        let retained = |count: usize| -> TestResult<usize> {
+            use std::fmt::Write as _;
+
+            let mut text = String::new();
+            for i in 0..count {
+                writeln!(text, "export function value{i}() {{}}")?;
+            }
+            fs::write(root.path().join("src/lib.js"), text)?;
+            commit_all(root.path(), "grow one file");
+            let repository = Repository::open(root.path())?;
+            let head = repository.resolve("HEAD")?;
+            let mut selected = repository.select_source(GitSourceState::Commit(head), None)?;
+            for _ in 0..count {
+                assert!(selected.covers("src/lib.js"));
+            }
+            let buffers = selected
+                .repository
+                .inner
+                .set_freelist(None)
+                .unwrap_or_default();
+            let bytes = buffers.iter().map(Vec::capacity).sum::<usize>();
+            eprintln!(
+                "{count} lookups held {} buffers, {bytes} bytes",
+                buffers.len()
+            );
+            Ok(bytes)
+        };
+        let small = retained(32)?;
+        let large = retained(512)?;
+        // The second commit also has a parent.
+        assert!(large <= 2 * small, "{small} -> {large} bytes");
+        Ok(())
+    }
+
     /// A wrong trailing checksum changes no read, since none hashes the index file.
     #[test]
     fn an_index_is_read_without_its_checksum() -> TestResult {

@@ -380,6 +380,10 @@ impl<Kind: LaneKind> std::fmt::Debug for Lane<Kind> {
 }
 
 impl<Kind: LaneKind> Lane<Kind> {
+    pub(crate) fn memory_limit(&self) -> u64 {
+        self.memory.limit()
+    }
+
     fn new(
         workers: usize,
         withholds: Option<CollectionGate>,
@@ -1094,7 +1098,7 @@ impl<Kind: LaneKind> WorkCapacity for LentPermit<Kind> {
         let mut held = self.held();
         held.as_ref()?;
         let charge = self.lane.memory.listing();
-        charge(bytes).ok()?;
+        charge(bytes, 0).ok()?;
         Some((&self.lane.rayon_pool, Box::new((held.take()?, charge))))
     }
 

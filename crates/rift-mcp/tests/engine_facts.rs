@@ -453,7 +453,7 @@ async fn rust_recorded_server_adds_facts_to_the_static_answer() -> TestResult {
         [
             ("calls", 7, 9),
             ("references", 17, 19),
-            ("hasType", 9, 9),
+            ("hasType", 7, 7),
             ("extends", 0, 0),
             ("implements", 3, 3),
         ]
@@ -486,6 +486,11 @@ async fn rust_recorded_server_adds_facts_to_the_static_answer() -> TestResult {
         "a call both analyses establish names both"
     );
     for implementor in ["Square", "Circle"] {
+        let pair = (implementor.to_owned(), implementor.to_owned());
+        for facts in [&static_facts, &engine] {
+            assert!(facts.edges["references"].contains_key(&pair));
+            assert!(!facts.edges["hasType"].contains_key(&pair));
+        }
         assert_eq!(
             engine.providers("implements", implementor, "Shape"),
             ["lsp", "static"],

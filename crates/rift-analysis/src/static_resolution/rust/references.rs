@@ -820,6 +820,17 @@ impl<'source> Index<'source> {
                 reference.role,
                 target,
             )?;
+            // The self type names the owner of a nominal impl. A blanket
+            // impl owns its block separately from its type parameter.
+            if reference.role == ReferenceRole::Type
+                && super::enclosing_inherent_impl(file, reference.target.start)
+                    .is_some_and(|header| header.type_path == reference.target)
+                && self
+                    .rust_implementation_source(file, reference.target, work)
+                    .is_some_and(|owner| same_declaration(owner, target))
+            {
+                occurrence.role = ReferenceRole::Unknown;
+            }
             if reference.role != ReferenceRole::Type
                 && let Some(caller) = file.enclosing_callable(reference.target)
             {

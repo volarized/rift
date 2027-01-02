@@ -18,7 +18,7 @@ use rift_syntax::{
 };
 
 use super::{Side, SideRows, go_on};
-use crate::file_lines::FileLines;
+use crate::file_lines::OrderedLines;
 use crate::search::{HitPayloads, build_name_hit};
 
 /// The name of everything a module exports, as `export * as names` offers it.
@@ -239,7 +239,7 @@ impl<'a> Offered<'a> {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, RiftError> {
         let mut offered = Self::default();
-        let mut lines = FileLines::default();
+        let mut lines = OrderedLines::default();
         for file in side.files() {
             go_on(cancelled)?;
             let mut written = offered.exported(file);
@@ -352,7 +352,7 @@ impl Side<'_> {
         file: &'a IndexedFile,
         written: WrittenName<'a>,
         addresses: &NameAddresses,
-        lines: &mut FileLines,
+        lines: &mut OrderedLines,
     ) -> Result<OfferedName<'a>, RiftError> {
         let (path, range) = (file.path(), written.range);
         let source = self.selector.source(path.as_str())?;

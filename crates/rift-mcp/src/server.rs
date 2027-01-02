@@ -397,6 +397,8 @@ struct RevisionRead {
 /// The publication and capture of one current-tree request.
 #[derive(Clone)]
 struct ResolvedWorkspace {
+    /// The last complete revision, for a query that needs no project facts during startup.
+    opening_revision: Option<Arc<Revision>>,
     /// The exact documentation-only edit accepted at the read gate. A later
     /// comparison must still reject any further configuration or source edit.
     documentation_edit: Option<Arc<ConfigurationFileState>>,
@@ -476,6 +478,7 @@ impl ResolvedWorkspace {
         Self {
             published,
             current_tree_refusal: None,
+            opening_revision: None,
             staged_search_rows: false,
             read: StoreRead::Unread,
             documentation_edit: None,
@@ -754,11 +757,7 @@ impl RiftMcp {
     /// Replace the startup map with a ranking too large for one frame.
     pub(crate) async fn install_test_map(&self, map: resource::CachedMap) {
         let mut published = self.published.write().await;
-        let current = &published.current;
-        let mut replacement = current.at_reads(Arc::clone(&current.reads));
-        replacement.map = Arc::new(std::sync::OnceLock::from(map));
-        replacement.map_structure = Arc::clone(&current.map_structure);
-        published.current = Arc::new(replacement);
+        published.current = Arc::new(published.current.with_test_map(map));
     }
 
     /// The reads of the current publication.
@@ -1806,7 +1805,8 @@ struct AssembleOptions {
     checkout: BuildCheckout,
     history_gate: Option<AnalysisGate>,
     lanes: Option<WorkerLanes>,
-    one_shot: bool,
+    /// A one-shot sync uses the same acceptance as its concurrent history pass.
+    sync_configuration: Option<Box<ConfigurationState>>,
     /// The other checkouts of the repository the serving process serves.
     peers: Option<crate::peers::PeerIndexes>,
 }
@@ -1820,7 +1820,7 @@ struct AssemblyPublication {
     root: PathBuf,
     limits: WorkspaceIndexLimits,
     identity: ProductIdentity,
-    startup_configuration: ConfigurationState,
+    startup_configuration: Box<ConfigurationState>,
     lanes: WorkerLanes,
     validation: Arc<IndexValidation>,
     published: Arc<PublishedWorkspace>,
@@ -2020,7 +2020,7 @@ impl RiftMcp {
                 checkout,
                 history_gate: None,
                 lanes: None,
-                one_shot: false,
+                sync_configuration: None,
                 peers: None,
             },
         )
@@ -2056,7 +2056,7 @@ impl RiftMcp {
                 checkout,
                 history_gate: None,
                 lanes: Some(lanes),
-                one_shot: false,
+                sync_configuration: None,
                 peers: Some(peers),
             },
         )
@@ -2065,9 +2065,9 @@ impl RiftMcp {
     }
 
     /// Accepts startup configuration without blocking the serving runtime.
-    async fn startup_configuration(root: &Path) -> Result<ConfigurationState, RiftError> {
+    async fn startup_configuration(root: &Path) -> Result<Box<ConfigurationState>, RiftError> {
         let root = root.to_path_buf();
-        tokio::task::spawn_blocking(move || ConfigurationState::accept(&root))
+        tokio::task::spawn_blocking(move || Box::new(ConfigurationState::accept(&root)))
             .await
             .map_err(|error| {
                 errors::server::read_task()
@@ -2130,7 +2130,7 @@ impl RiftMcp {
                 checkout,
                 history_gate,
                 lanes: None,
-                one_shot: false,
+                sync_configuration: None,
                 peers: None,
             },
         )
@@ -2166,10 +2166,16 @@ impl RiftMcp {
                     .error()
             })?;
         let analyzer_revision: Arc<str> = Arc::from(rift_analysis::analyzer_revision().0);
-        let startup_configuration = Self::startup_configuration(&root).await?;
+        let one_shot = options.sync_configuration.is_some();
+        // Keep the accepted settings boxed through assembly and publication.
+        let mut startup_configuration = match options.sync_configuration {
+            Some(configuration) => configuration,
+            None => Self::startup_configuration(&root).await?,
+        };
         let lanes = Self::assembly_lanes(&location, &startup_configuration, options.lanes).await?;
+        startup_configuration.startup_memory = Some(lanes.memory.limit());
         let files_max = startup_configuration.index_limits(limits)?.files_max();
-        let (validation, invalidations) = if options.one_shot {
+        let (validation, invalidations) = if one_shot {
             IndexValidation::new_for_sync(files_max)
         } else {
             IndexValidation::new(files_max)
@@ -2193,7 +2199,7 @@ impl RiftMcp {
             Some(storage) => storage,
             None => WorkspaceStorage::open_admitted(&root, location).await?,
         };
-        let (activity, history) = if options.one_shot {
+        let (activity, history) = if one_shot {
             (Arc::new(IdleTracker::new()), None)
         } else {
             Self::open_history_tier(
@@ -2238,7 +2244,7 @@ impl RiftMcp {
             activity,
             history,
             peers: options.peers,
-            one_shot: options.one_shot,
+            one_shot,
             watcher,
             invalidations,
             history_fill,
@@ -2254,7 +2260,7 @@ impl RiftMcp {
         let mut lanes = match configured {
             Some(lanes) => lanes,
             None => {
-                WorkerLanes::for_configuration(&startup_configuration.server_configuration(), None)?
+                WorkerLanes::for_configuration(&startup_configuration.worker_configuration(), None)?
             }
         };
         // Every assembled server resolves workspace storage, and a Git workspace's index
@@ -3064,7 +3070,7 @@ impl RiftMcp {
                 // A new policy can change visibility, limits or history access.
                 // Use the same empty index as at startup under the new rules.
                 // The supervisor owns the checkout's actual preparation.
-                let configuration = ConfigurationState::accept(&root);
+                let configuration = published.configuration.reload(&root);
                 if let Err(error) = &configuration.accepted {
                     return Err(error.as_ref().clone());
                 }
@@ -4147,7 +4153,7 @@ impl RiftMcp {
                 checkout: BuildCheckout::Unversioned,
                 history_gate: None,
                 lanes: Some(WorkerLanes::isolated(1)),
-                one_shot: false,
+                sync_configuration: None,
                 peers: None,
             },
         )
@@ -4935,6 +4941,7 @@ impl RiftMcp {
                 let reads = if let Some(held) = held {
                     Ok(held)
                 } else {
+                    let listing = memory.listing();
                     ReadService::at_source_state(
                         (&root, rift_protocol::identity::SymbolNamespace::Local),
                         &selection,
@@ -4946,7 +4953,7 @@ impl RiftMcp {
                         (&cancelled, &|| {
                             files.fetch_add(1, Ordering::Relaxed);
                         }),
-                        &memory.listing(),
+                        &|bytes| listing(bytes, 0),
                     )
                 };
                 let reads = match reads {
@@ -13368,7 +13375,14 @@ done
     async fn server_with_held_context(
         root: &std::path::Path,
     ) -> TestResult<(RiftMcp, std::sync::mpsc::Sender<()>)> {
-        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        held_context_with_library(root, "pub fn beacon() {}\n").await
+    }
+
+    async fn held_context_with_library(
+        root: &std::path::Path,
+        library: &str,
+    ) -> TestResult<(RiftMcp, std::sync::mpsc::Sender<()>)> {
+        fs::write(root.join("lib.rs"), library)?;
         captured_rust_traversal_metadata(root)?;
         fs::write(
             root.join("rift.toml"),
@@ -13606,6 +13620,52 @@ done
                 .as_ref()
                 .is_some_and(|ids| { ids.contains(&answer.symbols[0].symbol) })
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_symbols_keep_calls_outside_the_project_while_discovery_runs() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(
+            directory.path().join("tests.rs"),
+            "use super::local;\n#[test]\nfn probe() { local(); std::mem::drop(Some(7)); }\n",
+        )?;
+        let (server, release) = held_context_with_library(
+            directory.path(),
+            "fn local() {}\n#[cfg(test)]\nmod tests;\n",
+        )
+        .await?;
+        let params = serde_json::from_value(json!({
+            "symbol": "rift://symbol/rust/beacon/tests#probe"
+        }))?;
+        let read = server.symbols(Parameters(params), rmcp::model::Extensions::new());
+        let answer = Box::pin(server.timed_request(tokio::time::Instant::now(), "symbols", read))
+            .await??
+            .0;
+        drop(release);
+        let calls = answer.symbols[0].sources[0]
+            .edges
+            .as_ref()
+            .and_then(|edges| edges.outgoing.as_ref())
+            .ok_or("missing outgoing edges")?;
+        assert!(
+            calls.items.iter().any(|edge| {
+                edge.symbol.as_str().ends_with("#local") && edge.path.as_deref() == Some("lib.rs")
+            }),
+            "{calls:?}"
+        );
+        for target in [
+            "rift://symbol/rust/core/mem#drop",
+            "rift://symbol/rust/core/option#Option/Some",
+        ] {
+            assert!(
+                calls
+                    .items
+                    .iter()
+                    .any(|edge| { edge.symbol.as_str() == target && edge.release.is_none() }),
+                "{calls:?}"
+            );
+        }
         Ok(())
     }
 
@@ -16222,6 +16282,204 @@ done
         Ok(())
     }
 
+    /// Restart with discovery and assembly handed to the test. No timer
+    /// decides whether the search or the folder check ran first.
+    async fn restart_checkout(root: &std::path::Path) -> TestResult<super::AssembledServer> {
+        RiftMcp::assemble(
+            super::absolute_root(root)?,
+            WorkspaceIndexLimits::default(),
+            None,
+            crate::identity::BuildCheckout::Unversioned,
+            unwatched,
+            LexicalLane::spawn,
+            None,
+        )
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn saved_checkout() -> TestResult<(tempfile::TempDir, rift_protocol::revision::Revision)>
+    {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        fs::write(root.join("old.rs"), "pub fn lighthouse() {}\n")?;
+        rift_history::fixture::commit_all(root, "first");
+        super::hermetic_workspace(root, "[global]\nenabled = false\n")?;
+        let server =
+            RiftMcp::build_settled_unwatched(root, WorkspaceIndexLimits::default()).await?;
+        for name in ["beacon", "lighthouse"] {
+            assert!(!run_search(&server, name).await?.results.is_empty());
+        }
+        let revision = current_publication(&server).await.reads.served_revision()?;
+        stop_index_work(&server).await?;
+        Ok((directory, revision))
+    }
+
+    #[tokio::test]
+    async fn a_restart_answers_from_the_saved_revision_before_assembly() -> TestResult {
+        use rift_protocol::query::{QueryAnswer, QueryReadResult};
+
+        let (directory, revision) = Box::pin(saved_checkout()).await?;
+        let restarted = Box::pin(restart_checkout(directory.path())).await?;
+        let server = &restarted.server;
+        let opening = current_publication(server).await;
+        let progress = &opening
+            .preparation
+            .as_ref()
+            .ok_or("the checkout is still opening")?
+            .progress;
+        let params = serde_json::from_value(json!({"query":"ASK {}"}))?;
+        let mut read = Box::pin(server.search_query(Parameters(params)));
+        let early = tokio::select! {
+            result = &mut read => Some(result?),
+            () = server.waiting_for_preparation.notified() => None,
+        };
+        let assembled = progress.symbols().unwrap_or_default();
+        let work = crate::validation::discover_initial_workspace(&restarted.context)
+            .await?
+            .ok_or("discovery was cancelled")?;
+        finish_preparation(&restarted, work).await?;
+        let (answer, assembled) = match early {
+            Some(answer) => (answer, assembled),
+            None => (
+                read.await?,
+                progress.symbols().ok_or("the checkout contains a symbol")?,
+            ),
+        };
+        assert_eq!(assembled, 0, "rows assembled before the first answer");
+        let QueryReadResult::Results(result) = answer.0.result else {
+            return Err("the saved revision should answer".into());
+        };
+        assert_eq!(result.answer, QueryAnswer::Boolean { value: true });
+        assert_eq!(result.revision, Some(revision));
+        assert!(progress.symbols().is_some_and(|count| count > 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_the_complete_search_generation_only_until_an_edit() -> TestResult {
+        use rift_protocol::query::{QueryAnswer, QueryReadResult};
+
+        let (directory, revision) = Box::pin(saved_checkout()).await?;
+        let root = directory.path();
+        let path = rift_index::WorkspaceContentCache::repository_database_path(root)?
+            .ok_or("repository index")?;
+        let db = rusqlite::Connection::open(path)?;
+        // A projection gets a new id on every replacement, even when it
+        // replaces the same number of documents.
+        let saved = db.query_row("SELECT max(id) FROM repo_lexical_projections", [], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        let writes = || {
+            db.query_row(
+                "SELECT coalesce(sum(documents), 0) FROM repo_lexical_projections WHERE id > ?1",
+                [saved],
+                |row| row.get::<_, i64>(0),
+            )
+        };
+        let restarted = Box::pin(restart_checkout(root)).await?;
+        let work = crate::validation::discover_initial_workspace(&restarted.context)
+            .await?
+            .ok_or("discovery was cancelled")?;
+        let server = &restarted.server;
+        let values = serde_json::from_value(json!({
+            "query": "SELECT ?value { VALUES ?value { 1 2 } } ORDER BY ?value"
+        }))?;
+        let answer = tokio::select! {
+            result = server.search_query(Parameters(values)) => result?,
+            () = server.waiting_for_preparation.notified() =>
+                return Err("a query over its own values waited for assembly".into()),
+        };
+        let QueryReadResult::Results(result) = answer.0.result else {
+            return Err("expected two values".into());
+        };
+        assert!(
+            matches!(result.answer, QueryAnswer::Bindings { bindings, .. } if bindings.len() == 2)
+        );
+        assert_eq!(result.revision.as_ref(), Some(&revision));
+        finish_preparation(&restarted, work).await?;
+        assert_eq!(
+            writes()?,
+            0,
+            "search rows written for the unchanged checkout"
+        );
+        assert_ne!(
+            current_publication(server).await.reads.served_revision()?,
+            revision
+        );
+        assert!(!run_search(server, "beacon").await?.results.is_empty());
+        stop_index_work(server).await?;
+        drop(restarted);
+
+        fs::write(root.join("lib.rs"), "pub fn harbor() {}\n")?;
+        let edited = Box::pin(restart_checkout(root)).await?;
+        let server = &edited.server;
+        let params = serde_json::from_value(json!({
+            "query":"SELECT ?name { ?symbol a :Symbol; :name ?name }"
+        }))?;
+        let mut read = Box::pin(server.search_query(Parameters(params)));
+        tokio::select! {
+            _ = &mut read => return Err("unverified symbols answered before the folder check".into()),
+            () = server.waiting_for_preparation.notified() => {}
+        }
+        let work = crate::validation::discover_initial_workspace(&edited.context)
+            .await?
+            .ok_or("discovery was cancelled")?;
+        finish_preparation(&edited, work).await?;
+        let answer = serde_json::to_string(&read.await?.0.result)?;
+        assert!(
+            answer.contains("harbor") && !answer.contains("beacon"),
+            "{answer}"
+        );
+        assert!(writes()? > 0);
+        assert_ne!(
+            current_publication(server).await.reads.served_revision()?,
+            revision
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restart_checks_offline_edits_deletions_and_additions_before_search() -> TestResult {
+        for search in [symbols_found_by, files_holding] {
+            let (directory, _) = Box::pin(saved_checkout()).await?;
+            let root = directory.path();
+            fs::write(root.join("lib.rs"), "pub fn harbor() {}\n")?;
+            fs::remove_file(root.join("old.rs"))?;
+            fs::write(root.join("new.rs"), "pub fn compass() {}\n")?;
+            let restarted = Box::pin(restart_checkout(root)).await?;
+            let server = &restarted.server;
+
+            // Answer a query with no project input before the first search
+            // of the files. Both requests arrive before discovery starts.
+            tokio::select! {
+                rows = Box::pin(query_rows(server, "SELECT ?n { VALUES ?n { 1 } }")) =>
+                    assert_eq!(rows?, Some(1)),
+                () = server.waiting_for_preparation.notified() =>
+                    return Err("a query over its own values waited for discovery".into()),
+            }
+            let query = search("beacon");
+            let mut read = Box::pin(query_rows(server, &query));
+            tokio::select! {
+                answer = &mut read => return Err(format!("{query} answered early: {answer:?}").into()),
+                () = server.waiting_for_preparation.notified() => {}
+            }
+            let work = crate::validation::discover_initial_workspace(&restarted.context)
+                .await?
+                .ok_or("discovery was cancelled")?;
+            finish_preparation(&restarted, work).await?;
+            assert_eq!(read.await?, Some(0), "{query}");
+            for (name, count) in [("lighthouse", 0), ("harbor", 1), ("compass", 1)] {
+                let query = search(name);
+                assert_eq!(query_rows(server, &query).await?, Some(count), "{query}");
+            }
+            stop_index_work(server).await?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_repository_generation_satisfies_the_readiness_gate() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -17342,6 +17600,53 @@ done
         let body: serde_json::Value =
             serde_json::from_str(&resource_json_text(&answer, "rift://map")?)?;
         assert!(body["languages"].is_array(), "{body}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_folder_check_keeps_the_next_page_of_the_proxy_map() -> TestResult {
+        use rift_protocol::map::{MAP_HUBS_MAX, MapHub};
+        use rift_protocol::read::{ExactKind, SymbolAddress};
+
+        let (_directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        let mut map = server
+            .known_dependency_context()
+            .await
+            .workspace_map()
+            .clone();
+        map.hubs.clear();
+        for index in 0..=MAP_HUBS_MAX {
+            map.hubs.push(MapHub {
+                symbol: SymbolAddress::parse(&format!("rift://symbol/rust/app#item{index}"))?,
+                kind: ExactKind("function".to_owned()),
+                references: MAP_HUBS_MAX + 1 - index,
+            });
+        }
+        map.referenced_symbols = map.hubs.len();
+        let last = map.hubs.last().ok_or("missing last hub")?.clone();
+        server.install_test_map(map.into()).await;
+        let first = server.read_map("rift://map", OutputPolicy::All).await?;
+        let body: serde_json::Value =
+            serde_json::from_str(&resource_json_text(&first, "rift://map")?)?;
+        let next = body["pagination"]["next"]
+            .as_str()
+            .ok_or("missing next page")?;
+
+        // Run the whole-folder observation between pages, without waiting for the timer.
+        let validation = &assembled.context.validation;
+        validation.observe_whole_workspace()?;
+        let outcome = rebuild_workspace(
+            &assembled.context,
+            validation.take_pending(),
+            workspace_capture(),
+        )
+        .await?;
+        let second = server.read_map(next, OutputPolicy::All).await?;
+        let page: serde_json::Value = serde_json::from_str(&resource_json_text(&second, next)?)?;
+        assert_eq!(outcome, RebuildOutcome::Unchanged);
+        assert_eq!(page["revision"], body["revision"]);
+        assert_eq!(page["hubs"], json!([last]));
         Ok(())
     }
 

@@ -219,7 +219,7 @@ static HISTORY_QUERY: OnceLock<String> = OnceLock::new();
 /// first later commit that wrote the path replaced or removed it. A missing projection
 /// makes that answer uncertain, unless the file was deleted or the served tree already
 /// supplies that exact version. In those two cases the identity is known to be absent.
-/// Only a missing version needs a second lookup to compare source keys.
+/// Only a missing version needs a second lookup to compare source keys and template interpretations.
 fn history_query() -> String {
     let weights = crate::lexical::rank_weights();
     let mut sql = format!(
@@ -236,7 +236,7 @@ fn history_query() -> String {
     }
     let _ = write!(
         sql,
-        ",c.position,v.generation,d.language,d.exact_kind,d.name,d.qualified_name,
+        ",c.position,c.generation,d.language,d.exact_kind,d.name,d.qualified_name,
             d.start,d.end,d.line
             FROM repo_history_fts
             CROSS JOIN repo_history_documents d
@@ -244,12 +244,16 @@ fn history_query() -> String {
             CROSS JOIN repo_commits c
             WHERE repo_history_fts MATCH ?2 AND d.id=repo_history_fts.rowid
             AND v.id=d.version AND (?3 IS NULL OR v.path=?3)
-            AND c.generation=v.generation AND c.scope={SCOPE} AND c.selection=?4
+            AND c.generation=coalesce((
+                SELECT r.generation FROM repo_root_files b JOIN repo_roots r ON r.id=b.root
+                WHERE b.generation=v.generation AND b.path=v.path
+                AND r.scope={SCOPE} AND r.selection=?4
+            ),v.generation) AND c.scope={SCOPE} AND c.selection=?4
         ), newest AS MATERIALIZED (
             SELECT *, max(position) FROM matched GROUP BY identity
         ), served AS MATERIALIZED (
-            SELECT path,lexical,source FROM (
-                SELECT p.path,p.lexical,p.source,
+            SELECT path,lexical,source,angular FROM (
+                SELECT p.path,p.lexical,p.source,p.angular,
                     row_number() OVER (PARTITION BY p.path ORDER BY a.depth) AS nearest
                 FROM (SELECT DISTINCT path FROM newest) n
                 JOIN repo_paths p ON p.path=n.path
@@ -275,7 +279,7 @@ fn history_query() -> String {
                 WHEN EXISTS(
                     SELECT 1 FROM repo_paths f LEFT JOIN served s ON s.path=f.path
                     WHERE f.generation=p.generation AND f.path=p.path
-                    AND (f.source IS NULL OR f.source=s.source)) THEN 0
+                    AND (f.source IS NULL OR (f.source=s.source AND f.angular=s.angular))) THEN 0
             END AS holds
             FROM kept k
             JOIN repo_paths p ON p.path=k.path

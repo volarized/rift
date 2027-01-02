@@ -39,8 +39,13 @@ impl Drop for Local {
 
 impl Default for SyntaxMemory {
     fn default() -> Self {
+        Self::local(rift_protocol::configuration::SERVER_MEMORY_DEFAULT)
+    }
+}
+
+impl SyntaxMemory {
+    pub(crate) fn local(limit: u64) -> Self {
         let used = Arc::new(AtomicU64::default());
-        let limit = rift_protocol::configuration::SERVER_MEMORY_DEFAULT;
         Self::new(limit, move |bytes| {
             used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |total| {
                 total.checked_add(bytes).filter(|sum| *sum <= limit)
@@ -49,9 +54,7 @@ impl Default for SyntaxMemory {
             Some(Box::new(Local(Arc::clone(&used), bytes)))
         })
     }
-}
 
-impl SyntaxMemory {
     pub(crate) fn new(
         limit: u64,
         reserve: impl Fn(u64) -> Option<Box<dyn Send>> + Send + Sync + 'static,

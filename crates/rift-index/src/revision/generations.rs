@@ -1,5 +1,7 @@
 //! Imports the retained default branch revisions from immutable Git objects.
 
+mod templates;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -11,8 +13,8 @@ use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
 
 use super::{RevisionPaths, directory_depth};
 use crate::repository_generation::{
-    BusyWait, CommitWindow, GenerationChange, GenerationFile, GenerationHead, LOCK_WAIT_MAX,
-    PendingSave, RepositoryView, StoredFile, compute, next_turn,
+    BusyWait, CommitTemplates, CommitWindow, GenerationChange, GenerationFile, GenerationHead,
+    LOCK_WAIT_MAX, PendingSave, RepositoryView, StoredFile, compute, next_turn,
 };
 use crate::workspace::{CommittedFile, WorkspaceIndex};
 
@@ -131,7 +133,10 @@ impl WorkspaceIndex {
                 (None, Some(parent)) => view.generation_size(parent)?,
                 (None, None) => (0usize, 0usize),
             };
-            let changes = compute(capacity, || {
+            if let Some(parent) = parent {
+                commits.position_links(parent, &BusyWait::new(cancelled))?;
+            }
+            let (changes, templates) = compute(capacity, || {
                 self.commit_changes(
                     &commits,
                     prior.as_ref(),
@@ -146,14 +151,17 @@ impl WorkspaceIndex {
                 .iter()
                 .map(|(path, file)| GenerationChange {
                     path,
-                    file: file.as_ref().map(|(text, executable, file_key)| {
-                        GenerationFile::source(text, file_key.clone(), *executable)
-                    }),
+                    file: file
+                        .as_ref()
+                        .map(|(text, executable, file_key)| GenerationFile {
+                            angular: templates.angular.contains(path),
+                            ..GenerationFile::source(text, file_key.clone(), *executable)
+                        }),
                 })
                 .collect::<Vec<_>>();
             check_cancelled(cancelled)?;
             let wait = BusyWait::new(cancelled);
-            let next = commits.prepare(&oid, parent, &delta, &wait)?;
+            let next = commits.prepare(&oid, parent, &delta, &templates, admitted, &wait)?;
             retained.insert(oid, (next.id, position));
             prior = Some((revision.clone(), next));
             counted = Some(admitted);
@@ -172,7 +180,7 @@ impl WorkspaceIndex {
         paths: &RevisionPaths,
         admitted: &mut (usize, usize),
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<CommitChanges, RiftError> {
+    ) -> Result<(CommitChanges, CommitTemplates), RiftError> {
         let repository = Repository::open(self.root())?;
         let parent = prior.map(|(_, head)| head.id);
         let differing =
@@ -216,17 +224,18 @@ impl WorkspaceIndex {
                 changes.insert(path, Some((text, file.executable(), file_key)));
             }
         }
-        for path in replaced.into_keys() {
-            changes.entry(path).or_insert(None);
+        for path in replaced.keys() {
+            changes.entry(path.clone()).or_insert(None);
         }
-        Ok(changes)
+        let templates = self.commit_templates(commits, parent, &replaced, &changes, cancelled)?;
+        Ok((changes, templates))
     }
 
     /// Derives lexical rows for file versions that hold none, of the commits retained with
     /// the files `visibility` admits, and that the served generation does not serve. Each
     /// pass reads the unfilled versions of every retained commit again, so a version the
     /// served tree held at an earlier pass is filled once it leaves that tree. The versions
-    /// are compared by path and the source key the commit stored; no text is read for them.
+    /// are compared by path, source key and template interpretation; no text is read for them.
     /// Runs after the checkout publication, so a branch switch never pays for it. Each batch
     /// of at most 4 MiB of source commits on its own, so the writer lock is held for one
     /// batch at a time. Rows are derived on `pool` when given. Answers the commits and the
@@ -297,7 +306,7 @@ impl WorkspaceIndex {
         let mut commits = BTreeMap::<i64, Vec<(String, usize)>>::new();
         let mut order = Vec::new();
         for version in view.unfilled_versions()? {
-            if live.contains(&(version.path.clone(), version.source)) {
+            if live.contains(&(version.path.clone(), version.source, version.angular)) {
                 continue;
             }
             let paths = commits.entry(version.generation).or_insert_with(|| {
@@ -377,6 +386,7 @@ impl WorkspaceIndex {
                 path: &gap.path,
                 source: &gap.source,
                 file_key: gap.source_key.clone(),
+                angular: gap.angular,
                 executable: gap.executable,
             })
             .collect::<Vec<_>>();
@@ -550,6 +560,9 @@ fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), RiftError> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod angular_tests;
 
 #[cfg(test)]
 mod tests {

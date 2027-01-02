@@ -194,6 +194,13 @@ impl RiftMcp {
                         crate::server::StoreRead::symbols(&params),
                     )
                     .await?;
+                // Placing a neighbour asks only for declarations in this tree.
+                // A missing path is an answer even while packages are being read.
+                if missing == MissingSymbols::Places {
+                    return self
+                        .symbols_in_publication(&resolved, params, missing)
+                        .await;
+                }
                 if let Some(held) = self
                     .project_symbols_before_context(&resolved, &params, missing)
                     .await
@@ -589,8 +596,8 @@ impl RiftMcp {
                     crate::server::StoreRead::Code,
                 )
                 .await?;
-            // The edges attached to a local symbol need package discovery only
-            // when the publication identifies an outside owner below.
+            // The edges attached to a local symbol use the project's publication.
+            // Only a separate outgoing edges request needs package discovery.
             let outgoing = params
                 .directions()
                 .contains(&rift_protocol::read::TraversalDirection::Out);
@@ -788,7 +795,9 @@ impl RiftMcp {
             .read_by(deadline, Box::pin(publications))
             .await?
             .map_err(read_failure)?;
-        let resolved = if owners.is_empty() {
+        // A symbol shows the edges of its source, including calls to outside
+        // addresses. Place those in a release only once its version is known.
+        let resolved = if owners.is_empty() || matches!(cut, EdgeCut::Every) {
             resolved
         } else {
             self.with_known_dependency_context(resolved, deadline)

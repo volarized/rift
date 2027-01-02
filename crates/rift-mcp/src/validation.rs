@@ -1573,6 +1573,9 @@ pub(crate) fn workspace_context_reader() -> DependencyContextReader {
 /// request and an unchanged one is not re-parsed per call.
 #[derive(Debug, Clone)]
 pub(crate) struct ConfigurationState {
+    /// Set when attaching a checkout to a server or an offline command.
+    /// The accepted file still describes what would apply after a restart.
+    pub(crate) startup_memory: Option<u64>,
     pub(crate) path_rules: Arc<rift_index::WorkspacePathRules>,
     pub(crate) accepted: Result<WorkspaceConfiguration, Arc<RiftError>>,
     pub(crate) file_state: ConfigurationFileState,
@@ -1583,10 +1586,39 @@ impl ConfigurationState {
     pub(crate) fn accept(root: &Path) -> Self {
         let file_state = configuration_file_state(root);
         Self {
+            startup_memory: None,
             path_rules: Arc::default(),
             accepted: load_configuration(root).map_err(Arc::new),
             file_state,
         }
+    }
+
+    /// Accept edits without changing the budget that the workers started with.
+    pub(crate) fn reload(&self, root: &Path) -> Self {
+        Self {
+            startup_memory: self.startup_memory,
+            path_rules: Arc::clone(&self.path_rules),
+            ..Self::accept(root)
+        }
+    }
+
+    /// The worker budget, or the configured budget before startup.
+    pub(crate) fn index_memory(&self) -> u64 {
+        self.startup_memory.unwrap_or_else(|| {
+            self.accepted.as_ref().map_or(
+                rift_protocol::configuration::SERVER_MEMORY_DEFAULT,
+                |configuration| configuration.server.limits.memory.bytes(),
+            )
+        })
+    }
+
+    /// An offline build can start its own workers for a linked checkout.
+    pub(crate) fn worker_configuration(&self) -> ServerConfiguration {
+        let mut server = self.server_configuration();
+        if let Some(bytes) = self.startup_memory {
+            server.limits.memory = rift_protocol::configuration::ByteSize::from_bytes(bytes);
+        }
+        server
     }
 
     /// Returns the accepted configuration or its registered tool failure.
@@ -1654,6 +1686,12 @@ impl ConfigurationState {
             .unwrap_or_default()
     }
 
+    /// A change to the memory budget affects stored rows only when a different
+    /// number of declarations fits in one file.
+    fn declaration_limit(&self) -> u64 {
+        WorkspaceIndexLimits::declarations_for_memory(self.index_memory())
+    }
+
     /// Applies accepted source, syntax, and read collection bounds to the index.
     pub(crate) fn index_limits(
         &self,
@@ -1670,7 +1708,8 @@ impl ConfigurationState {
             .as_ref()
             .map(|config| config.dependencies.collection)
             .unwrap_or_default();
-        base.with_record_size(collection.record_size)
+        base.with_server_memory(self.index_memory())
+            .with_record_size(collection.record_size)
             .with_workspace_bounds(files_max, workspace_bytes_max)
             .and_then(|limits| limits.with_read_bounds(directory_depth_max))
             .and_then(|limits| limits.with_syntax_configuration(&syntax))
@@ -1737,6 +1776,7 @@ impl ConfigurationState {
             || self.language_file_selections() != other.language_file_selections()
             || self.dependencies_configuration() != other.dependencies_configuration()
             || self.syntax_configuration() != other.syntax_configuration()
+            || self.declaration_limit() != other.declaration_limit()
     }
 
     /// Whether `other` derives other facts from the bytes of a file both include, or reads
@@ -1748,16 +1788,12 @@ impl ConfigurationState {
         !self.text_inclusion().same_text(&other.text_inclusion())
             || self.language_file_selections() != other.language_file_selections()
             || self.syntax_configuration() != other.syntax_configuration()
+            || self.declaration_limit() != other.declaration_limit()
     }
 
-    /// Every configuration table the stored rows are derived under: the `[search.text]`,
-    /// `[documentation]`, `[languages]`, and `[providers.syntax]` tables
-    /// [`Self::index_configuration_differs`] compares, and the `[search.lexical]` bounds the
-    /// lexical lane writes under. The `[source]` table decides which files have rows and
-    /// nothing inside a row, so a file it keeps keeps its rows. No row reads the dependency
-    /// context. An invalid `rift.toml`
-    /// uses the defaults, the configuration every accessor here answers while
-    /// acceptance refuses the file.
+    /// Settings that decide the contents of a stored row, including the number
+    /// of declarations that fit in a file. The `[source]` table selects files
+    /// without changing their rows. An invalid `rift.toml` uses the defaults.
     pub(crate) fn index_configuration(&self) -> serde_json::Value {
         let defaults = WorkspaceConfiguration::default();
         let configuration = self.accepted.as_ref().unwrap_or(&defaults);
@@ -1767,6 +1803,7 @@ impl ConfigurationState {
             "lexical": configuration.search.lexical,
             "languages": configuration.languages,
             "syntax": configuration.providers.syntax,
+            "declarations_max": self.declaration_limit(),
         })
     }
 
@@ -4486,12 +4523,10 @@ fn build_workspace_candidate_with_cache(
         epoch = request.epoch,
         "index capture started"
     );
-    let mut configuration = ConfigurationState::accept(root);
-    if let Some(previous) = &request.previous {
-        // The index can survive a configuration edit. Share its slot, which
-        // compares the loaded path settings before reusing any compiled rules.
-        configuration.path_rules = Arc::clone(&previous.configuration.path_rules);
-    }
+    let configuration = match &request.previous {
+        Some(previous) => previous.configuration.reload(root),
+        None => ConfigurationState::accept(root),
+    };
     let change_set = request.change_set(root, &configuration);
     let rebase = matches!(change_set, ChangeSet::Full)
         .then(|| RebaseTarget::of_whole_capture(request, &configuration))
@@ -6978,7 +7013,8 @@ pub(crate) async fn run_index_supervisor(
 pub(crate) async fn prepare_initial_workspace(
     context: &IndexSupervisorContext,
 ) -> Result<(), RiftError> {
-    prepare_initial_workspace_with_epoch(context)
+    // Keep the discovery result out of every caller's future.
+    Box::pin(prepare_initial_workspace_with_epoch(context))
         .await
         .map_err(|failure| failure.error)
 }
@@ -7099,7 +7135,7 @@ async fn starting_preparation(
                 {
                     return Ok((preparation, current.configuration.clone()));
                 }
-                let configuration = ConfigurationState::accept(&root);
+                let configuration = current.configuration.reload(&root);
                 let (_, preparation) = empty_workspace_preparation_with_owner(
                     (&root, current.reads.workspace_index().namespace(), state),
                     limits,
@@ -20953,6 +20989,86 @@ pub(crate) mod tests {
             let policy = published.source_policy.as_deref().ok_or("a policy")?;
             assert_eq!(policy.visible(&root.join("absent.rs")), moves, "{hidden}");
             current = published;
+        }
+        Ok(())
+    }
+
+    /// Two declarations in one committed file. Use a small budget in memory
+    /// so the same comparison can be tested on both sides of the limit.
+    pub(crate) fn declaration_workspace() -> TestResult<tempfile::TempDir> {
+        use rift_history::fixture::{commit_all, init};
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\n",
+        )?;
+        commit_all(root, "initial");
+        fs::create_dir(root.join("src"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn first() {}\npub fn second() {}\n",
+        )?;
+        commit_all(root, "add two functions");
+        Ok(directory)
+    }
+
+    pub(crate) fn declaration_configuration(
+        root: &std::path::Path,
+        count: u64,
+    ) -> ConfigurationState {
+        let mut state = ConfigurationState::accept(root);
+        let config = state.accepted.as_mut().expect("settings");
+        config.server.limits.memory =
+            rift_protocol::configuration::ByteSize::from_bytes(8 * 3072 * count);
+        state
+    }
+
+    #[test]
+    fn checkout_and_saved_revision_share_the_declaration_limit() -> TestResult {
+        let directory = declaration_workspace()?;
+        let root = directory.path();
+        let repository = rift_history::Repository::open(root)?;
+        let revision = repository.resolve("HEAD")?;
+        let path = ProjectPath::new("src/lib.rs")?;
+        let source = fs::read_to_string(root.join(path.as_str()))?;
+        for count in [1, 2] {
+            let state = declaration_configuration(root, count);
+            let limits = state.index_limits(WorkspaceIndexLimits::default())?;
+            fs::write(root.join(path.as_str()), &source)?;
+            let checkout = rift_index::WorkspaceIndex::build(
+                root,
+                limits,
+                &state.source_visibility(),
+                &state.text_inclusion(),
+            )?;
+            fs::write(root.join(path.as_str()), "pub fn later() {}\n")?;
+            let saved = rift_index::WorkspaceIndex::at_revision(
+                &repository,
+                &revision,
+                limits,
+                &state.source_visibility(),
+            )?;
+            for index in [&checkout, &saved] {
+                assert_eq!(
+                    index.text_file(&path).expect("committed file").content(),
+                    source
+                );
+                assert_eq!(
+                    index.file(&path).map(|file| file.syntax().symbols().len()),
+                    (count == 2).then_some(2)
+                );
+                assert_eq!(
+                    index
+                        .warnings()
+                        .iter()
+                        .any(|warning| warning.path() == &path
+                            && warning.reason().contains("server.limits.memory")),
+                    count == 1
+                );
+            }
         }
         Ok(())
     }

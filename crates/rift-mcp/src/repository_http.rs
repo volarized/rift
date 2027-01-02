@@ -2540,6 +2540,7 @@ fn started_settings(authority_root: &Path) -> Option<Vec<serde_json::Value>> {
     let started = ConfigurationState::accept(authority_root);
     started.server_start_settings().or_else(|| {
         ConfigurationState {
+            startup_memory: None,
             path_rules: Arc::default(),
             accepted: Ok(rift_protocol::configuration::WorkspaceConfiguration::default()),
             file_state: started.file_state.clone(),

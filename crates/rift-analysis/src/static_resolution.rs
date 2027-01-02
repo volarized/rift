@@ -4294,6 +4294,26 @@ impl<'source> Index<'source> {
         }
     }
 
+    /// Resolve the name in the type namespace before classifying its use.
+    fn occurrence_role(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        role: ReferenceRole,
+    ) -> ReferenceRole {
+        if role == ReferenceRole::Type
+            && file.language.is_some_and(ShippedLanguage::is_ecmascript)
+            && self
+                .javascript
+                .scopes_of(file)
+                .is_some_and(|scopes| scopes.expression_type(file, range))
+        {
+            ReferenceRole::Unknown
+        } else {
+            role
+        }
+    }
+
     fn occurrence(
         &self,
         file: &File<'source>,
@@ -4310,6 +4330,7 @@ impl<'source> Index<'source> {
         }
         file.text(range)?;
         file.text(callee_range)?;
+        let role = self.occurrence_role(file, range, role);
         let range = SourceRange::new(range.start, range.end).ok()?;
         let (normalized, target_binding) = replay::occurrence_target(self, target)?;
         Some(StaticOccurrence {

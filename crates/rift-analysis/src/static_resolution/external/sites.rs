@@ -384,6 +384,7 @@ impl<'source> Index<'source> {
     ) -> Option<ExternalOccurrence> {
         let mut occurrence = Self::external_site(file, range, callee_range, role, target)?;
         occurrence.edge_from = self.external_from(file, range, role, work);
+        occurrence.role = self.occurrence_role(file, range, role);
         Some(occurrence)
     }
 
