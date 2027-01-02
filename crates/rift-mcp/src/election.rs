@@ -1250,7 +1250,7 @@ fn read_document_in(state_directory: &Path) -> Result<Vec<u8>, ReadFailure> {
 
 /// Opens a server file for reading. Unix refuses links and opens without waiting for a pipe.
 /// Windows opens the last reparse point itself so the handle can be checked.
-fn server_file_options() -> OpenOptions {
+pub(crate) fn server_file_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

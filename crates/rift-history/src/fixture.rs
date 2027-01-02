@@ -126,6 +126,15 @@ pub fn hash_object(root: &Path, path: &str) -> String {
     plumb(root, &["hash-object", path], b"")
 }
 
+/// The object id of a tree named by a revision and path.
+///
+/// # Panics
+/// Panics if Git cannot resolve the tree.
+#[must_use]
+pub fn tree_id(root: &Path, name: &str) -> String {
+    plumb(root, &["rev-parse", "--verify", name], b"")
+}
+
 /// The file Git keeps the unpacked object `id` in, below the `.git` folder of `root`. A
 /// fixture that moves it away leaves the repository as a clone that holds not every object.
 ///

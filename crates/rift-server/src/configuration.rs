@@ -624,7 +624,7 @@ pub fn local_source_root(
     root: &Path,
     selector: &rift_protocol::change::LocalState,
 ) -> Result<(PathBuf, WorkspaceConfiguration), RiftError> {
-    captured_source_root(root, selector, &|_| None)
+    captured_source_root(root, selector, &mut |path| crate::load_configuration(path))
 }
 
 /// As [`local_source_root`], with the configuration `captured` holds for a checkout. The file of
@@ -632,10 +632,8 @@ pub fn local_source_root(
 pub(crate) fn captured_source_root(
     root: &Path,
     selector: &rift_protocol::change::LocalState,
-    captured: &dyn Fn(&Path) -> Option<WorkspaceConfiguration>,
+    configured: &mut dyn FnMut(&Path) -> Result<WorkspaceConfiguration, RiftError>,
 ) -> Result<(PathBuf, WorkspaceConfiguration), RiftError> {
-    let configured =
-        |root: &Path| captured(root).map_or_else(|| crate::load_configuration(root), Ok);
     let unavailable = |path: &str| {
         errors::server::read_source_unavailable()
             .path(rift_core::excerpt(path))

@@ -31,7 +31,7 @@ The configuration allows you to describe settings read at different points:
 
 | Tables | When changes apply |
 | --- | --- |
-| `[server]` keys `workspaces`, `validation_interval` and all of `[server.timeouts]` | At once in the running server |
+| `[server]` keys `workspaces`, `validation_interval`, `[server.stored_answers]` and `[server.timeouts]` | At once in the running server |
 | `[server]` keys `limits`, `port`, `port_range`; `[logs]`, `[providers.history]` | On server start; `rift config set` restarts a running server |
 | `[search]` keys `pool_slots`, `search.timeouts.database`, `journal_size_limit`, `pattern_compiled_size`; `[search.lexical]`, `[search.ranking]` | On server start; the index database and search tier keep these settings while running |
 | `[projects]`, and the names and `root` folders in `[profiles]` | When `rift mcp` starts; reconnect each agent's MCP client |
@@ -149,6 +149,28 @@ flows = "10s"
 map = "10s"
 search = "10s"
 ```
+
+### Stored answers
+
+When you compare two commits with `change`, Rift saves file and symbol changes
+and warnings beside the index in `.rift/cache` under the Git common directory by default.
+Ask for the same commits in the same order to reuse the result, even after a restart.
+Rift checks submodules on each request.
+
+All worktrees of the repository share the file and its size limit. Rift removes
+the oldest answers first when the file reaches the limit. Run `rift index prune` to clear it.
+
+| Command with default value | Environment variable | Accepted values |
+| --- | --- | --- |
+| `rift config set server.stored_answers.enabled true` | `RIFT_SERVER_STORED_ANSWERS_ENABLED` | `true` or `false` |
+| `rift config set server.stored_answers.size 512mb` | `RIFT_SERVER_STORED_ANSWERS_SIZE` | `1mb` to `64gb` |
+
+If `change` times out, repeat the comparison. You can join a comparison still in
+progress. If Rift could not save the result, it compares the commits again.
+Rift stops unfinished comparisons when settings change, at shutdown or five minutes
+after the last request for that comparison.
+
+### Server limits
 
 The server shares these defaults across all its worktrees and projects.
 

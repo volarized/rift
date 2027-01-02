@@ -4577,6 +4577,7 @@ dependencies = [
  "ty_vendored",
  "unicode-width",
  "walkdir",
+ "winapi-util",
  "windows-spawn",
  "windows-sys 0.59.0",
 ]

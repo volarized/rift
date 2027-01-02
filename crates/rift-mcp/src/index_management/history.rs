@@ -255,6 +255,7 @@ impl PruneRun {
             if stop.is_cancelled() {
                 return Err(super::prune_stopped());
             }
+            crate::stored_answers::prune(root);
             rift_index::WorkspaceContentCache::prune_checkouts(&repository, action)?;
             self.cleaned
                 .insert(repository.common_directory().to_path_buf());

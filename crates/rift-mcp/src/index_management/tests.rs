@@ -1851,3 +1851,30 @@ fn a_prune_counts_each_history_file_once_across_scopes() -> TestResult {
     assert_eq!(result.bytes_after, after);
     Ok(())
 }
+
+#[test]
+fn stored_answers_share_one_lock_and_prune_across_worktrees() -> TestResult {
+    use crate::stored_answers::Store;
+    use rift_protocol::configuration::StoredAnswers;
+
+    let (directory, root) = linked_worktree_fixture(&["agent-a"])?;
+    let linked = directory.path().join("agent-a");
+    let store = Store::open(&root, StoredAnswers::default()).ok_or("main cache")?;
+    let generation = store.generation;
+    assert!(Store::open(&linked, StoredAnswers::default()).is_none());
+    drop(store);
+    let shared = root.join(".git/.rift/cache");
+    fs::write(&shared, "old answers")?;
+    for tree in [&root, &linked] {
+        fs::create_dir_all(tree.join(".rift"))?;
+        fs::write(tree.join(".rift/cache"), "kept")?;
+    }
+    prune(&linked, &|_, _| {})?;
+    assert!(!shared.try_exists()?);
+    let store = Store::open(&root, StoredAnswers::default()).ok_or("pruned cache")?;
+    assert_ne!(generation, store.generation);
+    for tree in [&root, &linked] {
+        assert_eq!(fs::read_to_string(tree.join(".rift/cache"))?, "kept");
+    }
+    Ok(())
+}

@@ -42,6 +42,21 @@ pub struct PruneStatus {
     /// The failure of a job that ended without its result.
     pub failure: Option<IndexJobFailure>,
 }
+
+impl PruneStatus {
+    fn running(id: u64, target: Option<PathBuf>) -> Self {
+        Self {
+            id,
+            state: IndexJobState::Running,
+            result: None,
+            progress: None,
+            skipped: None,
+            target,
+            failure: None,
+        }
+    }
+}
+
 impl JobStatus for PruneStatus {
     fn id(&self) -> u64 {
         self.id
@@ -71,6 +86,16 @@ pub(crate) struct PruneJob {
 }
 
 impl PruneJob {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            status: Arc::new(Mutex::new(PruneStatus::running(1, None))),
+            run: PruneRun::default(),
+            target: None,
+            log_root: PathBuf::new(),
+        }
+    }
+
     /// A profile can use the main worktree's writer without opening a second workspace.
     pub(crate) fn target(&mut self, root: &std::path::Path) -> Result<PathBuf, RiftError> {
         root.clone_into(&mut self.log_root);
@@ -188,15 +213,9 @@ pub(crate) async fn start_repository(
 
 fn start_selected(prunes: ServedPrunes, selection: Selection) -> Response {
     use axum::response::IntoResponse as _;
-    let started = prunes.jobs.start(|id| PruneStatus {
-        progress: None,
-        skipped: None,
-        target: selection.target.clone(),
-        id,
-        state: IndexJobState::Running,
-        result: None,
-        failure: None,
-    });
+    let started = prunes
+        .jobs
+        .start(|id| PruneStatus::running(id, selection.target.clone()));
     let first = match started {
         Err(running) if running.target != selection.target => {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();

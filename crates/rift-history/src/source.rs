@@ -605,7 +605,7 @@ impl GitSourceSelection {
     ) -> Result<(Vec<TreeFile>, RecordedSubmodules), RiftError> {
         match &self.state {
             SelectedState::Commit(revision, _) => {
-                self.repository.tree_inventory(revision, includes)
+                self.repository.tree_inventory(revision, includes, charge)
             }
             SelectedState::Index(staged) => {
                 self.index_files(&staged.index, includes, false, charge)
@@ -1369,6 +1369,31 @@ mod tests {
         let committed =
             Repository::open(root.path())?.select_source(GitSourceState::Commit(revision), None)?;
         assert!(committed.entry("excluded/file")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_stops_commit_inventory_before_descending() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        fs::write(root.join("file"), "text")?;
+        commit_all(root, "first");
+        crate::fixture::commit_missing_subtree(root, "refs/heads/broken");
+        let repository = Repository::open(root)?;
+        let state = GitSourceState::Commit(repository.resolve("broken")?);
+        let selection = repository.select_source(state, None)?;
+        let started = std::cell::Cell::new(false);
+        let result = selection.inventory_with(&|_| true, &|_| {
+            if started.replace(true) {
+                return errors::server::read_cancelled().fail();
+            }
+            Ok(())
+        });
+        assert_eq!(
+            result.expect_err("the missing tree is never opened").slug(),
+            errors::server::read_cancelled::SLUG
+        );
         Ok(())
     }
 

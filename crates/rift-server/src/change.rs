@@ -206,18 +206,52 @@ impl SelectedSide {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, RiftError> {
         selector.source("selection")?;
-        let captured = |root: &Path| reads.configuration(root);
+        let mut captured = |root: &Path| {
+            reads
+                .configuration(root)
+                .map_or_else(|| crate::load_configuration(root), Ok)
+        };
         let (root, configuration) =
-            crate::configuration::captured_source_root(root, selector, &captured)?;
+            crate::configuration::captured_source_root(root, selector, &mut captured)?;
+        Self::configured(
+            root,
+            &configuration,
+            selector,
+            reads,
+            limits,
+            None,
+            cancelled,
+        )
+    }
+
+    fn visibility(
+        root: &Path,
+        configuration: &WorkspaceConfiguration,
+        selector: &LocalState,
+    ) -> Result<SourceVisibility, RiftError> {
         let mut visibility = SourceVisibility::from(&configuration.source);
         if let Some(child) = &selector.submodule {
             // The patterns name paths of the workspace, inside its submodules too. One they
             // leave out is refused before anything of it is read.
-            rift_index::RevisionPaths::build(&root, &visibility)?.below(child)?;
-            visibility = visibility.with_pattern_root(root.clone());
+            rift_index::RevisionPaths::build(root, &visibility)?.below(child)?;
+            visibility = visibility.with_pattern_root(root.to_owned());
         }
-        let inclusion = TextFileInclusion::from(&configuration);
-        let languages = LanguageFileSelections::from(&configuration);
+        Ok(visibility)
+    }
+
+    fn configured(
+        root: PathBuf,
+        configuration: &WorkspaceConfiguration,
+        selector: &LocalState,
+        reads: ComparedReads<'_>,
+        limits: WorkspaceIndexLimits,
+        recorded: Option<rift_history::RecordedSubmodules>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, RiftError> {
+        go_on(cancelled)?;
+        let visibility = Self::visibility(&root, configuration, selector)?;
+        let inclusion = TextFileInclusion::from(configuration);
+        let languages = LanguageFileSelections::from(configuration);
         let repository = Repository::open(&root)?;
         let in_main_checkout =
             repository.main_worktree_root().as_deref() == Some(repository.worktree_root());
@@ -254,7 +288,11 @@ impl SelectedSide {
         let mut snapshot = None;
         let mut submodules;
         let mut inside = BTreeMap::new();
-        let policy = if let Some(selected) = &selected {
+        let policy = if let Some(links) = recorded {
+            // A completed comparison needs only the changed gitlinks to check visibility.
+            submodules = links;
+            None
+        } else if let Some(selected) = &selected {
             let (listed, recorded) = selected
                 .inventory_with(&|path| visible.includes(path), &|bytes| {
                     reads.charge_listing(bytes, cancelled)
@@ -1509,9 +1547,22 @@ impl<'a> Comparison<'a> {
         limits: WorkspaceIndexLimits,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
+        go_on(cancelled)?;
+        let before = SelectedSide::resolve(root, &selection.from, reads, limits, cancelled)?;
+        go_on(cancelled)?;
+        let after = SelectedSide::resolve(root, &selection.to, reads, limits, cancelled)?;
+        Self::compare([before, after], reads, limits, cancelled)
+    }
+
+    fn compare(
+        [mut before, mut after]: [SelectedSide; 2],
+        reads: ComparedReads<'a>,
+        limits: WorkspaceIndexLimits,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        go_on(cancelled)?;
         let current = reads.current;
-        let mut before = SelectedSide::resolve(root, &selection.from, reads, limits, cancelled)?;
-        let mut after = SelectedSide::resolve(root, &selection.to, reads, limits, cancelled)?;
+        let same_profile = before.selector.profile == after.selector.profile;
         let same_repository = before.repository == after.repository;
         let mut paths = before
             .identities
@@ -1523,7 +1574,7 @@ impl<'a> Comparison<'a> {
             })
             .cloned()
             .collect::<std::collections::BTreeSet<_>>();
-        if selection.from.profile != selection.to.profile {
+        if !same_profile {
             paths.extend(
                 before
                     .identities
@@ -1578,7 +1629,7 @@ impl<'a> Comparison<'a> {
                     .retain(|path| !right_kept.contains(path) && !is_left_out(path, &after));
                 warn_ignored(&omitted.ignored);
                 warn_sparse(&omitted.sparse);
-                if same_repository && selection.from.profile == selection.to.profile {
+                if same_repository && same_profile {
                     left.leave_out_shared(&mut right);
                 }
                 break Ok(Self {
@@ -1612,6 +1663,53 @@ impl<'a> Comparison<'a> {
             ));
         }
         Ok(warnings)
+    }
+
+    /// All changes before the live submodule checks and pagination.
+    fn answer(
+        &self,
+        bytes_max: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<CommitComparison, RiftError> {
+        let (rows, names) = self.changes(cancelled)?;
+        let complete = rows.settle(Some(&names));
+        let declarations = rows.changes.iter().filter_map(|change| {
+            let place = rows.shown(change)?.place();
+            Some((place, rows.wire(change)?))
+        });
+
+        let files = files::changed(self, (&rows, &names), bytes_max, cancelled)?;
+        let mut warnings = self.warnings()?;
+        let files = files
+            .iter()
+            .map(|(path, change)| ((path, 0), change.clone()));
+        let names = names
+            .iter()
+            .filter_map(|change| Some((change.place()?, change.wire()?)));
+        let changes = files.chain(declarations).chain(names).collect::<Vec<_>>();
+        // A changed TOML table may cover the whole edit. Its path still
+        // needs a warning even when it replaces the separate file entry.
+        let manifests = [&self.before, &self.after]
+            .into_iter()
+            .flat_map(|side| side.index.index().rust_manifest_errors())
+            .filter(|(path, _)| changes.iter().any(|((changed, _), _)| changed == path))
+            .collect::<std::collections::BTreeSet<_>>();
+        warnings.extend(manifests.into_iter().map(|(path, line)| {
+            rift_protocol::read::ReadWarning::ManifestSyntax {
+                path: path.as_str().to_owned(),
+                line: line as u64,
+            }
+        }));
+        // The entry of a file comes before those of its symbols.
+        let mut changes = in_file_order(changes);
+        changes.extend(self.unreadable.changes(self, &rows)?);
+        go_on(cancelled)?;
+        Ok(CommitComparison {
+            changes,
+            warnings,
+            complete,
+            submodules: Default::default(),
+        })
     }
 
     /// The declarations that differ, and the re-exported names that do.
@@ -1815,6 +1913,22 @@ pub(crate) fn committed_changes(
     ))
 }
 
+fn change_warnings(
+    mut warnings: Vec<rift_protocol::read::ReadWarning>,
+) -> Vec<rift_protocol::read::ReadWarning> {
+    use rift_protocol::read::ReadWarning;
+    warnings.retain(|warning| {
+        matches!(
+            warning,
+            ReadWarning::SourceChanging { .. } | ReadWarning::ManifestSyntax { .. }
+        )
+    });
+    warnings
+}
+
+mod commits;
+pub use commits::{CommitComparison, CommitPage, CommitPair};
+
 /// Compares independently selected local states using stored contribution bindings.
 ///
 /// `cancelled` is asked while a side is read and before the two are compared.
@@ -1836,47 +1950,11 @@ pub fn local_change(
             .unwrap_or(rift_protocol::read::MAX_RESULTS_DEFAULT),
     )?;
     let compared = Comparison::open(root, params, reads, limits, cancelled)?;
-    let (rows, names) = compared.changes(cancelled)?;
-    rows.settle(Some(&names));
-    let declarations = rows.changes.iter().filter_map(|change| {
-        let place = rows.shown(change)?.place();
-        Some((place, rows.wire(change)?))
-    });
-    let bytes_max = limits.file_bytes_max();
-    let files = files::changed(&compared, (&rows, &names), bytes_max, cancelled)?;
-    let mut warnings = compared
-        .warnings()?
-        .into_iter()
-        .filter(|warning| {
-            matches!(
-                warning,
-                rift_protocol::read::ReadWarning::SourceChanging { .. }
-            )
-        })
-        .collect::<Vec<_>>();
-    let files = files
-        .iter()
-        .map(|(path, change)| ((path, 0), change.clone()));
-    let names = names
-        .iter()
-        .filter_map(|change| Some((change.place()?, change.wire()?)));
-    let changes = files.chain(declarations).chain(names).collect::<Vec<_>>();
-    // A changed TOML table may cover the whole edit. Its path still
-    // needs a warning even when it replaces the separate file entry.
-    let manifests = [&compared.before, &compared.after]
-        .into_iter()
-        .flat_map(|side| side.index.index().rust_manifest_errors())
-        .filter(|(path, _)| changes.iter().any(|((changed, _), _)| changed == path))
-        .collect::<std::collections::BTreeSet<_>>();
-    warnings.extend(manifests.into_iter().map(|(path, line)| {
-        rift_protocol::read::ReadWarning::ManifestSyntax {
-            path: path.as_str().to_owned(),
-            line: line as u64,
-        }
-    }));
-    // The entry of a file comes before those of its symbols.
-    let mut changes = in_file_order(changes);
-    changes.extend(compared.unreadable.changes(&compared, &rows)?);
+    let CommitComparison {
+        mut changes,
+        warnings,
+        ..
+    } = compared.answer(limits.file_bytes_max(), cancelled)?;
     changes.extend(submodules::compare(
         &compared.states,
         &compared.unreadable,
@@ -1886,7 +1964,7 @@ pub fn local_change(
     )?);
     let (changes, pagination) = page(changes, params.page, limit);
     Ok(ChangeResult {
-        warnings,
+        warnings: change_warnings(warnings),
         from: None,
         to: None,
         changes,
@@ -1952,6 +2030,7 @@ pub fn search_change(
                 .is_none_or(|matcher| matcher.includes(&root.join(&path.0)))
         })
     });
+    go_on(cancelled)?;
     let (results, pagination) = page(results, params.page, limit);
     Ok(SearchResult {
         text_revisions: Vec::new(),

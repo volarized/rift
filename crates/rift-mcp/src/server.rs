@@ -1,5 +1,6 @@
 pub(crate) mod candidates;
 mod commit_reads;
+pub(crate) mod comparisons;
 pub(crate) mod maintenance;
 mod request_plan;
 mod source;
@@ -3143,9 +3144,7 @@ impl RiftMcp {
         self.compared_checkouts(change, deadline).await
     }
 
-    /// A comparison of two commits can finish after the caller's time ends.
-    /// The client can cancel it while waiting. The request token itself also
-    /// fires when the response is sent, so the worker uses a separate token.
+    /// Only this caller can use the result. Stop when its request ends or the server stops.
     async fn run_comparison<T: Send + 'static>(
         &self,
         operation: &'static str,
@@ -3157,19 +3156,10 @@ impl RiftMcp {
         + Send
         + 'static,
     ) -> Result<T, RiftError> {
-        let commits = selection.from.revision.is_some() && selection.to.revision.is_some();
-        let work = move |ended: &CancellationToken| compare(&selection, ended);
-        if !commits {
-            return self.lanes.read.run_while_awaited(operation, work).await;
-        }
-        let ended = self.validation.cancellation.child_token();
         tokio::select! {
             biased;
-            () = crate::blocking::request_ended() => {
-                ended.cancel();
-                errors::server::read_cancelled().fail()
-            }
-            result = self.lanes.read.run_with_cancellation(operation, ended.clone(), work) => result,
+            () = self.validation.cancellation.cancelled() => errors::server::read_cancelled().fail(),
+            result = self.lanes.read.run_while_awaited(operation, move |ended| compare(&selection, ended)) => result,
         }
     }
 
@@ -3179,7 +3169,7 @@ impl RiftMcp {
         params: rift_protocol::change::ChangeSelection,
     ) -> Result<rift_protocol::change::ChangeResult, ToolFailure> {
         let deadline = self.request_deadline().await;
-        let awaited = self.await_compared_commit(&params).await;
+        let mut awaited = self.await_compared_commit(&params).await;
         let others = self.compared_checkouts(&params, deadline).await?;
         let resolved = self
             .published_for_revisions(wire::ErrorPhase::Read, deadline, StoreRead::Unread)
@@ -3204,6 +3194,20 @@ impl RiftMcp {
             configuration,
         };
         let limits = current.reads.workspace_limits();
+        if params.from.revision.is_some()
+            && params.to.revision.is_some()
+            && let Some(answer) = Box::pin(self.commit_answer(
+                root.clone(),
+                params.clone(),
+                current.clone(),
+                &mut awaited,
+                deadline.asked(),
+            ))
+            .await
+            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?
+        {
+            return Ok(answer);
+        }
         let comparing = match &awaited {
             Some(_) => {
                 let comparing = current.reads.comparing();
@@ -10181,7 +10185,202 @@ done
     }
 
     #[tokio::test]
-    async fn a_comparison_of_two_commits_can_finish_after_the_refusal() -> TestResult {
+    async fn stored_answers_shutdown_joins_two_workers_and_drops_the_queued_request() -> TestResult
+    {
+        let directory = tempfile::tempdir()?;
+        super::hermetic_workspace(directory.path(), "")?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        let (entered, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let launch = |id: u8| {
+            let entered = entered.clone();
+            Box::pin(server.comparison(Arc::from([id]), move |token| async move {
+                entered.send(id).expect("waiting");
+                token.cancelled().await;
+                tokio::task::yield_now().await;
+                entered.send(id + 10).expect("waiting");
+                errors::server::read_cancelled().fail()
+            }))
+        };
+        for id in 1..=2 {
+            let mut worker = launch(id);
+            tokio::select! { _ = &mut worker => panic!("worker ended early"), event=events.recv()=>assert_eq!(event,Some(id)) }
+        }
+        let mut third = launch(3);
+        tokio::select! { biased; _ = &mut third => panic!("worker ended early"), ()=tokio::task::yield_now()=>{} }
+        drop(third);
+        server
+            .index_supervisor()
+            .shutdown(tokio::time::Instant::now() + Duration::from_secs(30))
+            .await?;
+        let mut ended = [events.try_recv()?, events.try_recv()?];
+        ended.sort_unstable();
+        assert_eq!(ended, [11, 12]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stored_answers_waiters_cancel_independently() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        super::hermetic_workspace(directory.path(), "")?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        let key = Arc::<[u8]>::from(&b"pair"[..]);
+        let ended = tokio_util::sync::CancellationToken::new();
+        let (start, mut running) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let first = server.comparison(Arc::clone(&key), move |token| async move {
+            start.send(token).expect("waiting");
+            wait.await.expect("release");
+            Ok(rift_server::CommitComparison::default())
+        });
+        let mut first = Box::pin(crate::blocking::answering(ended.clone(), first));
+        let token = tokio::select! { _ = &mut first => panic!("worker ended early"), worker=&mut running=>worker? };
+        let mut other = Box::pin(server.comparison(key, |_| async { panic!("one job per key") }));
+        tokio::select! { biased; _ = &mut other => panic!("worker ended early"), ()=tokio::task::yield_now()=>{} }
+        ended.cancel();
+        assert!(first.await.is_err());
+        assert!(!token.is_cancelled());
+        release.send(()).expect("worker alive");
+        other.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stored_answers_stop_when_the_last_waiter_cancels() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        super::hermetic_workspace(directory.path(), "")?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        let ended = tokio_util::sync::CancellationToken::new();
+        let (start, mut running) = tokio::sync::oneshot::channel();
+        let work = server.comparison(Arc::from([1]), move |token| async move {
+            start.send(token.clone()).expect("waiting");
+            token.cancelled().await;
+            errors::server::read_cancelled().fail()
+        });
+        let mut answer = Box::pin(crate::blocking::answering(ended.clone(), work));
+        let token = tokio::select! {
+            worker = &mut running => worker?,
+            _ = &mut answer => panic!("worker ended early"),
+        };
+        ended.cancel();
+        assert!(answer.await.is_err());
+        assert!(token.is_cancelled());
+        server.validation.comparisons.close();
+        server.validation.comparisons.wait().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stored_answers_retry_starts_fresh_while_a_cancelled_job_exits() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        super::hermetic_workspace(directory.path(), "")?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        let key = Arc::<[u8]>::from(&b"pair"[..]);
+        let ended = tokio_util::sync::CancellationToken::new();
+        let (start, mut running) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let first = server.comparison(Arc::clone(&key), move |token| async move {
+            start.send(token).expect("waiting");
+            wait.await.expect("release");
+            errors::server::read_cancelled().fail()
+        });
+        let mut first = Box::pin(crate::blocking::answering(ended.clone(), first));
+        let token = tokio::select! {
+            worker = &mut running => worker?,
+            _ = &mut first => panic!("worker ended early"),
+        };
+        ended.cancel();
+        assert!(first.await.is_err());
+        assert!(token.is_cancelled());
+
+        let mut retry = Box::pin(server.comparison(key, |token| async move {
+            assert!(!token.is_cancelled());
+            Ok(rift_server::CommitComparison::default())
+        }));
+        // Register the retry while the cancelled worker still holds its place.
+        assert!(futures_util::poll!(retry.as_mut()).is_pending());
+        release.send(()).expect("worker alive");
+        retry.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stored_answers_expire_five_minutes_after_the_last_waiter() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        super::hermetic_workspace(directory.path(), "")?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        let key = Arc::<[u8]>::from(&b"pair"[..]);
+        let (started, mut running) = tokio::sync::oneshot::channel();
+        tokio::time::pause();
+        let mut answer = Box::pin(
+            server.comparison(Arc::clone(&key), move |token| async move {
+                started.send(token.clone()).expect("waiting for worker");
+                token.cancelled().await;
+                errors::server::read_cancelled().fail()
+            }),
+        );
+        let token = tokio::select! {
+            worker = &mut running => worker?,
+            _ = &mut answer => panic!("worker ended early"),
+        };
+        drop(answer);
+        tokio::time::advance(Duration::from_secs(240)).await;
+        let mut retry = Box::pin(server.comparison(key, |_| async { panic!("already running") }));
+        tokio::select! {
+            biased;
+            _ = &mut retry => panic!("worker ended early"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(retry);
+        tokio::time::advance(Duration::from_secs(299)).await;
+        tokio::task::yield_now().await;
+        assert!(!token.is_cancelled());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), token.cancelled()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stored_answers_retry_recomputes_an_unclaimed_result() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        super::hermetic_workspace(directory.path(), "")?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        let key = Arc::<[u8]>::from(&b"pair"[..]);
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut first = Box::pin(server.comparison(Arc::clone(&key), |_| async move {
+            wait.await.expect("release");
+            Ok(rift_server::CommitComparison {
+                complete: true,
+                ..Default::default()
+            })
+        }));
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("worker ended early"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(first);
+        release.send(()).expect("worker alive");
+        while !server.validation.comparisons.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let retry = server
+            .comparison(key, |_| async { errors::server::read_cancelled().fail() })
+            .await;
+        assert!(
+            retry.is_err(),
+            "a retry must run its own comparison after a miss"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unshared_comparison_of_two_commits_stops_at_the_reply_timeout() -> TestResult {
         let directory = tempfile::tempdir()?;
         super::hermetic_workspace(directory.path(), "[server.timeouts]\nchange = '100ms'\n")?;
         let assembled = unsupervised_server(directory.path()).await?;
@@ -10203,7 +10402,7 @@ done
             server
                 .run_comparison("comparison of commits", selection, move |_, token| {
                     let released = wait.recv_timeout(Duration::from_secs(2)).is_ok();
-                    let _ = report.send(released && !token.is_cancelled());
+                    let _ = report.send(released && token.is_cancelled());
                     Ok(())
                 })
                 .await
@@ -10217,7 +10416,7 @@ done
             refusal.to_string().contains("server.timeouts.change"),
             "{refusal}"
         );
-        client.cancel();
+        assert!(!client.is_cancelled());
         release.send(())?;
         assert!(tokio::time::timeout(Duration::from_secs(1), finished).await??);
         Ok(())
@@ -12515,6 +12714,80 @@ done
             }
             tokio::time::timeout(PREPARATION_MAX * 2, preparing).await???;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stored_answers_keep_waiting_for_a_commit_after_the_reply_timeout() -> TestResult {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tool = "change";
+        let directory = tempfile::tempdir()?;
+        let root = fs::canonicalize(directory.path())?;
+        super::hermetic_workspace(&root, "[server.timeouts]\nchange = '300ms'\n")?;
+        rift_history::fixture::init(&root);
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::commit_all(&root, "beacon");
+        fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
+        rift_history::fixture::commit_all(&root, "lantern");
+        fs::write(root.join("lib.rs"), "pub fn lighthouse() {}\n")?;
+        let assembled = unsupervised_server(&root).await?;
+        let server = &assembled.server;
+        let reads = publish_over_a_new_base(server).await?;
+        let begun = Arc::new(tokio::sync::Notify::new());
+        let begins = Arc::clone(&begun);
+        let held = Arc::clone(&reads);
+        let release = Arc::new(AtomicBool::new(false));
+        let released = Arc::clone(&release);
+        let preparing = tokio::task::spawn_blocking(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            held.prepare_commit(&|| {
+                begins.notify_one();
+                while !released.load(Ordering::Acquire) {
+                    if std::time::Instant::now() > until {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                false
+            })
+        });
+        tokio::time::timeout(Duration::from_secs(10), begun.notified()).await?;
+        let start = tokio::time::Instant::now();
+        let request =
+            serde_json::from_value(json!({"from":"revision=HEAD~1","to":"revision=HEAD"}))?;
+        let refusal = server
+            .timed_request(start, tool, Box::pin(server.change(Parameters(request))))
+            .await
+            .map(drop)
+            .expect_err("late change");
+        let waiting = reads.is_comparison_waiting();
+        release.store(true, Ordering::Release);
+        preparing.await??;
+        assert!(
+            refusal
+                .to_string()
+                .contains(&format!("server.timeouts.{tool}")),
+            "{refusal}"
+        );
+        assert!(
+            waiting,
+            "{tool} stopped waiting for the commit at the reply timeout"
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while reads.is_comparison_waiting() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let db = rusqlite::Connection::open_with_flags(
+            root.join(".git/.rift/cache"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM answers", [], |row| row
+                .get::<_, i64>(0))?,
+            1
+        );
         Ok(())
     }
 

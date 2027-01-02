@@ -1361,6 +1361,7 @@ pub(crate) struct IndexValidation {
     /// after the supervisor so that a probe it runs is killed before the server stops.
     dependency_context_task: SyncMutex<Option<JoinHandle<()>>>,
     map_task: SyncMutex<Option<JoinHandle<()>>>,
+    pub(crate) comparisons: tokio_util::task::TaskTracker,
     /// The payload of the panic that ended the index supervisor, when one did.
     pub(crate) supervisor_panic: OnceLock<String>,
     /// The engine hold each publication hands its changed files to, set once the server
@@ -1845,6 +1846,7 @@ impl IndexValidation {
                 dependency_context_read: Arc::default(),
                 dependency_context_task: SyncMutex::new(None),
                 map_task: SyncMutex::new(None),
+                comparisons: tokio_util::task::TaskTracker::new(),
                 supervisor_panic: OnceLock::new(),
                 invalidations,
                 changed: Arc::new(Notify::new()),
@@ -2953,6 +2955,13 @@ impl IndexSupervisor {
             {
                 outcome = SupervisorJoin::Aborted;
             }
+        }
+        self.validation.comparisons.close();
+        if tokio::time::timeout_at(deadline, self.validation.comparisons.wait())
+            .await
+            .is_err()
+        {
+            outcome = SupervisorJoin::Aborted;
         }
         Ok(outcome)
     }

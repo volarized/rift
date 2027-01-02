@@ -981,6 +981,7 @@ pub(crate) struct WorkerLanes {
     /// The graph queries that may run at once, beside the read permits: one fewer than those,
     /// and one at least.
     graph_queries: Arc<Semaphore>,
+    pub(crate) comparisons: Arc<crate::server::comparisons::Comparisons>,
     pub(crate) content_cache: rift_index::WorkspaceContentCache,
     /// Keeps the read and collection permit counts reported while a clone of the lanes lives.
     _permit_readings: Option<Arc<rift_tracing::ObservationGuard>>,
@@ -1058,6 +1059,7 @@ impl WorkerLanes {
             collection,
             validation,
             gate,
+            comparisons: Arc::default(),
             graph_queries: Arc::new(Semaphore::new(workers.saturating_sub(1).max(1))),
             content_cache,
         })
@@ -1160,6 +1162,35 @@ impl WorkerLanes {
             () = request_ended() => errors::server::read_cancelled().fail(),
             answer = answer => answer,
         }
+    }
+
+    /// Keep a normal read reservation until every waiting caller has its page.
+    pub(crate) async fn comparison_memory(
+        &self,
+        token: &CancellationToken,
+    ) -> Result<crate::memory::Reservation, RiftError> {
+        self.read
+            .reserve("commit comparison", Read::LARGE, token)
+            .await
+    }
+
+    pub(crate) async fn comparison_step<T: Send + 'static>(
+        &self,
+        cancellation: CancellationToken,
+        work: impl FnOnce(&CancellationToken) -> Result<T, RiftError> + Send + 'static,
+    ) -> Result<T, RiftError> {
+        let operation = "commit comparison";
+        let permit = self.read.readmitted(operation, &cancellation).await?;
+        let reading = self.gate.reading();
+        self.read
+            .run_guarded(
+                (permit, reading),
+                operation,
+                Execution::Compute,
+                cancellation,
+                move |token, _| work(token),
+            )
+            .await
     }
 
     /// Creates isolated lanes for deterministic capacity tests.
