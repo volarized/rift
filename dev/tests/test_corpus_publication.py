@@ -5,17 +5,26 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from rift_dev.check_corpus import await_lexical_settled, await_startup_publication
+from rift_dev.check_corpus import Corpus, await_startup_publication
+from rift_dev.corpus_cache import pins
 from rift_dev.rift_test_client import Server
+
+PUBLISHED = (
+    "2026-01-01 00:00:00.000Z INFO  publish   component=index "
+    "operation=index.publish trigger=startup  index snapshot published\n"
+)
+
+
+def stop_corpus(*, coverage: bool) -> Corpus:
+    with patch.dict(os.environ, RIFT_CORPUS_COVERAGE_ONLY="1" if coverage else "0"):
+        os.environ.pop("RIFT_CORPUS_BINARY", None)
+        return Corpus(pins()["bun"], Path("rift"), Path("report.json"), "stop")
 
 
 class CorpusBuildTests(unittest.TestCase):
     def test_release_and_coverage_share_the_case_deadline_and_checks(self) -> None:
-        from rift_dev.check_corpus import Corpus
-        from rift_dev.corpus_cache import pins
-
         pin = pins()["bun"]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -31,11 +40,14 @@ class CorpusBuildTests(unittest.TestCase):
                 settings = tomllib.loads(config.read_text())["server"]
                 self.assertEqual(settings, {"timeouts": {"index": "30s"}})
                 self.assertEqual(timed.preparation_seconds, 120)
+                self.assertEqual(timed.server(root / "workspace").startup_seconds, 180)
             with patch.dict(os.environ, RIFT_CORPUS_COVERAGE_ONLY="1"):
                 covered = Corpus(pin, archive, report, "stop")
                 self.assertEqual(covered.binary, archive.resolve())
                 self.assertEqual(covered.work_seconds(), timed.work_seconds())
                 self.assertEqual(covered.preparation_seconds, timed.work_seconds())
+                server = covered.server(root / "workspace")
+                self.assertEqual(server.startup_seconds, covered.work_seconds())
                 covered.configure(root=root)
                 settings = tomllib.loads(config.read_text())["server"]
                 budget = f"{int(timed.work_seconds())}s"
@@ -50,25 +62,55 @@ class CorpusBuildTests(unittest.TestCase):
 
 
 class CorpusPublicationTests(unittest.IsolatedAsyncioTestCase):
+    async def startup(
+        self, *, coverage: bool, first_request: float, search_rows: float
+    ) -> None:
+        corpus = stop_corpus(coverage=coverage)
+        server = MagicMock(spec=Server)
+        server.read_log.return_value = PUBLISHED
+        server.output_cut.return_value = False
+        client = server.connect.return_value.__aenter__.return_value
+
+        def search(_name: str, _request: object) -> None:
+            clock.monotonic.return_value += first_request
+
+        def settle(_seconds: float) -> None:
+            clock.monotonic.return_value += search_rows
+            server.read_log.return_value += "lexical commit settled\n"
+
+        client.call = AsyncMock(side_effect=search)
+        with (
+            patch("rift_dev.rift_test_client.time") as clock,
+            patch("rift_dev.check_corpus.asyncio.sleep", side_effect=settle) as wait,
+        ):
+            clock.monotonic.return_value = 0.0
+            await await_startup_publication(
+                server, client, seconds=corpus.preparation_seconds, searchable=True
+            )
+        client.call.assert_awaited_once_with("search", {"query": "ASK {}"})
+        wait.assert_awaited_once()
+
+    async def test_coverage_keeps_its_time_for_the_first_request(self) -> None:
+        await self.startup(coverage=True, first_request=188, search_rows=1)
+
+    async def test_coverage_keeps_its_time_for_the_search_rows(self) -> None:
+        await self.startup(coverage=True, first_request=1, search_rows=188)
+
+    async def test_release_shares_120_seconds_across_the_start(self) -> None:
+        await self.startup(coverage=False, first_request=80, search_rows=40)
+        with self.assertRaises(TimeoutError):
+            await self.startup(coverage=False, first_request=80, search_rows=40.01)
+
     async def test_idle_stop_search_runs_after_the_first_lexical_commit(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock
-
-        from rift_dev.check_corpus import Corpus
-        from rift_dev.corpus_cache import pins
-
-        corpus = Corpus(pins()["bun"], Path("rift"), Path("report.json"), "stop")
+        corpus = stop_corpus(coverage=True)
         server = MagicMock(spec=Server)
         server.__enter__.return_value = server
         client = server.connect.return_value.__aenter__.return_value
-        published = (
-            "2026-01-01 00:00:00.000Z INFO  publish   component=index "
-            "operation=index.publish trigger=startup  index snapshot published\n"
-        )
-        server.read_log.return_value = published
+        server.read_log.return_value = PUBLISHED
         server.output_cut.return_value = False
 
         def settle(_seconds: float) -> None:
-            server.read_log.return_value = published + "lexical commit settled\n"
+            server.read_log.return_value = PUBLISHED + "lexical commit settled\n"
 
         def search(name: str, _request: object) -> None:
             self.assertEqual(name, "search")
@@ -84,6 +126,7 @@ class CorpusPublicationTests(unittest.IsolatedAsyncioTestCase):
             patch("rift_dev.check_corpus.asyncio.sleep", side_effect=settle),
         ):
             await corpus.stop_states()
+        server.connect.assert_called_once_with(corpus.work_seconds())
         client.call.assert_awaited_once()
         stop.assert_called_once_with(server)
 
@@ -97,10 +140,7 @@ class CorpusPublicationTests(unittest.IsolatedAsyncioTestCase):
             )
             server = Server(root / "rift", root / "workspace", log)
             records = (
-                (
-                    "2026-01-01 00:00:00.000Z INFO  publish   component=index "
-                    "operation=index.publish trigger=startup  index snapshot published\n"
-                ),
+                PUBLISHED,
                 (
                     "2026-01-01 00:00:01.000Z INFO  write   component=search "
                     "operation=search.commit outcome=ok  lexical commit settled\n"
@@ -114,14 +154,11 @@ class CorpusPublicationTests(unittest.IsolatedAsyncioTestCase):
                     side_effect=AssertionError("publication already recorded"),
                 ),
             ):
-                await await_startup_publication(server)
-                await await_lexical_settled(server)
+                await await_startup_publication(server, seconds=1, searchable=True)
 
     async def test_map_logs_cannot_evict_this_servers_dependency_context(self) -> None:
         from unittest.mock import Mock
 
-        from rift_dev.check_corpus import Corpus
-        from rift_dev.corpus_cache import pins
         from rift_dev.trace import PID_KEY, Collector, LogEntry, LogStore
 
         collector = Collector(logs=LogStore(logs_max=1))

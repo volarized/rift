@@ -288,7 +288,7 @@ def sample_path_request(path: str, query: str = "test") -> JsonObject:
 
 
 async def read_sample_paths(
-    client: Client, paths: Sequence[str]
+    client: Client, paths: Sequence[str], *, seconds: float
 ) -> list[list[JsonObject]]:
     """Read each exact path under the original preparation deadline.
 
@@ -298,7 +298,7 @@ async def read_sample_paths(
     ...     failure = ToolFailure("search", "", "limit_exceeded", "", "never", identity="rift.search.query_deadline_exceeded")
     ...     with patch(__name__ + "._read_sample_query", new_callable=AsyncMock) as query:
     ...         query.side_effect = [failure, [[{"path": "a.ts"}]], [[{"path": "b.ts"}]]]
-    ...         grouped = await read_sample_paths(cast(Client, object()), ["a.ts", "b.ts"])
+    ...         grouped = await read_sample_paths(cast(Client, object()), ["a.ts", "b.ts"], seconds=1)
     ...         return grouped, [call.args[1] for call in query.await_args_list]
     >>> asyncio.run(split_sample())
     ([[{'path': 'a.ts'}], [{'path': 'b.ts'}]], [['a.ts', 'b.ts'], ['a.ts'], ['b.ts']])
@@ -306,7 +306,7 @@ async def read_sample_paths(
 
     async def read(paths: Sequence[str]) -> list[list[JsonObject]]:
         try:
-            return await _read_sample_query(client, paths)
+            return await _read_sample_query(client, paths, seconds=seconds)
         except ToolFailure as failure:
             if (
                 len(paths) == 1
@@ -316,12 +316,12 @@ async def read_sample_paths(
         middle = len(paths) // 2
         return await read(paths[:middle]) + await read(paths[middle:])
 
-    async with gate_deadline("sample paths", LOCAL_PREPARATION_SECONDS):
+    async with gate_deadline("sample paths", seconds):
         return await read(paths)
 
 
 async def _read_sample_query(
-    client: Client, paths: Sequence[str]
+    client: Client, paths: Sequence[str], *, seconds: float
 ) -> list[list[JsonObject]]:
     """Read independently ranked exact paths through one retained graph query."""
     requests = [sample_path_request(path) for path in paths]
@@ -331,7 +331,7 @@ async def _read_sample_query(
         if multiple
         else retrieval_request(requests[0], SAMPLE_COLUMNS)
     )
-    answer = await settled_local(client, "search", request)
+    answer = await settled_local(client, "search", request, seconds=seconds)
     warnings(answer)
     rows = bindings(answer)
     count = number(answer.get("pages"), "sample page count")
@@ -467,7 +467,7 @@ class Corpus:
             self.binary,
             root or self.root,
             self.report.parent / f"{self.report.stem}.server-{self.sequence}.log",
-            startup_seconds=180.0,
+            startup_seconds=self.preparation_seconds if self.coverage_only else 180.0,
             env={
                 # Keep the synchronous rebuild and history starts visible on bounded
                 # stderr. The log store and telemetry keep the full capture above.
@@ -774,6 +774,7 @@ class Corpus:
                 client,
                 "search",
                 retrieval_request(sample_path_request(path, query), SAMPLE_COLUMNS),
+                seconds=self.preparation_seconds,
             )
             warnings(answer)
             found = bindings(answer)
@@ -893,7 +894,9 @@ class Corpus:
         ) -> list[list[JsonObject]]:
             paths = [path for paths, _ in batch for _, path in paths]
             if grouped and len(paths) > 1:
-                return await read_sample_paths(client, paths)
+                return await read_sample_paths(
+                    client, paths, seconds=self.preparation_seconds
+                )
             return [await read(path) for path in paths]
 
         # The original language rounds decide the sample, even when the next query
@@ -933,7 +936,7 @@ class Corpus:
 
     async def baseline(self) -> None:
         with self.server() as server:
-            async with server.connect() as client:
+            async with server.connect(self.preparation_seconds) as client:
                 await await_startup_publication(
                     server, seconds=self.preparation_seconds
                 )
@@ -1400,7 +1403,7 @@ class Corpus:
             }
         )
         with self.server(link) as server:
-            async with server.connect() as client:
+            async with server.connect(self.preparation_seconds) as client:
                 await await_startup_publication(
                     server, client, seconds=self.preparation_seconds
                 )
@@ -1537,13 +1540,15 @@ class Corpus:
             probe.write_text(churn_source(0), encoding="utf-8")
             started_at = datetime.now(UTC)
             with self.server() as server:
-                async with server.connect() as client:
+                async with server.connect(self.preparation_seconds) as client:
                     await await_startup_publication(
                         server, seconds=self.preparation_seconds
                     )
                     # Churn measures steady reads under edits; the first lexical commit
                     # seeds a Git corpus's repository index and settles before it starts.
-                    await await_lexical_settled(server)
+                    await await_lexical_settled(
+                        server, seconds=self.preparation_seconds
+                    )
                     await self.churn(
                         client, server, probe.relative_to(self.root).as_posix()
                     )
@@ -1750,7 +1755,7 @@ class Corpus:
 
     async def symlink_root(self) -> None:
         with self.server(self.linked_root()) as server:
-            async with server.connect() as client:
+            async with server.connect(self.preparation_seconds) as client:
                 await await_startup_publication(
                     server, client, seconds=self.preparation_seconds
                 )
@@ -1762,7 +1767,7 @@ class Corpus:
         self.pin.checkout(root, depth=1)
         self.configure(root=root)
         with self.server(root) as server:
-            async with server.connect() as client:
+            async with server.connect(self.preparation_seconds) as client:
                 await self.class_history(client, server, depth=1)
                 no_failed_builds(await logged(server, "index"))
             self.stop(server)
@@ -1784,6 +1789,7 @@ class Corpus:
                     "max_results": 1000,
                 }
             ),
+            seconds=self.preparation_seconds,
         )
         selected = []
         for hit in bindings(found):
@@ -1862,9 +1868,9 @@ class Corpus:
         self.configure("[source]\nfiles = 20000\n")
         server = self.server()
         try:
-            async with gate_deadline("source.files refusal", 180.0):
+            async with gate_deadline("source.files refusal", server.startup_seconds):
                 server.start()
-                async with server.connect() as client:
+                async with server.connect(self.preparation_seconds) as client:
                     while True:
                         try:
                             answer = await client.call(
@@ -1931,11 +1937,11 @@ class Corpus:
         before = lexical_unit_count(self.root)
         require(before > 20_000, f"expected over 20000 lexical units, found {before}")
         with self.server() as server:
-            async with server.connect() as client:
+            async with server.connect(self.preparation_seconds) as client:
                 await await_startup_publication(
                     server, client, seconds=self.preparation_seconds
                 )
-                await await_lexical_settled(server)
+                await await_lexical_settled(server, seconds=self.preparation_seconds)
                 answer = await client.call(
                     "search",
                     {
@@ -1964,7 +1970,7 @@ class Corpus:
 
     async def stop_states(self) -> None:
         with self.server() as server:
-            async with server.connect() as client:
+            async with server.connect(self.preparation_seconds) as client:
                 # The idle stop needs a successful search. The snapshot and its
                 # search rows share the same startup budget.
                 await await_startup_publication(
@@ -1983,7 +1989,7 @@ class Corpus:
         """Observe filesystem rebuild output without a proxy that restarts a stopped server."""
         with self.server() as server:
             # Close the proxy before the edit so it cannot restart the stopped server.
-            async with server.connect() as client:
+            async with server.connect(self.preparation_seconds) as client:
                 await await_startup_publication(
                     server, client, seconds=self.preparation_seconds
                 )
@@ -2053,17 +2059,23 @@ async def observed_state(
     )
 
 
-async def settled_local(client: Client, name: str, request: JsonObject) -> JsonObject:
+async def settled_local(
+    client: Client,
+    name: str,
+    request: JsonObject,
+    *,
+    seconds: float = LOCAL_PREPARATION_SECONDS,
+) -> JsonObject:
     """Retry typed current-read failures under the caller's existing deadline.
 
-    The wait is bounded by `LOCAL_PREPARATION_SECONDS`. Captured selections use
+    Startup reads use the preparation time of the run. Captured selections use
     `read_settled_local` with its captured selection instead.
     """
     return await read_settled_local(
         client,
         name,
         request,
-        seconds=LOCAL_PREPARATION_SECONDS,
+        seconds=seconds,
         poll_seconds=POLL_SECONDS,
         selection="current",
     )
@@ -2073,13 +2085,15 @@ async def await_startup_publication(
     server: Server,
     restart_client: Client | None = None,
     *,
-    seconds: float = LOCAL_PREPARATION_SECONDS,
+    seconds: float,
     searchable: bool = False,
 ) -> None:
     """A stored workspace starts indexing on its first read."""
     async with gate_deadline(STARTUP_PUBLICATION, seconds):
         if restart_client is not None:
-            await settled_local(restart_client, "search", {"query": "ASK {}"})
+            await settled_local(
+                restart_client, "search", {"query": "ASK {}"}, seconds=seconds
+            )
         while True:
             server.check_running()
             output = server.read_log()
@@ -2096,12 +2110,12 @@ async def await_startup_publication(
                     break
             await asyncio.sleep(POLL_SECONDS)
         if searchable:
-            await await_lexical_settled(server)
+            await await_lexical_settled(server, seconds=seconds)
 
 
-async def await_lexical_settled(server: Server) -> None:
+async def await_lexical_settled(server: Server, *, seconds: float) -> None:
     """Wait for the server's first lexical commit to settle."""
-    async with gate_deadline("lexical settle", LOCAL_PREPARATION_SECONDS):
+    async with gate_deadline("lexical settle", seconds):
         while True:
             server.check_running()
             output = server.read_log()
