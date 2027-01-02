@@ -35,6 +35,31 @@ fn address(selectors: &[(&str, &str)], path: &str) -> SourceAddress {
 }
 
 #[test]
+fn two_files_share_head_until_the_next_read() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    init(root);
+    fs::write(root.join("a"), "one")?;
+    fs::write(root.join("b"), "two")?;
+    commit_all(root, "first");
+    let (policy, cache) = reader(root);
+    let mut files = super::SourceFiles::new(policy);
+    let head = |path| address(&[("revision", "HEAD")], path);
+    let (first, _) = files.read(&head("a"), &cache, &|| false)?;
+    fs::write(root.join("b"), "three")?;
+    commit_all(root, "second");
+    let (second, bytes) = files.read(&head("b"), &cache, &|| false)?;
+    assert_eq!(first.selector("revision"), second.selector("revision"));
+    assert_eq!(bytes.as_slice(), b"two");
+    let mut fresh = super::SourceFiles::new(reader(root).0);
+    assert_eq!(
+        fresh.read(&head("b"), &cache, &|| false)?.1.as_slice(),
+        b"three"
+    );
+    Ok(())
+}
+
+#[test]
 fn saved_index_and_commit_read_distinct_bytes_and_refs_replay_after_movement() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
@@ -1025,10 +1050,7 @@ fn saved_sources_read_the_composed_path_the_index_lists() -> TestResult {
             let source = super::local_source_bytes(&uri, &policy, &cache, &|| false)?;
             assert_eq!(source.bytes(), bytes);
         }
-        assert_eq!(
-            index.files().count(),
-            usize::from(root.join("caf\u{e9}.rs").exists())
-        );
+        assert_eq!(index.files().count(), 1);
     }
     Ok(())
 }

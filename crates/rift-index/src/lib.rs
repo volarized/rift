@@ -28,11 +28,11 @@ mod revision;
 mod workspace;
 pub use workspace::WorkspaceSymbolView;
 
-pub use capture::LastCapture;
+pub use capture::{LastCapture, closed_folder};
 #[cfg(any(test, feature = "fixtures"))]
 pub use capture::{ReadHook, on_capture_read, on_catalog_read};
 pub use change_set::{ChangeSet, FileKey, FileRecord, PathChange, PathChanges, WorkspaceFileKeys};
-pub use content_cache::WorkspaceContentCache;
+pub use content_cache::{WorkspaceContentCache, WorkspaceWorkers, read_turn, with_read_turns};
 pub use database::{
     DatabaseName, DatabasePool, DatabaseReadings, HeldConnection, LAYOUT_OBJECTS,
     WorkspaceDatabase, stale_layout_drops,
@@ -63,16 +63,17 @@ pub use rift_error::RiftError;
 pub use trigram_store::{PatternCandidate, PatternCandidates, TrigramBatch, UnindexedRows};
 pub use workspace::{
     EarlierTree, GraphLayer, IndexedFile, PreparationProgress, ReadableSymbol,
-    SnapshotDocumentation, SymbolMatch, TextSourceFile, TreeCapture, WorkspaceBase, WorkspaceIndex,
-    WorkspaceIndexLimits, WorkspaceIndexPreparation, WorkspaceIndexWarning, WorkspacePathRules,
-    WorkspaceRevision, WorkspaceSourcePolicy, capture_changes, capture_changes_with_languages,
-    capture_changes_with_languages_cancellable, capture_selected_paths_cancellable,
+    SnapshotDocumentation, StoredNames, SymbolMatch, TextSourceFile, TreeCapture, WorkspaceBase,
+    WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexPreparation, WorkspaceIndexWarning,
+    WorkspacePathRules, WorkspaceRevision, WorkspaceSourcePolicy, capture_changes,
+    capture_changes_with_languages, capture_changes_with_languages_cancellable,
+    capture_selected_paths_cancellable,
     capture_visible_file_states_retaining_with_languages_cancellable,
     capture_visible_keys_with_languages_cancellable, composed_below, declaration_identity,
     relative_path, source_line_matches, symbol_matches, text_line_matches, validate_project_owner,
 };
 #[cfg(any(test, feature = "fixtures"))]
-pub use workspace::{advance_capture_clock, objects_assembled};
+pub use workspace::{advance_capture_clock, objects_assembled, symbol_rows_read};
 
 /// Compile-time marker for index-layer ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

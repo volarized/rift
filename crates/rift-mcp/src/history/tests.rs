@@ -205,6 +205,105 @@ fn a_batch_takes_its_first_commit_whatever_it_parsed_and_more_within_both_bounds
 }
 
 #[test]
+fn the_declaration_limit_selects_the_stored_rows_and_history() -> TestResult {
+    let directory = committed_workspace("[server.limits]\nmemory = '512mb'\n")?;
+    let small = ConfigurationState::accept(directory.path());
+    let setting = |bytes| {
+        let mut state = small.clone();
+        let config = state.accepted.as_mut().expect("settings");
+        config.server.limits.memory = rift_protocol::configuration::ByteSize::from_bytes(bytes);
+        state
+    };
+    let same = setting((512 << 20) + 1);
+    let large = setting(1 << 30);
+    let keys = |state: &ConfigurationState| {
+        (
+            crate::validation::derivation_revision(ANALYZER_A, state),
+            store_revision(ANALYZER_A, state),
+        )
+    };
+    let (rows, history) = keys(&small);
+    assert_eq!(keys(&same), (rows.clone(), history.clone()));
+    let (other_rows, other_history) = keys(&large);
+    assert_ne!(rows, other_rows);
+    assert_ne!(history, other_history);
+    Ok(())
+}
+
+#[test]
+fn startup_memory_bounds_the_history_parser() -> TestResult {
+    let directory = committed_workspace("[server.limits]\nmemory = '512mb'\n")?;
+    let root = directory.path();
+    // Punctuation in a comment costs parser space even with just one declaration.
+    let text = format!("//{}\nfunction beacon() {{}}\n", "!".repeat(4_160_000));
+    fs::write(root.join("dense.js"), text)?;
+    commit_all(root, "add a function");
+    for (memory, expected) in [(512 << 20, 0), (1 << 30, 1)] {
+        let mut state = ConfigurationState::accept(root);
+        state
+            .accepted
+            .as_mut()
+            .expect("settings")
+            .server
+            .limits
+            .memory = rift_protocol::configuration::ByteSize::from_bytes(memory);
+        let opened = OpenedStore::open_with_owner(
+            local_workspace(root)?,
+            &state,
+            &state.history_configuration(),
+            ANALYZER_A,
+        )()
+        .ok_or("history")?;
+        let plan = opened.analysis.plan(&HashMap::new())?;
+        let head = opened
+            .analysis
+            .analyze(&plan.pending()[0], &|| false)?
+            .ok_or("head")?;
+        let owners = head
+            .record()
+            .contributions
+            .iter()
+            .filter_map(|row| row.after.as_ref())
+            .count();
+        assert_eq!(owners, expected, "parser ceiling {memory}");
+    }
+    Ok(())
+}
+
+#[test]
+fn background_and_served_history_apply_the_declaration_limit() -> TestResult {
+    use crate::validation::tests::{declaration_configuration, declaration_workspace};
+
+    let directory = declaration_workspace()?;
+    let root = directory.path();
+    for (count, expected) in [(1, 0), (2, 2)] {
+        let configuration = declaration_configuration(root, count);
+        let opened = OpenedStore::open_with_owner(
+            local_workspace(root)?,
+            &configuration,
+            &configuration.history_configuration(),
+            ANALYZER_A,
+        )()
+        .ok_or("history")?;
+        let sync = (opened.open)(None)?;
+        for analysis in [&opened.analysis, &sync] {
+            let plan = analysis.plan(&HashMap::new())?;
+            let head = analysis
+                .analyze(&plan.pending()[0], &|| false)?
+                .ok_or("not stopped")?;
+            let owners = head
+                .record()
+                .contributions
+                .iter()
+                .filter_map(|row| row.after.as_ref())
+                .count();
+            assert_eq!(owners, expected, "limit {count}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn two_analyzers_and_two_strategies_key_distinct_history_scopes() -> TestResult {
     let everything = committed_workspace("")?;
     let selective = committed_workspace(
@@ -266,7 +365,8 @@ async fn a_served_sync_pass_holds_every_selected_revision_across_worktrees() -> 
         .await?
         .ok_or("a committed workspace opens its history store")?;
     let work = super::PassWork {
-        pool: crate::blocking::WorkerLanes::isolated(2).read.rayon_pool,
+        memory: Arc::clone(&task.builds.memory),
+        pool: task.builds.pool().ok_or("history worker pool")?,
         store: Arc::clone(&task.store),
         open: opened.open,
         stop: CancellationToken::new(),
@@ -303,7 +403,8 @@ async fn a_pass_beside_another_filler_counts_the_held_revisions_within_its_bound
         .await?
         .ok_or("a committed workspace opens its history store")?;
     let work = super::PassWork {
-        pool: crate::blocking::WorkerLanes::isolated(2).read.rayon_pool,
+        memory: Arc::clone(&task.builds.memory),
+        pool: task.builds.pool().ok_or("history worker pool")?,
         store: Arc::clone(&task.store),
         open: opened.open,
         stop: CancellationToken::new(),
@@ -840,6 +941,90 @@ fn rebuilding_gate(
     (rebuild, gate)
 }
 
+/// A history comparison must reserve its rows, but never pause behind itself.
+#[tokio::test]
+async fn comparison_memory_counts_history_and_releases_it_after_the_turn() -> TestResult {
+    let directory = committed_workspace("")?;
+    let (starts, gate) = counting_gate();
+    let mut task = history_task(directory.path(), Some(gate))?;
+    let budget = Arc::new(crate::memory::MemoryBudget::new(1).with_usage(|| 0));
+    task.builds.memory = Arc::clone(&budget);
+    task.fill(None, &CancellationToken::new()).await;
+    assert_eq!(held(&task)?, 2);
+    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(budget.peak_reservations(), 1);
+    assert!(budget.syntax(1).is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn comparison_budget_served_sync_returns_the_turn_before_waiting() -> TestResult {
+    let directory = committed_workspace("")?;
+    let root = directory.path();
+    let task = history_task(root, None)?;
+    let configuration = ConfigurationState::accept(root);
+    let opened = OpenedStore::open_with_owner(
+        local_workspace(root)?,
+        &configuration,
+        &configuration.history_configuration(),
+        ANALYZER_A,
+    )()
+    .ok_or("history store")?;
+    let memory = Arc::new(crate::memory::MemoryBudget::new(100).with_usage(|| 0));
+    let client = memory.admit(70, false).await?;
+    let work = super::PassWork {
+        pool: task.builds.pool().ok_or("pool")?,
+        memory: Arc::clone(&memory),
+        store: Arc::clone(&task.store),
+        open: opened.open,
+        stop: CancellationToken::new(),
+    };
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let pass = super::HistoryPass {
+        revisions: None,
+        full: true,
+        answer,
+    };
+    let mut running = std::pin::pin!(super::run_pass(None, &work, pass));
+    tokio::select! {
+        biased;
+        () = memory.released_reservation() => {}
+        _ = &mut running => return Err("sync finished beside a conflicting client".into()),
+    }
+    let turn = rift_server::AnalysisTurn::acquire().await.ok_or("turn")?;
+    assert_eq!(held(&task)?, 0);
+    drop(turn);
+    drop(client);
+    assert!(running.await.is_some());
+    assert_eq!(answered.await??, 2);
+    Ok(())
+}
+
+/// A charge can fail after analysis starts, while the client alone still fits.
+#[tokio::test]
+async fn comparison_budget_returns_the_worker_and_retries_the_pending_commit() -> TestResult {
+    let directory = committed_workspace("")?;
+    let (starts, gate) = counting_gate();
+    let mut task = history_task(directory.path(), Some(gate))?;
+    task.builds = crate::blocking::WorkerLanes::isolated(1).gate;
+    task.bounds.reads_wait = Duration::ZERO;
+    let budget = Arc::new(crate::memory::MemoryBudget::new(100).with_usage(|| 0));
+    task.builds.memory = Arc::clone(&budget);
+    let client = budget.admit(70, false).await?;
+    let stop = CancellationToken::new();
+    let filler = task.fill(None, &stop).await;
+    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(task.store.reader().connect()?.held()?.is_empty());
+    assert!(task.resume.is_some());
+    assert!(budget.syntax(30).is_some());
+    drop(client);
+    task.fill(filler, &stop).await;
+    let commits = task.store.reader().connect()?.held()?;
+    assert_eq!(commits.len(), 2);
+    assert!(commits.values().all(|commit| commit.failure.is_none()));
+    Ok(())
+}
+
 #[tokio::test]
 async fn memory_pressure_hands_back_the_fill_until_the_request_ends() -> TestResult {
     let directory = committed_workspace("")?;
@@ -989,9 +1174,10 @@ async fn a_started_commit_finishes_when_the_read_wait_is_spent() -> TestResult {
             101
         }
     }));
-    let _memory = task.builds.memory.admit(1, false).await?;
+    let memory = task.builds.memory.admit(1, false).await?;
     let _read = task.builds.reading();
     let pause = super::BuildPause {
+        blocked: Arc::default(),
         builds: task.builds.clone(),
         reads: ReadsWait::new(Duration::ZERO),
         writer: Arc::clone(&task.writer),
@@ -1001,7 +1187,23 @@ async fn a_started_commit_finishes_when_the_read_wait_is_spent() -> TestResult {
     let result = task
         .analyze(&plan.pending()[0], (&pause, task.bounds.build_pause))
         .await;
+    assert!(matches!(result, super::TriedCommit::Paused));
+    assert!(
+        pause.blocked.get().is_some(),
+        "only the charge can pause this commit"
+    );
+    assert!(task.builds.memory.blocks_history());
+    drop(memory);
+    // The read is still active, but the client has returned its memory.
+    let resumed = super::BuildPause {
+        blocked: Arc::default(),
+        ..pause
+    };
+    let result = task
+        .analyze(&plan.pending()[0], (&resumed, task.bounds.build_pause))
+        .await;
     assert!(matches!(result, super::TriedCommit::Analyzed(_)));
+    let _next = task.builds.memory.admit(1, false).await?;
     assert!(
         task.builds.memory.blocks_history(),
         "the next commit must wait"
@@ -1142,6 +1344,7 @@ async fn the_fill_finishes_during_an_endless_series_of_reads() -> TestResult {
 async fn an_edit_holds_the_fill_until_the_reads_after_it_ended() -> TestResult {
     let builds = CollectionGate::new(None);
     let pause = super::BuildPause {
+        blocked: Arc::default(),
         builds: builds.clone(),
         reads: ReadsWait::new(READS_WAIT_MAX),
         writer: Arc::new(super::StoreWriter::unserved().0),
@@ -1223,7 +1426,7 @@ async fn an_edit_publishes_while_history_waits_on_the_same_worker() -> TestResul
                 }
                 // The next job can run even inside a stalled analysis. Check
                 // that the worker returned to the edit before taking that job.
-                let returned = crate::blocking::on_pool(&pool, move || {
+                let returned = crate::blocking::on_build(&pool, move || {
                     resumed.load(Ordering::Acquire)
                 })
                 .await
@@ -2114,13 +2317,15 @@ fn a_served_pass_goes_on_past_a_commit_it_cannot_analyze() -> TestResult {
         .ok_or("analysis turn")?;
     let selected = super::write_pass(
         &mut turn,
+        &task.builds.memory,
         &mut filler,
         &*opened.open,
         (None, false),
+        None,
         &|| false,
     )?;
 
-    assert_eq!(selected, 3);
+    assert!(matches!(selected, super::PassStep::Written(3)));
     let stored = filler.held()?;
     assert_eq!(stored.len(), 4);
     assert!(stored[&side].failure.is_some());

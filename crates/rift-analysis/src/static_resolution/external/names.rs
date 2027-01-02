@@ -389,8 +389,35 @@ pub(super) const PYTHON_BUILTINS: [&str; 139] = [
     PythonBuiltin::Zip.as_str(),
 ];
 
+/// Node.js modules whose registration depends on a runtime option.
+pub(super) const NODE_FLAGGED: [&str; 9] = [
+    "bench",
+    "bench/reporters",
+    "dtls",
+    "ffi",
+    "quic",
+    "sqlite",
+    "stream/iter",
+    "vfs",
+    "zlib/iter",
+];
+
 /// Node.js built-in modules that load without the `node:` scheme, in byte order.
-pub(super) const NODE_BUILTIN_MODULES: [&str; 54] = [
+pub(super) const NODE_BUILTIN_MODULES: [&str; 70] = [
+    "_http_agent",
+    "_http_client",
+    "_http_common",
+    "_http_incoming",
+    "_http_outgoing",
+    "_http_server",
+    "_stream_duplex",
+    "_stream_passthrough",
+    "_stream_readable",
+    "_stream_transform",
+    "_stream_wrap",
+    "_stream_writable",
+    "_tls_common",
+    "_tls_wrap",
     "assert",
     "assert/strict",
     "async_hooks",
@@ -428,6 +455,7 @@ pub(super) const NODE_BUILTIN_MODULES: [&str; 54] = [
     "repl",
     "stream",
     "stream/consumers",
+    "stream/iter",
     "stream/promises",
     "stream/web",
     "string_decoder",
@@ -445,6 +473,47 @@ pub(super) const NODE_BUILTIN_MODULES: [&str; 54] = [
     "wasi",
     "worker_threads",
     "zlib",
+    "zlib/iter",
+];
+
+/// Node.js modules that require the `node:` scheme, including experimental modules.
+pub(super) const NODE_PREFIX_ONLY: [&str; 10] = [
+    "bench",
+    "bench/reporters",
+    "dtls",
+    "ffi",
+    "quic",
+    "sea",
+    "sqlite",
+    "test",
+    "test/reporters",
+    "vfs",
+];
+
+/// Modules registered by Bun, including its built-in replacements for packages.
+pub(super) const BUN_BUILTIN_MODULES: [&str; 22] = [
+    "@vercel/fetch",
+    "abort-controller",
+    "bun",
+    "bun:app",
+    "bun:ffi",
+    "bun:internal-for-testing",
+    "bun:jsc",
+    "bun:main",
+    "bun:sqlite",
+    "bun:test",
+    "bun:wrap",
+    "internal/repl",
+    "internal/repl/await",
+    "internal/repl/history",
+    "internal/test/binding",
+    "internal/util/inspect",
+    "internal:cluster/RoundRobinHandle",
+    "isomorphic-fetch",
+    "node-fetch",
+    "undici",
+    "utf-8-validate",
+    "ws",
 ];
 
 /// Defining path of one name the Rust standard prelude brings into every module.
@@ -493,6 +562,41 @@ pub(in crate::static_resolution) fn rust_prelude(name: &str) -> Option<&'static 
     })
 }
 
+/// Only established runtime values have a declaration boundary. A module
+/// name by itself does not establish an arbitrary terminal in that module.
+pub(super) fn rust_value_boundary(path: &[String]) -> Option<usize> {
+    let (library, tail) = path.split_first()?;
+    if !matches!(library.as_str(), "core" | "std") {
+        return None;
+    }
+    match tail {
+        [module, value] => match (module.as_str(), value.as_str()) {
+            ("mem", "drop" | "forget" | "replace" | "swap" | "take" | "size_of" | "align_of")
+            | ("cmp", "min" | "max" | "min_by" | "max_by")
+            | ("convert", "identity")
+            | ("hint", "black_box") => Some(2),
+            _ => None,
+        },
+        [module, item, value] => match (module.as_str(), item.as_str(), value.as_str()) {
+            (
+                "f32" | "f64",
+                "consts",
+                "E" | "PI" | "TAU" | "SQRT_2" | "LN_2" | "LN_10" | "LOG2_10" | "LOG2_E" | "LOG10_2"
+                | "LOG10_E" | "FRAC_1_PI" | "FRAC_1_SQRT_2" | "FRAC_2_PI" | "FRAC_2_SQRT_PI"
+                | "FRAC_PI_2" | "FRAC_PI_3" | "FRAC_PI_4" | "FRAC_PI_6" | "FRAC_PI_8"
+                | "GOLDEN_RATIO" | "EULER_GAMMA",
+            ) => Some(3),
+            ("option", "Option", "None" | "Some")
+            | ("result", "Result", "Ok" | "Err")
+            | ("cmp", "Ordering", "Less" | "Equal" | "Greater")
+            | ("ops", "Bound", "Included" | "Excluded" | "Unbounded")
+            | ("task", "Poll", "Ready" | "Pending") => Some(2),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The standard formatting traits establish the module boundary of their member paths.
 pub(in crate::static_resolution) fn rust_formatting_trait(path: &[String]) -> bool {
     let [library, module, declaration, _] = path else {
@@ -525,6 +629,9 @@ mod tests {
         assert!(super::PYTHON_STANDARD_PACKAGES.is_sorted());
         assert!(super::PYTHON_BUILTINS.is_sorted());
         assert!(super::NODE_BUILTIN_MODULES.is_sorted());
+        assert!(super::NODE_PREFIX_ONLY.is_sorted());
+        assert!(super::NODE_FLAGGED.is_sorted());
+        assert!(super::BUN_BUILTIN_MODULES.is_sorted());
     }
 
     #[test]

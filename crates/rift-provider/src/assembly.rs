@@ -453,10 +453,8 @@ impl SymbolAssembler {
                 .zip(several.iter().copied())
                 .collect(),
         };
-        ranked.sort_by_cached_key(|(rank, contribution)| {
-            let key = contribution.key();
-            (provider_rank(key, precedence), *rank, key.clone())
-        });
+        ranked
+            .sort_by_key(|(rank, contribution)| presentation_key(contribution, *rank, precedence));
         presented(
             &ranked,
             |container| graph.identity_for(container).cloned(),
@@ -490,15 +488,43 @@ impl SymbolAssembler {
     }
 }
 
+/// Rust declarations of equal rank use source order even for opaque provider keys.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct RustDeclarationOrder<'a>(&'a str, &'a rift_core::SourceUnitId, u64, u64);
+
+impl<'a> RustDeclarationOrder<'a> {
+    /// The order within one provider, shared by symbol reads, publications and the map.
+    #[must_use]
+    pub fn of(contribution: &'a Contribution) -> Option<Self> {
+        let facts = contribution
+            .facts()
+            .filter(|facts| facts.language().name == "rust")?;
+        let binding = contribution.source()?;
+        Some(Self(
+            facts.qualified_name(),
+            binding.unit(),
+            binding.range().start(),
+            binding.range().end(),
+        ))
+    }
+}
+
+fn presentation_key<'a>(
+    contribution: &'a Contribution,
+    rank: u8,
+    precedence: &[ProviderId],
+) -> impl Ord + use<'a> {
+    let source = RustDeclarationOrder::of(contribution);
+    let key = contribution.key();
+    (provider_rank(key, precedence), rank, source, key)
+}
+
 /// Sorts `members` by provider, definition rank and key, and answers each with its rank.
 fn presentation_order<'graph>(
     members: &mut [RankedMember<'graph>],
     precedence: &[ProviderId],
 ) -> Vec<(u8, &'graph Contribution)> {
-    members.sort_by_cached_key(|member| {
-        let key = member.contribution.key();
-        (provider_rank(key, precedence), member.rank, key.clone())
-    });
+    members.sort_by_key(|member| presentation_key(member.contribution, member.rank, precedence));
     members
         .iter()
         .map(|member| (member.rank, member.contribution))
@@ -662,9 +688,19 @@ fn combined_facts(
     .signatures(unique_values(contributions, |facts| {
         facts.signatures_slice()
     }))
-    .documentation(unique_values(contributions, |facts| {
-        facts.documentation_blocks()
-    }))
+    .documentation(
+        if primary.language().name == "rust" && primary.kind().0 != "impl_item" {
+            unique_values(contributions, |facts| {
+                if facts.kind().0 == "impl_item" {
+                    &[]
+                } else {
+                    facts.documentation_blocks()
+                }
+            })
+        } else {
+            unique_values(contributions, PortableSymbolFacts::documentation_blocks)
+        },
+    )
     .document_local(primary.is_document_local());
     if let Some(visibility) = visibility {
         facts = facts.visibility(visibility);

@@ -876,3 +876,50 @@ async fn each_linked_edit_and_its_search_finish_within_one_second() -> TestResul
     }
     fixture.stop().await
 }
+
+#[tokio::test]
+async fn a_worktree_edit_under_a_decomposed_name_keeps_its_source_address() -> TestResult {
+    let stored = "cafe\u{301}.mjs";
+    let first = "export function accent() { return 1; }\n";
+    let fixture = Fixture::serve_files(&[], &[(stored, first)]).await?;
+    let query = "SELECT ?unit ?source { ?symbol a :Symbol; :kind 'function' . ?element a :SyntaxElement; :of ?symbol; :index 0; :source ?source; :range [ :unit ?unit ] }";
+    for expected in [first, "export function accent() { return 123; }\n"] {
+        if expected != first {
+            fs::write(fixture.agent.join(stored), expected)?;
+        }
+        let answer = call_retrying_acceptance(
+            &fixture.agent_client,
+            tool_request("search", &json!({"query": query, "context": CONTEXT})),
+        )
+        .await?;
+        let mut found = false;
+        for row in crate::workspace_client::query::rows(&answer)? {
+            let uri = crate::workspace_client::query::iri(row, "unit")?;
+            let address = SourceAddress::parse(uri)?;
+            if matches!(address.target(), SourceTarget::Path(path) if path == "caf\u{e9}.mjs") {
+                let source = crate::workspace_client::query::literal(row, "source")?;
+                assert!(
+                    source.contains(if expected == first {
+                        "return 1;"
+                    } else {
+                        "return 123;"
+                    }),
+                    "{row}"
+                );
+                let read = fixture
+                    .agent_client
+                    .read_resource(ReadResourceRequestParams::new(uri))
+                    .await?;
+                let [ResourceContents::TextResourceContents { text, .. }] =
+                    read.contents.as_slice()
+                else {
+                    return Err(format!("one source text: {read:?}").into());
+                };
+                assert_eq!(text, expected);
+                found = true;
+            }
+        }
+        assert!(found, "{answer}");
+    }
+    fixture.stop().await
+}

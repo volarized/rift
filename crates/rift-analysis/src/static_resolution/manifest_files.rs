@@ -19,6 +19,7 @@ pub(super) struct ManifestFiles {
     source_bytes_max: usize,
     /// How many of `files` are sources of the selection; the others are its context.
     selected: usize,
+    missing_installs: std::collections::BTreeSet<String>,
     files: Box<[(ProjectPath, FileKey)]>,
 }
 
@@ -32,6 +33,7 @@ impl ManifestFiles {
         let selected = configuration_sources(namespace.files().iter().copied());
         let context = configuration_sources(namespace.context_sources().iter().copied());
         let count = selected.len();
+        let missing_installs = super::external::missing_installs(namespace);
         let files = selected
             .into_iter()
             .chain(context)
@@ -43,6 +45,7 @@ impl ManifestFiles {
                 && held.release.as_deref() == namespace.release_version()
                 && held.source_bytes_max == source_bytes_max
                 && held.selected == count
+                && held.missing_installs == missing_installs
                 && held.files.len() == files.len()
                 && held
                     .files
@@ -58,6 +61,7 @@ impl ManifestFiles {
             release: namespace.release_version().map(str::to_owned),
             source_bytes_max,
             selected: count,
+            missing_installs,
             files: files
                 .into_iter()
                 .map(|(path, key)| (path.clone(), key.clone()))
@@ -69,10 +73,18 @@ impl ManifestFiles {
         let reads_owners = |(path, _): &&(ProjectPath, FileKey)| {
             matches!(
                 path.as_str().rsplit('/').next(),
-                Some("package.json" | "pyproject.toml" | "METADATA" | "PKG-INFO")
+                Some(
+                    "package.json"
+                        | "pnpm-workspace.yaml"
+                        | ".npmrc"
+                        | "pyproject.toml"
+                        | "METADATA"
+                        | "PKG-INFO"
+                )
             )
         };
         self.namespace == other.namespace
+            && self.missing_installs == other.missing_installs
             && self.release == other.release
             && self.source_bytes_max == other.source_bytes_max
             && self
@@ -83,12 +95,14 @@ impl ManifestFiles {
     }
 
     fn bytes(&self) -> usize {
+        use get_size2::GetSize as _;
         let paths = self.files.iter().map(|(path, _)| path.as_str().len());
         paths
             .fold(
                 std::mem::size_of_val(self.files.as_ref()),
                 usize::saturating_add,
             )
+            .saturating_add(self.missing_installs.get_heap_size())
             .saturating_add(std::mem::size_of::<Self>())
     }
 }
@@ -161,5 +175,23 @@ mod tests {
             let edited = captured(files, Some(&first)).expect("identities");
             assert!(!Arc::ptr_eq(&first, &edited), "{files:?}");
         }
+    }
+
+    #[test]
+    fn registry_changes_invalidate_members_but_source_edits_reuse_owners() {
+        let root = ("package.json", r#"{"workspaces":["packages/*"]}"#);
+        let sources = |text, registry| {
+            captured(
+                &[root, ("packages/a/main.ts", text), (".npmrc", registry)],
+                None,
+            )
+            .expect("capture")
+        };
+        let first = sources("let a;", "@kit:registry=https://example.test");
+        assert!(first.same_owners(&sources("let b;", "@kit:registry=https://example.test")));
+        assert!(!first.same_owners(&sources(
+            "let a;",
+            "@kit:registry=https://registry.npmjs.org"
+        )));
     }
 }

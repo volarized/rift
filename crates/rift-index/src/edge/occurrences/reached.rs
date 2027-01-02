@@ -10,7 +10,7 @@ use rift_protocol::{
     context::LocalContext,
     identity::SymbolAddress,
     index::StoredEdge,
-    read::{EdgeKind, EdgeProvider, Language},
+    read::{EdgeKind, EdgeProvider, Language, TextRange},
     symbol_read::SymbolUnavailableReason,
 };
 use rift_provider::{CandidateContribution, NormalizedEdge, NormalizedTarget};
@@ -208,13 +208,16 @@ impl<'index> ReachedMembers<'index> {
         });
         match row {
             CapturedRow::Static(row, repeat) => {
-                let mut found = self.members.static_use(row, self.context)?;
+                let mut found = self.members.static_use(row, self.context, self.index)?;
                 if *repeat > 0 {
                     found.key = format!("{}#{repeat}", found.key);
                 }
                 Ok(Some(found))
             }
-            CapturedRow::Edge(edge, _) => self.members.edge_use(edge, syntax, self.context),
+            CapturedRow::Edge(edge, _) => {
+                self.members
+                    .edge_use(edge, syntax, self.context, self.index)
+            }
         }
     }
 }
@@ -243,8 +246,10 @@ impl CapturedRow<'_> {
     }
 
     /// The key [`OccurrenceMembers::static_use`] and [`OccurrenceMembers::edge_use`] give.
-    fn key(&self) -> String {
+    fn key(&self, index: &crate::WorkspaceIndex) -> String {
         let (start, end) = self.place();
+        let TextRange { start, end } =
+            super::original_range(index, self.unit(), TextRange { start, end });
         match self {
             Self::Static(_, repeat) if *repeat > 0 => format!("{start}-{end}#{repeat}"),
             _ => format!("{start}-{end}"),
@@ -296,7 +301,8 @@ impl Reach {
         };
         for contribution in selected {
             if let Some((unit, start, end)) = local_coordinate(&contribution.source().uri)? {
-                reach.spans.entry(unit).or_default().push((start, end));
+                let span = decoded_place(members.index, &unit, start, end)?;
+                reach.spans.entry(unit).or_default().push(span);
             }
             reach.owners.insert(contribution.identity().owner().clone());
             reach.sources.insert(contribution.member().clone());
@@ -381,6 +387,42 @@ pub(super) struct ReachedUses<'index> {
 }
 
 impl<'index> ReachedUses<'index> {
+    /// Reserves each input row before retaining it for a flow.
+    pub(super) fn read_for_flow(
+        index: &'index crate::WorkspaceIndex,
+        units: &'index BTreeSet<SourceUnitId>,
+        syntax: ProviderId,
+        budget: &rift_provider::traversal::FlowBudget,
+    ) -> Result<Self, SymbolUnavailableReason> {
+        let mut read = Self {
+            rows: Vec::new(),
+            syntax,
+        };
+        for unit in units {
+            let mut refused = false;
+            let mut reserve = || {
+                let allowed = budget
+                    .charge(std::mem::size_of::<CapturedRow<'_>>() + std::mem::size_of::<Use>())
+                    .is_ok();
+                refused |= !allowed;
+                allowed
+            };
+            let edges = index
+                .unit_edges(unit)
+                .filter_map(|edge| Some(CapturedRow::Edge(edge, edge.occurrence()?)))
+                .take_while(|_| reserve())
+                .collect::<Vec<_>>();
+            read.hold(
+                index.unit_static_uses(unit).take_while(|_| reserve()),
+                edges,
+            );
+            if refused {
+                return Err(SymbolUnavailableReason::ResultBound);
+            }
+        }
+        Ok(read)
+    }
+
     /// Reads the rows of the files in `units`, which [`Reach::units`] named.
     pub(super) fn read(
         index: &'index crate::WorkspaceIndex,
@@ -503,10 +545,11 @@ impl<'index> ReachedUses<'index> {
         reached: &BTreeMap<SourceUnitId, BTreeSet<String>>,
         members: &mut ReachedMembers<'_>,
     ) -> Result<Vec<Use>, PublicationEnd> {
+        let index = members.index;
         self.bind(members, |row| {
             reached
                 .get(row.unit())
-                .is_some_and(|keys| keys.contains(&row.key()))
+                .is_some_and(|keys| keys.contains(&row.key(index)))
         })
     }
 
@@ -588,18 +631,41 @@ fn located_edges<'index>(
         .collect()
 }
 
+/// Captured rows use offsets in the decoded text. Published ranges refer to file bytes.
+fn decoded_place(
+    index: &crate::WorkspaceIndex,
+    unit: &SourceUnitId,
+    start: u64,
+    end: u64,
+) -> Result<(u64, u64), SymbolUnavailableReason> {
+    if let Ok(path) = rift_core::ProjectPath::new(unit.key().as_str())
+        && let Some(file) = index.file(&path)
+    {
+        let range = file
+            .decoded_range(&TextRange { start, end })
+            .ok_or(SymbolUnavailableReason::CorruptPublication)?;
+        return Ok((range.start, range.end));
+    }
+    Ok((start, end))
+}
+
 /// Where the engine and server `claims` stand, by file.
-pub(super) fn claimed_places(claims: &[StoredEdge], context: &LocalContext) -> Places {
+pub(super) fn claimed_places(
+    index: &crate::WorkspaceIndex,
+    claims: &[StoredEdge],
+    context: &LocalContext,
+) -> Result<Places, SymbolUnavailableReason> {
     let mut places = Places::new();
     for row in claims {
         if row.provider != EdgeProvider::Static
             && let Some(span) = &row.occurrence
             && let Some((unit, start, end)) = span_coordinate(span, context)
         {
-            places.entry(unit).or_default().insert((start, end));
+            let span = decoded_place(index, &unit, start, end)?;
+            places.entry(unit).or_default().insert(span);
         }
     }
-    places
+    Ok(places)
 }
 
 /// Binds the engine and server `claims` through the declarations they name.

@@ -211,6 +211,13 @@ fn qualified_cpp_prototype_and_cython_pointer_keep_declaration_and_name_ranges()
             &[("beam", "function")][..],
         ),
         (
+            ShippedLanguage::Cpp,
+            "members.cpp",
+            "int Box::first, Box::second;",
+            "int Box::first, Box::second;",
+            &[("first", "variable"), ("second", "variable")][..],
+        ),
+        (
             ShippedLanguage::Cython,
             "client.pyx",
             "cdef int first, *second\n",
@@ -240,6 +247,10 @@ fn qualified_cpp_prototype_and_cython_pointer_keep_declaration_and_name_ranges()
                 .find(|symbol| symbol.name == *name)
                 .unwrap_or_else(|| panic!("missing {name}: {:?}", document.symbols()));
             assert_eq!(symbol.kind, *kind);
+            if shipped == ShippedLanguage::Cpp {
+                let owner = if *kind == "function" { "Widget" } else { "Box" };
+                assert_eq!(symbol.qualified_name, format!("{owner}::{name}"));
+            }
             let name_range = symbol.name_range.expect("declarator name range");
             let start = usize::try_from(name_range.start).expect("fixture offset");
             let end = usize::try_from(name_range.end).expect("fixture offset");
@@ -311,4 +322,125 @@ fn wide_native_declarations_keep_every_name_without_cross_parse_state() {
                 .all(|symbol| symbol.kind == "function")
         );
     }
+}
+
+fn cpp_declarations(text: &str) -> Vec<(String, &'static str)> {
+    let path = ProjectPath::new("types.cpp").expect("path");
+    let document = rift_syntax::language::definition(ShippedLanguage::Cpp)
+        .syntax_provider()
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: None,
+            },
+            SyntaxLimits::DEFAULT,
+        )
+        .expect("C++ declarations");
+    document
+        .symbols()
+        .iter()
+        .map(|symbol| (symbol.qualified_name.clone(), symbol.kind))
+        .collect()
+}
+
+#[test]
+fn cpp_nested_types_need_a_declarator_to_introduce_a_field() {
+    let rows = cpp_declarations(
+        "struct Row {
+        enum Tag : unsigned { Empty, Full };
+        enum class Mode { Open };
+        struct Entry {};
+        class Item;
+        enum State { Ready } state;
+        Tag tag;
+    };",
+    );
+    assert_eq!(
+        rows,
+        [
+            ("Row".to_owned(), "struct"),
+            ("Row::Tag".to_owned(), "enum"),
+            ("Row::Mode".to_owned(), "enum"),
+            ("Row::Entry".to_owned(), "struct"),
+            ("Row::Item".to_owned(), "class"),
+            ("Row::state".to_owned(), "variable"),
+            ("Row::State".to_owned(), "enum"),
+            ("Row::tag".to_owned(), "variable"),
+        ]
+    );
+}
+
+#[test]
+fn cpp_owners_require_a_written_scope_separator() {
+    // With short attributes the parser skips a word instead of inserting
+    // a missing scope separator. Exercise both recovery shapes.
+    let rows = cpp_declarations(
+        "namespace io {
+        ALWAYS_INLINE EncodedPayload finishParsingWithError(api::Context* context, api::Error& error, api::Value value) { return {}; }
+        template<> api::EncodedPayload MEMBER_CALL_ATTRIBUTES ReaderConstructor::make(Context*, Frame*);
+        template<> api::EncodedPayload MEMBER_CALL_ATTRIBUTES ReaderConstructor::make(Context* c, Frame* f) { return {}; }
+        template<> api::Result CALL Reader::open(Context*, Frame*);
+        static ALWAYS_INLINE storage::ConnectionData* connectionData(api::Context& context) { return nullptr; }
+        int Outer /* qualifier */ :: Inner :: read() { return 1; }
+    }",
+    );
+    let functions = rows
+        .iter()
+        .filter(|(_, kind)| *kind == "function")
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        functions,
+        [
+            "io::finishParsingWithError",
+            "io::ReaderConstructor::make",
+            "io::ReaderConstructor::make",
+            "io::Reader::open",
+            "io::connectionData",
+            "io::Outer::Inner::read",
+        ]
+    );
+}
+
+#[test]
+fn cpp_local_values_initialize_objects_and_types_declare_functions() {
+    let rows = cpp_declarations(
+        "using entry = int;
+    void read() {
+        api::Context& context = current();
+        api::Guard guard(context);
+        unsigned size = count();
+        api::Buffer input(size), output(size);
+        if (auto* entry = lookup()) {
+            api::Slot slot(entry, Mode::Read);
+        }
+        api::Slot slot(entry);
+        api::Guard open(Context);
+    }",
+    );
+    let kinds = |name: &str| {
+        rows.iter()
+            .filter(|(candidate, _)| candidate == name)
+            .map(|(_, kind)| *kind)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds("guard"), ["variable"]);
+    assert_eq!(kinds("input"), ["variable"]);
+    assert_eq!(kinds("output"), ["variable"]);
+    assert_eq!(kinds("slot"), ["variable", "function"]);
+    assert_eq!(kinds("open"), ["function"]);
+}
+
+#[test]
+fn cpp_block_exit_restores_the_shadowed_argument() {
+    let rows = cpp_declarations(
+        "void use() {
+            int value = 0;
+            { using value = int; api::Guard prototype(value); }
+            api::Guard guard(value);
+        }",
+    );
+    assert!(rows.contains(&("prototype".to_owned(), "function")));
+    assert!(rows.contains(&("guard".to_owned(), "variable")));
 }

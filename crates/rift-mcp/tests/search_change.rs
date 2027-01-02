@@ -837,3 +837,62 @@ async fn check_change_pages(contents: [&str; 2], expected_id: Option<i64>) -> Te
     task.await?;
     Ok(())
 }
+#[tokio::test]
+async fn stored_answers_search_reopens_change_with_paths_and_source() -> TestResult {
+    let (directory, client, task) = served_change_workspace().await?;
+    let root = directory.path();
+    let first = call_retrying_acceptance(&client, change_page(1)).await?;
+    assert_eq!(first["total"], 3);
+    client.cancel().await?;
+    task.await?;
+
+    // A second comparison cannot read the removed declaration.
+    hide_baseline_blob(root)?;
+    let (client, task) = served_root(root).await?;
+    let search = json!({
+        "change": {"from":{"revision":"HEAD~1"}, "to":{"revision":"HEAD"}},
+        "paths": {"include":["src/gone.rs"]}, "include":{"source":true}
+    });
+    let answer =
+        call_retrying_acceptance(&client, tool_request("search_retrieval", &search)).await?;
+    assert_eq!(results(&answer).len(), 1, "{answer}");
+    let hit = &results(&answer)[0];
+    assert_eq!(hit["source"], "pub fn gone() {}");
+    assert_eq!(hit["change"]["kind"], "removed");
+    assert_eq!(hit["line"], 1);
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stored_answers_change_reopens_a_filtered_search() -> TestResult {
+    let (directory, client, task) = served_change_workspace().await?;
+    let root = directory.path();
+    let search = json!({
+        "change": {"from":{"revision":"baseline"}, "to":{"revision":"HEAD"}},
+        "paths":{"include":["src/added.rs"]}
+    });
+    let first =
+        call_retrying_acceptance(&client, tool_request("search_retrieval", &search)).await?;
+    assert_eq!(results(&first).len(), 1, "{first}");
+    assert!(results(&first)[0]["source"].is_null());
+    client.cancel().await?;
+    task.await?;
+
+    hide_baseline_blob(root)?;
+    let (client, task) = served_root(root).await?;
+    let next = call_retrying_acceptance(&client, change_page(2)).await?;
+    assert_eq!(next["total"], 3);
+    assert_eq!(next["changes"][0]["kind"], "removed");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+fn hide_baseline_blob(root: &std::path::Path) -> TestResult {
+    use rift_history::fixture::{loose_object, tree_id};
+    let blob = tree_id(root, "baseline:src/gone.rs");
+    fs::rename(loose_object(root, &blob), root.join(".git/held-blob"))?;
+    Ok(())
+}

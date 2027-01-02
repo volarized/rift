@@ -457,20 +457,23 @@ pub fn worktree_states(root: &Path) -> Result<Vec<WorktreeEntry>, RiftError> {
 /// # Errors
 /// Reports unreadable worktrees, or a record file the disk refuses to delete.
 pub fn prune_removed_worktrees(root: &Path) -> Result<usize, RiftError> {
+    prune_worktree_records(root, || Ok(()))
+}
+
+pub(super) fn prune_worktree_records(
+    root: &Path,
+    after_listing: impl FnOnce() -> Result<(), RiftError>,
+) -> Result<usize, RiftError> {
     let Some(repository) = open_repository(root)? else {
         return Ok(0);
     };
     let directory = records_directory(&repository);
-    let live: std::collections::BTreeMap<String, Option<u64>> = repository
-        .worktrees()?
+    let registered: std::collections::BTreeMap<_, _> = repository
+        .registered_worktree_identities()?
         .into_iter()
-        .map(|worktree| {
-            (
-                record_file(worktree.name()),
-                worktree.created().map(unix_millis),
-            )
-        })
+        .map(|(name, created)| (record_file(name.as_deref()), created.map(unix_millis)))
         .collect();
+    after_listing()?;
     let entries = match std::fs::read_dir(&directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -500,16 +503,26 @@ pub fn prune_removed_worktrees(root: &Path) -> Result<usize, RiftError> {
             continue;
         }
         let path = entry.path();
-        let current = match live.get(&file) {
-            Some(created) => match read_record(&path) {
-                Ok(record) => record.is_some_and(|record| record.created == *created),
-                Err(error) => {
-                    warn_unreadable(&path, &error);
-                    true
-                }
-            },
-            None => false,
+        let record = match read_record(&path) {
+            Ok(record) => record,
+            Err(error) => {
+                warn_unreadable(&path, &error);
+                continue;
+            }
         };
+        let current = record
+            .as_ref()
+            .is_some_and(|record| registered.get(&file) == Some(&record.created));
+        if current {
+            continue;
+        }
+        // Git can register a worktree after the listing, before its record is read.
+        let registered_now = repository.registered_worktree_identities()?;
+        let current = record.is_some_and(|record| {
+            registered_now.into_iter().any(|(name, created)| {
+                record_file(name.as_deref()) == file && created.map(unix_millis) == record.created
+            })
+        });
         if !current {
             std::fs::remove_file(&path).map_err(|error| disk(&path, error))?;
             deleted += 1;

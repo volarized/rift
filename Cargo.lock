@@ -4261,7 +4261,7 @@ dependencies = [
 
 [[package]]
 name = "rift"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "anstream",
  "anstyle",
@@ -4313,7 +4313,7 @@ dependencies = [
 
 [[package]]
 name = "rift-analysis"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "flate2",
  "get-size2",
@@ -4351,7 +4351,7 @@ dependencies = [
 
 [[package]]
 name = "rift-cloud-client"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "anyhow",
  "axum",
@@ -4381,7 +4381,7 @@ dependencies = [
 
 [[package]]
 name = "rift-collect"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "rift-core",
  "rift-error",
@@ -4401,7 +4401,7 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "get-size2",
  "jsonschema",
@@ -4421,7 +4421,7 @@ dependencies = [
 
 [[package]]
 name = "rift-dependency"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "ignore",
  "rift-core",
@@ -4435,7 +4435,7 @@ dependencies = [
 
 [[package]]
 name = "rift-error"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "rift-error-macros",
  "serde",
@@ -4443,11 +4443,11 @@ dependencies = [
 
 [[package]]
 name = "rift-error-macros"
-version = "0.0.130"
+version = "0.0.131"
 
 [[package]]
 name = "rift-history"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "data-encoding",
  "gix",
@@ -4460,7 +4460,7 @@ dependencies = [
 
 [[package]]
 name = "rift-history-store"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "rift-core",
  "rift-error",
@@ -4477,7 +4477,7 @@ dependencies = [
 
 [[package]]
 name = "rift-index"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -4487,6 +4487,7 @@ dependencies = [
  "regex-syntax",
  "rift-analysis",
  "rift-core",
+ "rift-dependency",
  "rift-error",
  "rift-history",
  "rift-protocol",
@@ -4511,7 +4512,7 @@ dependencies = [
 
 [[package]]
 name = "rift-lsp"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "globset",
  "lsp-types",
@@ -4530,7 +4531,7 @@ dependencies = [
 
 [[package]]
 name = "rift-mcp"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "axum",
  "data-encoding",
@@ -4586,7 +4587,7 @@ dependencies = [
 
 [[package]]
 name = "rift-protocol"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "get-size2",
  "jsonschema",
@@ -4606,7 +4607,7 @@ dependencies = [
 
 [[package]]
 name = "rift-provider"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "get-size2",
  "rift-core",
@@ -4617,7 +4618,7 @@ dependencies = [
 
 [[package]]
 name = "rift-ranking"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "get-size2",
  "regex",
@@ -4630,7 +4631,7 @@ dependencies = [
 
 [[package]]
 name = "rift-schema-export"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "jsonschema",
  "rift-analysis",
@@ -4644,7 +4645,7 @@ dependencies = [
 
 [[package]]
 name = "rift-search"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "data-encoding",
  "globset",
@@ -4671,7 +4672,7 @@ dependencies = [
 
 [[package]]
 name = "rift-server"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "chrono",
  "data-encoding",
@@ -4720,7 +4721,7 @@ dependencies = [
 
 [[package]]
 name = "rift-syntax"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "cpu-time",
  "get-size2",
@@ -4756,7 +4757,7 @@ dependencies = [
 
 [[package]]
 name = "rift-tracing"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "getrandom 0.4.3",
  "jiff 1.0.3",
@@ -4796,7 +4797,7 @@ dependencies = [
 
 [[package]]
 name = "rift-tracing-macros"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -4872,7 +4873,7 @@ dependencies = [
 [[package]]
 name = "ruff_annotate_snippets"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "anstyle",
  "memchr",
@@ -4882,7 +4883,7 @@ dependencies = [
 [[package]]
 name = "ruff_cache"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "char_str",
  "filetime",
@@ -4896,7 +4897,7 @@ dependencies = [
 [[package]]
 name = "ruff_db"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "anstyle",
  "arc-swap",
@@ -4940,7 +4941,7 @@ dependencies = [
 [[package]]
 name = "ruff_diagnostics"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "get-size2",
  "is-macro",
@@ -4951,7 +4952,7 @@ dependencies = [
 [[package]]
 name = "ruff_index"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "get-size2",
  "ruff_macros",
@@ -4961,7 +4962,7 @@ dependencies = [
 [[package]]
 name = "ruff_macros"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "heck",
  "itertools 0.15.0",
@@ -4975,7 +4976,7 @@ dependencies = [
 [[package]]
 name = "ruff_memory_usage"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "get-size2",
 ]
@@ -4983,7 +4984,7 @@ dependencies = [
 [[package]]
 name = "ruff_notebook"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "anyhow",
  "rand 0.10.2",
@@ -4999,12 +5000,12 @@ dependencies = [
 [[package]]
 name = "ruff_options_metadata"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 
 [[package]]
 name = "ruff_python_ast"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "aho-corasick",
  "arrayvec",
@@ -5028,7 +5029,7 @@ dependencies = [
 [[package]]
 name = "ruff_python_codegen"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "ruff_python_ast",
  "ruff_python_literal",
@@ -5040,7 +5041,7 @@ dependencies = [
 [[package]]
 name = "ruff_python_edits"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "ruff_python_ast",
  "ruff_source_file",
@@ -5050,7 +5051,7 @@ dependencies = [
 [[package]]
 name = "ruff_python_importer"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "anyhow",
  "ruff_diagnostics",
@@ -5064,7 +5065,7 @@ dependencies = [
 [[package]]
 name = "ruff_python_literal"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "bitflags 2.13.1",
  "icu_normalizer",
@@ -5076,7 +5077,7 @@ dependencies = [
 [[package]]
 name = "ruff_python_parser"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "bitflags 2.13.1",
  "bstr",
@@ -5098,7 +5099,7 @@ dependencies = [
 [[package]]
 name = "ruff_python_stdlib"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "bitflags 2.13.1",
  "unicode-ident",
@@ -5107,7 +5108,7 @@ dependencies = [
 [[package]]
 name = "ruff_python_trivia"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "itertools 0.15.0",
  "memchr",
@@ -5121,7 +5122,7 @@ dependencies = [
 [[package]]
 name = "ruff_ranged_value"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "get-size2",
  "ruff_db",
@@ -5134,7 +5135,7 @@ dependencies = [
 [[package]]
 name = "ruff_source_file"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "get-size2",
  "memchr",
@@ -5145,7 +5146,7 @@ dependencies = [
 [[package]]
 name = "ruff_text_size"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "get-size2",
  "serde",
@@ -5154,7 +5155,7 @@ dependencies = [
 [[package]]
 name = "ruff_unicode_names2"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "phf",
  "ruff_unicode_names2_generator",
@@ -5163,7 +5164,7 @@ dependencies = [
 [[package]]
 name = "ruff_unicode_names2_generator"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "phf_codegen",
  "rand 0.10.2",
@@ -6435,7 +6436,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-python"
 version = "0.25.0+rift.1"
-source = "git+https://github.com/volarized/tree-sitter-python?rev=395814d9fe25a41551e71c2013b71c99e5be9c83#395814d9fe25a41551e71c2013b71c99e5be9c83"
+source = "git+https://github.com/volarized/tree-sitter-python?rev=32fc5e811c10588763c95746c85254007c206a3b#32fc5e811c10588763c95746c85254007c206a3b"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -6454,7 +6455,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-rust"
 version = "0.24.2+rift.1"
-source = "git+https://github.com/volarized/tree-sitter-rust?rev=f3b7e384c9733ef166bd88587073e7d490e16424#f3b7e384c9733ef166bd88587073e7d490e16424"
+source = "git+https://github.com/volarized/tree-sitter-rust?rev=f0801a8600dd7e074ca9b79fdd8a6b273bc277a9#f0801a8600dd7e074ca9b79fdd8a6b273bc277a9"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -6517,7 +6518,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "ty_combine"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "ordermap",
  "ruff_db",
@@ -6528,7 +6529,7 @@ dependencies = [
 [[package]]
 name = "ty_ide"
 version = "0.0.0"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "bitflags 2.13.1",
  "compact_str",
@@ -6564,7 +6565,7 @@ dependencies = [
 [[package]]
 name = "ty_module_resolver"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "anyhow",
  "camino",
@@ -6590,7 +6591,7 @@ dependencies = [
 [[package]]
 name = "ty_project"
 version = "0.0.0"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "anyhow",
  "bitvec",
@@ -6639,7 +6640,7 @@ dependencies = [
 [[package]]
 name = "ty_python_core"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "bitflags 2.13.1",
  "bitvec",
@@ -6670,7 +6671,7 @@ dependencies = [
 [[package]]
 name = "ty_python_semantic"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "bitflags 2.13.1",
  "char_str",
@@ -6716,7 +6717,7 @@ dependencies = [
 [[package]]
 name = "ty_site_packages"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "camino",
  "colored",
@@ -6737,7 +6738,7 @@ dependencies = [
 [[package]]
 name = "ty_static"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "ruff_macros",
 ]
@@ -6745,7 +6746,7 @@ dependencies = [
 [[package]]
 name = "ty_vendored"
 version = "0.0.20"
-source = "git+https://github.com/volarized/ruff?rev=c8a74f41044ac819c29f2152873668b4dca775af#c8a74f41044ac819c29f2152873668b4dca775af"
+source = "git+https://github.com/volarized/ruff?rev=4d5a1443c88579f6f25891fdac34a64c00a35eef#4d5a1443c88579f6f25891fdac34a64c00a35eef"
 dependencies = [
  "path-slash",
  "ruff_db",
@@ -7492,7 +7493,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.0.130"
+version = "0.0.131"
 dependencies = [
  "rift-error",
  "serde",

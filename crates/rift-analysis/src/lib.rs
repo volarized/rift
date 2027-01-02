@@ -16,6 +16,10 @@ mod framework;
 #[cfg(feature = "collector")]
 mod glob;
 mod input;
+#[cfg(feature = "collector")]
+mod resolution_budget;
+#[cfg(feature = "collector")]
+pub use resolution_budget::ResolutionBudget;
 mod revision;
 #[cfg(feature = "collector")]
 mod selection;
@@ -75,4 +79,6 @@ pub use package_syntax::{
 mod test_capture;
 
 #[cfg(feature = "collector")]
-pub use static_resolution::{edge_kind, standard_library_of};
+pub use static_resolution::{
+    edge_kind, python_distributions, rust_standard_definition, standard_library_of,
+};

@@ -24,6 +24,9 @@ use crate::database::{DatabaseName, WalCheckpoint};
 pub(crate) const SCOPE: rift_tracing::InstrumentScope =
     rift_tracing::InstrumentScope::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
 
+/// Time for the worker thread to start and build its runtime.
+const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+
 const CONNECTION_REAP_SPAN: Duration = Duration::from_millis(100);
 
 /// `db.client.operation.duration`: one driver operation's execution on the worker, its
@@ -188,6 +191,8 @@ pub(crate) struct DatabaseThread {
     queue_refused: AtomicBool,
     /// Transactions begun on the database's connections and not yet ended.
     transactions_active: AtomicU64,
+    #[cfg(test)]
+    statements_run: AtomicU64,
     /// What the write-ahead log held when the worker closed, until one close records it.
     left_log: LeftLog,
 }
@@ -250,7 +255,7 @@ impl DatabaseThread {
         let capacity = connections_max.max(1);
         let (sender, receiver) = mpsc::channel(capacity);
         let (ready_tx, ready_rx) = oneshot::channel();
-        let startup_deadline = Instant::now() + queue_timeout;
+        let startup_deadline = Instant::now() + WORKER_STARTUP_TIMEOUT;
         let left_log = LeftLog::default();
         let worker = DatabaseWorker::new(name, driver, capacity, Arc::clone(&left_log));
         let join = thread::Builder::new()
@@ -278,9 +283,7 @@ impl DatabaseThread {
             Ok(Err(error)) => Some(std::io::Error::other(format!(
                 "SQLite worker startup failed: {error}"
             ))),
-            Err(_) => Some(std::io::Error::other(
-                "SQLite worker startup exceeded configured busy timeout",
-            )),
+            Err(_) => Some(std::io::Error::other("SQLite worker startup timed out")),
         };
         if let Some(error) = startup_error {
             drop(sender);
@@ -308,6 +311,8 @@ impl DatabaseThread {
             queue_timeout,
             queue_refused: AtomicBool::new(false),
             transactions_active: AtomicU64::new(0),
+            #[cfg(test)]
+            statements_run: AtomicU64::new(0),
             left_log,
         }))
     }
@@ -468,6 +473,12 @@ impl DatabaseThread {
                 observation.observe([name.label()], active);
             }
         })
+    }
+
+    /// Statements run by this database's completed transactions.
+    #[cfg(test)]
+    pub(crate) fn statements_run(&self) -> u64 {
+        self.statements_run.load(Ordering::Relaxed)
     }
 
     /// Counts one transaction begun, or with `begun` false one ended.
@@ -784,6 +795,10 @@ impl SqliteThreadConnection {
         let Some(open) = self.transaction.take() else {
             return;
         };
+        #[cfg(test)]
+        self.actor
+            .statements_run
+            .fetch_add(open.statements, Ordering::Relaxed);
         let database = self.actor.name.label();
         TRANSACTION_DURATION
             .labeled([database, result])
@@ -2028,6 +2043,18 @@ mod tests {
             .shutdown(Instant::now() + Duration::from_secs(1))
             .await
             .expect("cancelled shutdown must leave accepted join awaitable");
+    }
+
+    /// The queue timeout of the configuration limits a wait for the running worker, not the
+    /// time a busy machine takes to start its thread.
+    #[tokio::test]
+    async fn a_worker_starts_with_the_shortest_queue_timeout() {
+        let directory = tempfile::tempdir().expect("fixture directory must open");
+        let (actor, _driver) = driver(&directory.path().join("db"), Duration::ZERO).await;
+        actor
+            .shutdown(Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("worker must stop");
     }
 
     /// Each database's worker thread carries the database's own name, short enough that

@@ -1,10 +1,11 @@
 //! Resolves captured call and import sites against admitted source declarations.
 
 mod captured_rows;
+mod conditional_rust;
 mod declarations;
 mod external;
-pub(crate) use external::registry_crates;
-pub use external::standard_library_of;
+pub(crate) use external::{node_builtin_address, patched_crates, registry_crates};
+pub use external::{python_distributions, rust_standard_definition, standard_library_of};
 mod javascript;
 mod javascript_callbacks;
 mod javascript_class_checks;
@@ -38,6 +39,13 @@ mod typescript_inline_imports;
 mod typescript_property_selectors;
 
 pub(crate) use rust::sorted_map::SortedMap;
+#[cfg(test)]
+pub(crate) use tests::PRIMARY_VISITED;
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static ANSWERING_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 use declarations::Declarations;
 use javascript_parameters::{ParameterReads, ScopedParameterReads};
@@ -61,6 +69,7 @@ use rift_syntax::{
     RustSymbolKind, SYNTAX_PROVIDER_ID, ShippedLanguage, StaticBinding, StaticBindingKind,
     StaticCall, StaticFacts, StaticParameter, SyntaxFacts, SyntaxSymbol,
 };
+use rift_syntax::{EcmaScriptKeyword, EcmaScriptNodeKind, EcmaScriptSymbolKind};
 
 pub(crate) use captured_rows::{CapturedRows, ProjectSymbolOrdinals};
 pub(crate) use external::ExternalOccurrence;
@@ -132,6 +141,10 @@ pub(crate) struct StaticOccurrence {
 pub(crate) struct StaticResolution {
     /// A stopped pass must never become part of a publication.
     pub(crate) cancelled: bool,
+    /// Publish this pass, but ask its unanswered questions again at the next build.
+    pub(crate) limited: bool,
+    /// An overlay may take all Rust rows from the base only if those lookups finished.
+    pub(crate) rust_limited: bool,
     pub(crate) occurrences: OccurrenceRows,
     /// Syntactic local candidates proved to be imported constant patterns.
     pub(crate) rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
@@ -342,6 +355,9 @@ pub(crate) struct StaticResolution {
     pub(crate) replay: Option<Arc<StaticReplay>>,
     /// The files this pass did not resolve: their rows are the earlier publication's.
     pub(crate) left_to_base: BTreeSet<ProjectPath>,
+    /// Files whose rows were taken from the previous overlay. These must stay
+    /// in this overlay even when they have no rows and the base does.
+    pub(crate) from_overlay: BTreeSet<ProjectPath>,
     /// Those of [`Self::left_to_base`] whose rows name a declaration that moved since.
     pub(crate) placed_again: BTreeSet<ProjectPath>,
     /// The present places of these declarations.
@@ -551,16 +567,27 @@ fn resolve_by_prepared<'source>(
         operation = "analysis.static_prepare",
         { Index::new_prepared(graph, documents, namespace, &mut work, previous) }
     ) else {
+        let cancelled = namespace.cancelled();
+        if !cancelled && !edge_calls.is_empty() {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.static_prepare",
+                files = edge_calls.len(),
+                "Could not prepare static analysis. No static edges are available for these files"
+            );
+        }
         for coverage in edge_calls.values_mut() {
             coverage.unavailable = true;
         }
         let unavailable = StaticResolution {
+            cancelled,
             edge_calls,
             ..StaticResolution::default()
         };
         return unavailable;
     };
     let mut resolution = StaticResolution {
+        limited: index.python.limited,
         unavailable_sources: index.unavailable_sources,
         edge_calls,
         ..StaticResolution::default()
@@ -593,15 +620,34 @@ fn resolve_late<'source>(
     mut resolution: StaticResolution,
 ) -> StaticResolution {
     append_deferred_ecmascript(&mut resolution);
-    resolve_rust_late(index, shared, namespace, &mut work, &mut resolution);
-    external::admit_declared(namespace, &mut resolution.external);
+    let earlier = index.left_to_base.get().and_then(|left| left.earlier_rust);
+    if earlier.is_none() && !index.leaves_rust_to_base() {
+        resolve_rust_late(index, shared, namespace, &mut work, &mut resolution);
+    }
+    external::admit_declared(&index.owners, &mut resolution.external);
     resolution.python_comprehension_start =
         resolution.append_python_rows(PythonStage::Comprehensions);
     resolution.javascript_callback_pattern_start = append_late_occurrences(
         &mut resolution.occurrences,
         &mut resolution.deferred_javascript_callback_patterns,
     );
-    resolve_late_after_rust(index, work, resolution)
+    let mut resolution = resolve_late_after_rust(index, work, resolution);
+    if let Some(left) = index.left_to_base.get()
+        && let Some(overlay) = earlier.or(left.earlier_javascript)
+    {
+        let files = index.files.values().filter(|file| match file.language {
+            Some(ShippedLanguage::Rust) => earlier.is_some(),
+            Some(language) if language.is_ecmascript() => {
+                left.earlier_javascript.is_some()
+                    && !left
+                        .javascript_from_base
+                        .contains(file.document.path.as_str())
+            }
+            _ => false,
+        });
+        overlay.restate_overlay_rows(&mut resolution, files.map(|file| file.document.path));
+    }
+    resolution
 }
 
 /// Adds the late Rust passes of every file, and the uses of the sources several crates
@@ -871,9 +917,11 @@ type PythonAppends = Vec<(ByteRange, ByteRange)>;
 #[derive(Debug)]
 struct Work {
     used: usize,
-    python_depth: u8,
+    scratch: crate::resolution_budget::Scratch,
+    python_depth: usize,
+    python_importing: bool,
     /// Python expressions whose stated type is being read, by file and range.
-    python_expressions: Vec<(usize, ByteRange)>,
+    python_expressions: BTreeSet<(usize, ByteRange)>,
     /// The `append` calls read for each Python list, by file and name.
     python_appends: BTreeMap<(usize, ByteRange), Option<PythonAppends>>,
     /// Whether the assignments of one Python attribute are being compared.
@@ -883,66 +931,149 @@ struct Work {
     /// Whether a function without a return annotation gives no class.
     python_written: bool,
     python_reads: python_edges::lookups::Reads,
-    javascript_depth: u8,
+    /// Active type and value questions, by lookup site, source path and expression.
+    javascript_active: BTreeSet<(&'static str, u32, usize, ByteRange)>,
     javascript_reads: javascript_lookups::Reads,
     rust_owners: rust::ReceiverOwners,
     jvm: jvm::Guard,
+}
+
+impl crate::resolution_budget::Scratch {
+    fn at(&mut self, bytes: usize, file: &File<'_>, range: ByteRange) -> Option<()> {
+        self.reserve(
+            bytes,
+            file.document.path.as_str(),
+            file.text(range).unwrap_or_default(),
+        )
+    }
 }
 
 impl Work {
     fn new() -> Self {
         Self {
             used: 0,
+            scratch: crate::resolution_budget::Scratch::new(),
             python_depth: 0,
-            python_expressions: Vec::new(),
+            python_importing: false,
+            python_expressions: BTreeSet::new(),
             python_appends: BTreeMap::new(),
             python_comparing: false,
             python_called: None,
             python_written: false,
             python_reads: python_edges::lookups::Reads::default(),
-            javascript_depth: 0,
+            javascript_active: BTreeSet::new(),
             javascript_reads: javascript_lookups::Reads::default(),
             rust_owners: rust::ReceiverOwners::default(),
             jvm: jvm::Guard::default(),
         }
     }
 
-    /// Runs one lookup of a value or a type below a question of
-    /// [`Index::javascript_answer`], refusing past a fixed nesting depth. Each question starts
-    /// again from none, so the depth bounds what one question follows without another one.
-    fn javascript_lookup<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
-        const DEPTH_MAX: u8 = 16;
-        if self.javascript_depth >= DEPTH_MAX {
+    /// Follows a chain of expression ranges without nesting calls. Active
+    /// sites stay indexed until the entire chain has answered.
+    #[track_caller]
+    fn javascript_chain<T>(
+        &mut self,
+        file: &File<'_>,
+        mut range: ByteRange,
+        mut read: impl FnMut(&mut Self, ByteRange, &mut Option<ByteRange>) -> Option<T>,
+    ) -> Option<T> {
+        let caller = std::panic::Location::caller();
+        let mut keys = Vec::new();
+        let mut scratch = crate::resolution_budget::Scratch::new();
+        let found = loop {
+            let key = (
+                caller.file(),
+                caller.line(),
+                file.document.path.as_str().as_ptr() as usize,
+                range,
+            );
+            if scratch
+                .at(5 * std::mem::size_of_val(&key), file, range)
+                .is_none()
+                || !self.javascript_active.insert(key)
+            {
+                break None;
+            }
+            keys.push(key);
+            let mut next = None;
+            let answer = read(self, range, &mut next);
+            let Some(at) = next else {
+                break answer;
+            };
+            range = at;
+        };
+        for key in keys {
+            self.javascript_active.remove(&key);
+        }
+        found
+    }
+
+    /// Re-entering the same operation on the same expression is a cycle.
+    /// The caller distinguishes, for example, reading a type from reading a value.
+    #[track_caller]
+    fn javascript_lookup<T>(
+        &mut self,
+        file: &File<'_>,
+        range: ByteRange,
+        lookup: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        let caller = std::panic::Location::caller();
+        let key = (
+            caller.file(),
+            caller.line(),
+            file.document.path.as_str().as_ptr() as usize,
+            range,
+        );
+        self.scratch.ready()?;
+        if !self.javascript_active.insert(key) {
             return None;
         }
-        self.javascript_depth += 1;
         let result = lookup(self);
-        self.javascript_depth -= 1;
+        self.javascript_active.remove(&key);
         result
     }
 
-    fn python_lookup<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
-        const DEPTH_MAX: u8 = 32;
+    /// Only start a retry at an outer question, where no suspended caller
+    /// depends on a cached answer to make progress.
+    fn with_cached_answers<T>(&mut self, mut read: impl FnMut(&mut Self) -> T) -> T {
+        if !self.scratch.is_empty() {
+            if let Some(result) = crate::resolution_budget::Lookup::try_cached(|| read(self)) {
+                return result;
+            }
+            self.discard_answers();
+        }
+        read(self)
+    }
+
+    fn discard_answers(&mut self) {
+        self.javascript_reads = javascript_lookups::Reads::default();
+        self.python_reads.discard();
+        self.scratch = crate::resolution_budget::Scratch::new();
+    }
+
+    fn python_lookup<T>(&mut self, mut lookup: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
         if self.python_reads.waits() {
             return None;
         }
-        if self.python_depth >= DEPTH_MAX
-            || self.python_reads.run >= python_edges::lookups::LOOKUPS_MAX
-        {
-            self.python_reads.refusals.cuts += 1;
+        self.scratch.ready()?;
+        let attempt = crate::resolution_budget::Lookup::start();
+        self.python_depth += 1;
+        let result = if self.python_depth == 1 {
+            self.with_cached_answers(lookup)
+        } else {
+            lookup(self)
+        };
+        self.python_depth -= 1;
+        if attempt.refused() {
+            if self.python_depth == 0 {
+                self.discard_answers();
+            }
             return None;
         }
-        self.python_reads.run += 1;
-        self.python_depth += 1;
-        let result = lookup(self);
-        self.python_depth -= 1;
         if self.python_depth == 0 {
-            let is_cut = self.python_reads.run >= python_edges::lookups::LOOKUPS_MAX;
-            // The next lookup does not depend on this one.
-            self.python_reads.end();
-            // A write of a member that was not read would count as no write of it, so a
-            // lookup that used up its bound finds nothing.
-            if is_cut {
+            let incomplete = self.python_reads.refusals.cuts != 0;
+            self.python_reads.end(&mut self.scratch);
+            if incomplete {
                 return None;
             }
         }
@@ -953,19 +1084,44 @@ impl Work {
     /// on it states none.
     fn python_expression<T>(
         &mut self,
-        file: &str,
+        file: &File<'_>,
         range: ByteRange,
-        lookup: impl FnOnce(&mut Self) -> Option<T>,
+        mut lookup: impl FnMut(&mut Self, ByteRange, &mut Option<ByteRange>) -> Option<T>,
     ) -> Option<T> {
-        let expression = (file.as_ptr() as usize, range);
-        if self.python_expressions.contains(&expression) {
-            self.python_reads.refusals.cycles += 1;
-            return None;
-        }
-        self.python_expressions.push(expression);
-        let result = self.python_lookup(lookup);
-        self.python_expressions.pop();
-        result
+        // Keep aliases active until the last expression answers. A long chain
+        // spends scratch space, without a stack frame per assignment.
+        self.python_lookup(|work| {
+            let mut range = range;
+            let mut active = Vec::new();
+            let mut scratch = crate::resolution_budget::Scratch::new();
+            let result = loop {
+                let key = (file.document.path.as_str().as_ptr() as usize, range);
+                if scratch
+                    .at(5 * std::mem::size_of_val(&key), file, range)
+                    .is_none()
+                {
+                    break None;
+                }
+                if !work.python_expressions.insert(key) {
+                    work.python_reads.refusals.cycles += 1;
+                    break None;
+                }
+                active.push(key);
+                let mut next = None;
+                let found = lookup(work, range, &mut next);
+                let Some(alias) = next else {
+                    break found;
+                };
+                if work.python_reads.waits() {
+                    break None;
+                }
+                range = alias;
+            };
+            for key in active {
+                work.python_expressions.remove(&key);
+            }
+            result
+        })
     }
 
     /// Compares the assignments of one Python attribute. The attributes their values read are
@@ -1054,6 +1210,15 @@ impl Target<'_> {
     }
 
     fn admitted_path(self) -> Option<Vec<String>> {
+        // Namespace suffixes select a physical declaration after Rust name lookup.
+        if ShippedLanguage::of(self.file.facts.language()) == Some(ShippedLanguage::Rust)
+            && let Some(anchor) = self
+                .file
+                .placement
+                .logical_identity(&self.symbol.qualified_name)
+        {
+            return Some(anchor.path().as_components().to_vec());
+        }
         Some(self.admitted_identity()?.path().as_components().to_vec())
     }
 
@@ -1075,18 +1240,29 @@ type ScopedBindings<'source> = EnclosingDefinitions<Vec<&'source StaticBinding>>
 /// through its scopes, so a lookup costs the scopes around the position.
 const SCANNED_BINDINGS_MAX: usize = 16;
 
+/// Keep the selected configuration separate from the builds in which the item can occur.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ItemCondition {
+    selected: crate::analyzer::module::RustAdmission,
+    builds: crate::analyzer::module::RustAdmission,
+}
+
 /// The contribution that stands for a member declared several times (D38): one declaration
 /// beside members assigned to its class (`on: Handler` and `this.on = ...`), or members
 /// assigned only. Any other repetition, such as overloads, stays ambiguous.
 fn member_contribution<'source>(
     mut candidates: impl Iterator<Item = &'source SyntaxSymbol> + Clone,
 ) -> Option<&'source SyntaxSymbol> {
-    let assigned =
-        |symbol: &SyntaxSymbol| symbol.syntax_element_kind == Some("assignment_expression");
+    let assigned = |symbol: &SyntaxSymbol| {
+        symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+    };
     if !candidates.clone().any(assigned)
-        || !candidates
-            .clone()
-            .all(|symbol| matches!(symbol.kind, "method" | "property"))
+        || !candidates.clone().all(|symbol| {
+            matches!(
+                EcmaScriptSymbolKind::parse(symbol.kind),
+                Some(EcmaScriptSymbolKind::Method | EcmaScriptSymbolKind::Property)
+            )
+        })
     {
         return None;
     }
@@ -1112,15 +1288,22 @@ struct File<'source> {
     /// The shipped language of `document`, read once for every lookup in the file.
     language: Option<ShippedLanguage>,
     facts: &'source StaticFacts,
+    /// The nearest package directory, borrowed from the importing path. A fresh
+    /// selection starts empty even when it carries the previous file's facts.
+    javascript_package: OnceLock<Option<&'source str>>,
     /// The other crate, by its position among the file's crate keys after the first, whose
     /// module tree this reading of a Rust file follows; `None` reads it in its own crate.
     rust_crate_context: Option<usize>,
-    /// A module file selected only in the project test build.
-    rust_test_module: OnceLock<()>,
+    /// The builds that select this module file.
+    rust_placement: OnceLock<crate::analyzer::module::RustAdmission>,
     /// Effective conditions by boundary, also for carried files without lookup tables.
-    rust_admissions: OnceLock<Box<[(u64, crate::analyzer::module::RustAdmission)]>>,
+    rust_admissions: OnceLock<rust::Admissions>,
+    /// The conditions around written sites, including the module declaring this file.
+    rust_guards: OnceLock<Box<conditional_rust::Scopes>>,
     /// Rust modules this file's conditional item chains declare, with their admission.
-    chain_modules: BTreeMap<&'source str, Option<bool>>,
+    chain_modules: BTreeMap<&'source str, crate::analyzer::module::RustAdmission>,
+    /// Ordered textual macro definitions, scope changes and opaque arguments.
+    rust_macro_scopes: OnceLock<rust::MacroScopes<'source>>,
     /// The Rust implementations around a position, each by its place in the file. Built by
     /// the first lookup; a file nobody looks into has none.
     implementations: OnceLock<EnclosingDefinitions<usize>>,
@@ -1259,6 +1442,8 @@ struct FileTables<'source> {
     python_deletions: BTreeMap<(&'source str, ByteRange), Vec<&'source PythonDeletion>>,
     /// The end of each part that the enclosing scope evaluates, by scope and start.
     python_evaluated_outside: BTreeMap<(ByteRange, u64), u64>,
+    /// Python assignment targets, including the whole left side of a chain.
+    python_targets: EnclosingDefinitions<ByteRange>,
     /// The Python lambdas, comprehensions and generator expressions around a position.
     python_expressions: EnclosingDefinitions<ByteRange>,
     /// The unread ranges of a Rust file, or of a Python file with an error, around a position.
@@ -1307,7 +1492,7 @@ struct FileTables<'source> {
     exports: Option<javascript_exports::ExportBindings<'source>>,
     member_writes: MemberWrites<'source>,
     unknown_member_writes: BTreeSet<Option<&'source str>>,
-    conditions: Vec<(ByteRange, crate::analyzer::module::RustAdmission)>,
+    conditions: Vec<(ByteRange, ItemCondition)>,
     /// The places of the heritage edges in the file, in the order of the declarations the
     /// edges start at. Built by the first lookup, like `implementations`.
     heritage: OnceLock<Vec<usize>>,
@@ -1317,29 +1502,45 @@ struct FileTables<'source> {
 type MemberWrites<'source> =
     BTreeMap<(ByteRange, Option<std::borrow::Cow<'source, str>>), Option<u64>>;
 
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct WriteTarget<'source> {
+    /// A constructor or prototype write can replace any property.
+    property: Option<&'source str>,
+    /// Start of the only possible declaration, or a receiver that needs resolution.
+    owner: Option<u64>,
+}
+
 #[derive(Default)]
 struct AssignmentTargets<'source> {
     names: BTreeSet<&'source str>,
     /// Start offsets of the writes to each plain name.
     name_writes: BTreeMap<&'source str, Vec<u64>>,
     members: BTreeSet<(&'source str, std::borrow::Cow<'source, str>)>,
-    /// Named writes by property and then assignment ordinal. A write to
-    /// the constructor or prototype matters to every property and sorts first.
-    member_writes: Vec<(Option<&'source str>, usize)>,
+    /// Assignment ordinals in source order within each target.
+    member_writes: Vec<(WriteTarget<'source>, usize)>,
     unknown: bool,
 }
 
 impl<'source> AssignmentTargets<'source> {
-    fn add(&mut self, target: &'source str, start: u64, ordinal: usize) {
+    fn add(
+        &mut self,
+        target: &'source str,
+        start: u64,
+        ordinal: usize,
+        owner: impl FnOnce(&str) -> Option<u64>,
+    ) {
         let target = target.trim();
         if target.starts_with('(') || target.contains(['[', ']', '\\', '/']) {
             self.unknown = true;
         }
-        if let Some((_, Some(property))) = written_member(target) {
+        if let Some((receiver, Some(property))) = written_member(target) {
             use rift_syntax::EcmaScriptWellKnownName::{Constructor, Prototype};
             let specific = property != Constructor.as_str() && property != Prototype.as_str();
-            self.member_writes
-                .push((specific.then_some(property), ordinal));
+            let key = WriteTarget {
+                property: specific.then_some(property),
+                owner: owner(receiver),
+            };
+            self.member_writes.push((key, ordinal));
         }
         let Some((receiver, path)) = target.split_once('.') else {
             self.names.insert(target);
@@ -1352,23 +1553,32 @@ impl<'source> AssignmentTargets<'source> {
         }
     }
 
-    /// Merge the writes specific to this member with the ones that can
-    /// replace any member. Preserve the order of the original lookups.
-    fn writes_to(&self, member: &str) -> impl Iterator<Item = usize> + '_ {
+    /// A write can apply to one property or all of them, and to one receiver
+    /// or several. Merge the four runs by ordinal so resolution asks the same
+    /// questions in the same order up to the first replacement.
+    fn writes_to(&self, member: &str, owner: u64) -> impl Iterator<Item = usize> + '_ {
         let rows = &self.member_writes;
-        let (shared, named) = rows.split_at(rows.partition_point(|(key, _)| key.is_none()));
-        let start = named.partition_point(|(key, _)| *key < Some(member));
-        let rest = &named[start..];
-        let count = rest.partition_point(|(key, _)| *key == Some(member));
-        let mut specific = rest[..count].iter().peekable();
-        let mut common = shared.iter().peekable();
+        let mut runs = [
+            (None, None),
+            (None, Some(owner)),
+            (Some(member), None),
+            (Some(member), Some(owner)),
+        ]
+        .map(|(property, owner)| {
+            let target = WriteTarget { property, owner };
+            let start = rows.partition_point(|(key, _)| *key < target);
+            let rest = &rows[start..];
+            let count = rest.partition_point(|(key, _)| *key == target);
+            &rest[..count]
+        });
         std::iter::from_fn(move || {
-            match (specific.peek(), common.peek()) {
-                (Some(a), Some(b)) if a.1 < b.1 => specific.next(),
-                (_, Some(_)) => common.next(),
-                _ => specific.next(),
-            }
-            .map(|&(_, ordinal)| ordinal)
+            let run = runs
+                .iter_mut()
+                .filter(|run| !run.is_empty())
+                .min_by_key(|run| run[0].1)?;
+            let (&(_, ordinal), rest) = run.split_first()?;
+            *run = rest;
+            Some(ordinal)
         })
     }
 }
@@ -1499,6 +1709,7 @@ impl<'source> FileTables<'source> {
             python_whole: python_edges::WholeFile::Module,
             python_deletions: BTreeMap::new(),
             python_evaluated_outside: BTreeMap::new(),
+            python_targets: EnclosingDefinitions::new([]),
             python_expressions: EnclosingDefinitions::new([]),
             unread_ranges: EnclosingDefinitions::new([]),
             python_loops: EnclosingDefinitions::new([]),
@@ -1578,21 +1789,31 @@ impl<'source> File<'source> {
                 configuration,
             );
         }
-        let mut conditions = Vec::new();
-        for item in facts.conditional_items() {
-            work.charge();
-            conditions.push((
-                item.range,
-                file.text(item.attribute)
-                    .zip(configuration)
-                    .map(|(text, configuration)| configuration.readings(text))
-                    .unwrap_or_default(),
-            ));
-        }
-        file.conditions = conditions;
+        work.used = work.used.saturating_add(facts.conditional_items().len());
+        file.conditions = file.read_conditions(configuration);
         file.index(admitted_binding, work, previous)?;
         file.prepared = work.used.saturating_sub(before);
         Some(file)
+    }
+
+    fn read_conditions(
+        &self,
+        configuration: Option<&crate::analyzer::module::RustConfiguration<'_>>,
+    ) -> Vec<(ByteRange, ItemCondition)> {
+        let mut conditions = Vec::new();
+        for item in self.facts.conditional_items() {
+            conditions.push((
+                item.range,
+                self.text(item.attribute)
+                    .zip(configuration)
+                    .map(|(text, configuration)| ItemCondition {
+                        selected: configuration.readings(text),
+                        builds: configuration.possible_builds(text),
+                    })
+                    .unwrap_or_default(),
+            ));
+        }
+        conditions
     }
 
     /// A file that is as `source`, captured for the previous publication, describes it.
@@ -1606,10 +1827,13 @@ impl<'source> File<'source> {
             document,
             language: document.language(),
             facts,
+            javascript_package: OnceLock::new(),
             rust_crate_context: None,
-            rust_test_module: OnceLock::new(),
+            rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
+            rust_guards: OnceLock::new(),
             chain_modules: BTreeMap::new(),
+            rust_macro_scopes: OnceLock::new(),
             implementations: OnceLock::new(),
             rust_imports: OnceLock::new(),
             rust_headers: OnceLock::new(),
@@ -1635,10 +1859,13 @@ impl<'source> File<'source> {
             document,
             language,
             facts,
+            javascript_package: OnceLock::new(),
             rust_crate_context: None,
-            rust_test_module: OnceLock::new(),
+            rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
+            rust_guards: OnceLock::new(),
             chain_modules: BTreeMap::new(),
+            rust_macro_scopes: OnceLock::new(),
             implementations: OnceLock::new(),
             rust_imports: OnceLock::new(),
             rust_headers: OnceLock::new(),
@@ -1677,6 +1904,7 @@ impl<'source> File<'source> {
         self.index_python_deletions(work)?;
         self.index_bindings(work)?;
         self.index_symbols(admitted_binding, work, previous)?;
+        self.index_written_types(work)?;
         self.index_javascript_members(work)?;
         self.callbacks = javascript_callbacks::Callbacks::index(self.facts, work);
         Some(())
@@ -1778,7 +2006,7 @@ impl<'source> File<'source> {
                 continue;
             }
             work.charge();
-            if self.inactive(binding.name) {
+            if self.skip_site(binding.name) {
                 continue;
             }
             let name = self.text(binding.name)?;
@@ -1856,7 +2084,7 @@ impl<'source> File<'source> {
             }
             self.index_python_operations(work);
         }
-        self.index_written_types(work)
+        Some(())
     }
 
     fn index_python_operations(&mut self, work: &mut Work) {
@@ -1925,12 +2153,25 @@ impl<'source> File<'source> {
             work.charge();
             self.type_signatures.insert(signature);
         }
+        if self.language == Some(ShippedLanguage::Python) {
+            let mut targets = Vec::new();
+            for &range in self.facts.assignments() {
+                work.charge();
+                targets.push((range.start, range.end, range));
+            }
+            self.python_targets = EnclosingDefinitions::new(targets);
+            return Some(());
+        }
+        let mut assignments = AssignmentTargets::default();
         for (ordinal, range) in self.facts.assignments().iter().enumerate() {
             work.charge();
             let target = self.text(*range)?;
-            self.assignments.add(target, range.start, ordinal);
+            assignments.add(target, range.start, ordinal, |receiver| {
+                self.javascript_write_owner(receiver)
+            });
         }
-        self.assignments.member_writes.sort_unstable();
+        assignments.member_writes.sort_unstable();
+        self.assignments = assignments;
         Some(())
     }
 
@@ -2137,7 +2378,7 @@ impl<'source> File<'source> {
                 package_bindings.push(ordinal);
                 continue;
             }
-            if self.inactive(symbol.item_range) {
+            if self.skip_site(symbol.item_range) {
                 continue;
             }
             work.charge();
@@ -2154,7 +2395,9 @@ impl<'source> File<'source> {
                 }
                 _ => candidates.push(ordinal),
             }
-            if symbol.name == "default" && symbol.name_range != Some(symbol.item_range) {
+            if symbol.name == EcmaScriptKeyword::Default.as_str()
+                && symbol.name_range != Some(symbol.item_range)
+            {
                 ranges
                     .entry(symbol.item_range)
                     .and_modify(|entry| *entry = None)
@@ -2359,6 +2602,19 @@ impl<'source> File<'source> {
         )
     }
 
+    // A call in an unplaced method must not fall through to its module.
+    fn unidentified_rust_caller(&self, role: ReferenceRole, range: ByteRange) -> bool {
+        role == ReferenceRole::Call
+            && self.language == Some(ShippedLanguage::Rust)
+            && self.enclosing_callable(range).is_some_and(|caller| {
+                caller
+                    .file
+                    .placement
+                    .logical_identity_for_symbol(caller.symbol)
+                    .is_none()
+            })
+    }
+
     fn enclosing_callable(&self, range: ByteRange) -> Option<Target<'source>> {
         Some(Target {
             file: self.document,
@@ -2465,9 +2721,19 @@ impl<'source> File<'source> {
                 .filter(|symbol| !RustSymbolKind::Impl.matches(symbol.kind));
             let selected = declarations.next().or_else(|| candidates.next())?;
             if declarations.next().is_some() {
-                return None;
+                let mut owners = candidates.filter(|symbol| {
+                    RustSymbolKind::Module.matches(symbol.kind)
+                        || (!RustSymbolKind::Impl.matches(symbol.kind)
+                            && symbol.kinds.contains(&SymbolKind::Type))
+                });
+                let owner = owners.next()?;
+                if owners.next().is_some() {
+                    return None;
+                }
+                owner
+            } else {
+                selected
             }
-            selected
         } else if language != Some(ShippedLanguage::Python) && candidates.len() != 1 {
             member_contribution(candidates)?
         } else {
@@ -2488,11 +2754,19 @@ impl<'source> File<'source> {
     }
 
     fn blocked(&self, position: u64) -> bool {
+        self.blocked_at(position, None)
+    }
+
+    /// Only the textual macro lookup can read the name of its own invocation.
+    fn blocked_at(&self, position: u64, invocation: Option<ByteRange>) -> bool {
         if self.unread_ranges.is_empty() {
             return self.unsupported().any(|scope| scope.contains(position));
         }
         self.unread_around(position, position.saturating_add(1))
-            .any(|scope| !self.python_inner_scope(scope, position))
+            .any(|scope| {
+                !self.python_inner_scope(scope, position)
+                    && !self.rust_macro_site(scope, position, invocation)
+            })
     }
 
     /// Indexes the unread ranges, so a lookup in a file with many of them does not read each.
@@ -2733,7 +3007,7 @@ struct Index<'source> {
     rust_input: ModulePlacementInput<'source>,
     /// The files whose rows the caller reads from the earlier publication, set before
     /// the first file is resolved. Unset, every file is resolved.
-    left_to_base: OnceLock<BTreeSet<&'source str>>,
+    left_to_base: OnceLock<LeftToBase<'source>>,
     /// The earlier tables a namespace build on first use reuses.
     rust_prior: replay::RustTables,
     /// The work charged while preparing Rust namespaces.
@@ -2762,6 +3036,20 @@ struct Index<'source> {
     /// Work every file pass performed, joined or not.
     #[cfg(test)]
     performed: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+struct LeftToBase<'source> {
+    paths: BTreeSet<&'source str>,
+    /// Leave shared Rust sources to the base as well.
+    all_rust: bool,
+    /// When the Rust inputs match the preceding overlay instead, that overlay
+    /// supplies the files for which it answered, and the base supplies the rest.
+    earlier_rust: Option<&'source crate::WorkspaceSemantics>,
+    /// The overlay that supplied the ECMAScript passes left out of this build.
+    earlier_javascript: Option<&'source crate::WorkspaceSemantics>,
+    /// Settled passes whose positions come from the base, even after an overlay.
+    javascript_from_base: BTreeSet<&'source str>,
 }
 
 /// The Rust namespaces of one preparation, built now or deferred to first use.
@@ -2971,13 +3259,24 @@ impl<'source> Index<'source> {
             #[cfg(test)]
             performed: std::sync::atomic::AtomicUsize::new(0),
         };
-        let mut succession = previous
-            .map(|previous| previous.succession(&index, documents.1))
-            .unwrap_or_default();
-        let jvm = replay::jvm::Names::prepare(&index, previous);
-        index.jvm = jvm;
-        replay::python::prepare(&mut index, previous, &mut succession, work);
+        let succession = index.prepare_replay(previous, work)?;
         Some((index, succession))
+    }
+
+    fn prepare_replay(
+        &mut self,
+        previous: Option<&StaticReplay>,
+        work: &mut Work,
+    ) -> Option<replay::Succession> {
+        let mut succession = previous
+            .map(|previous| previous.succession(self, self.rust_shared))
+            .unwrap_or_default();
+        self.jvm = replay::jvm::Names::prepare(self, previous);
+        let namespace = self.rust_input;
+        replay::python::prepare(self, previous, &mut succession, work, &|| {
+            namespace.cancelled()
+        });
+        (!namespace.cancelled()).then_some(succession)
     }
 
     fn admitted_binding(
@@ -3074,7 +3373,11 @@ impl<'source> Index<'source> {
     fn leaves_to_base(&self, path: &ProjectPath) -> bool {
         self.left_to_base
             .get()
-            .is_some_and(|left| left.contains(path.as_str()))
+            .is_some_and(|left| left.paths.contains(path.as_str()))
+    }
+
+    fn leaves_rust_to_base(&self) -> bool {
+        self.left_to_base.get().is_some_and(|left| left.all_rust)
     }
 
     /// Settles which files stay with the base, and which of them take the present places of
@@ -3093,7 +3396,7 @@ impl<'source> Index<'source> {
             .files
             .values()
             .map(|file| file.document.path)
-            .filter(|path| left.contains(path.as_str()))
+            .filter(|path| left.paths.contains(path.as_str()))
             .cloned()
             .collect();
         let placed_again = settled.intersection(&resolution.left_to_base);
@@ -3108,12 +3411,18 @@ impl<'source> Index<'source> {
         run: &[&File<'source>],
         replay: Option<&replay::Replay<'_, 'source>>,
         edge_calls: &BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
-    ) -> Vec<replay::FileOutput> {
-        let resolve = |file: &&File<'source>| match replay {
-            Some(replay) => replay.file(file, edge_calls),
-            None => {
-                replay::FileOutput::Computed(self.resolve_file_apart(file, edge_calls), None, 0)
-            }
+    ) -> Option<Vec<replay::FileOutput>> {
+        let budget = crate::ResolutionBudget::current();
+        let resolve = |file: &&File<'source>| {
+            budget.ready()?;
+            Some(budget.enter(|| {
+                if let Some(replay) = replay {
+                    replay.file(file, edge_calls)
+                } else {
+                    let apart = self.resolve_file_apart(file, edge_calls);
+                    replay::FileOutput::Computed(apart, None, 0)
+                }
+            }))
         };
         // Most files give a held result at once, and the others often lie side by side, so
         // a piece of several files would leave most of the work to one worker.
@@ -3150,7 +3459,11 @@ impl<'source> Index<'source> {
                 return;
             }
             let started = Instant::now();
-            let resolved = self.resolve_primary_group(run, replay.as_ref(), &resolution.edge_calls);
+            let Some(resolved) =
+                self.resolve_primary_group(run, replay.as_ref(), &resolution.edge_calls)
+            else {
+                return;
+            };
             evaluation += started.elapsed();
             #[cfg(test)]
             tests::PRIMARY_BATCH.set(tests::PRIMARY_BATCH.get().max(resolved.len()));
@@ -3159,6 +3472,9 @@ impl<'source> Index<'source> {
             for (file, output) in run.iter().zip(resolved) {
                 if self.rust_input.cancelled() {
                     resolution.cancelled = true;
+                    return;
+                }
+                if crate::ResolutionBudget::current().ready().is_none() {
                     return;
                 }
                 work.charge();
@@ -3462,7 +3778,9 @@ impl<'source> Index<'source> {
                 },
             );
         }
+        let attempt = crate::resolution_budget::Lookup::start();
         let deferred_references = self.resolve_file(file, &mut work, &mut resolution);
+        resolution.limited |= attempt.out_of_memory();
         let used = work.used;
         #[cfg(test)]
         self.performed
@@ -3484,15 +3802,16 @@ impl<'source> Index<'source> {
         let calls = file.facts.calls();
         let found = each_site(file, calls.len(), work, |at, work| {
             let call = &calls[at];
-            if file.inactive(call.range) {
+            if file.skip_site(call.range) {
                 return None;
             }
             work.charge();
             if replay::jvm::is_jvm(file.language)
                 && let Some((occurrence, further)) = self.jvm_call_occurrences(file, call, work)
             {
-                return Some((Some(occurrence), further, None));
+                return Some(Ok((Some(occurrence), further, None)));
             }
+            let attempt = crate::resolution_budget::Lookup::start();
             let mut occurrence = self.call_occurrence(file, call, work);
             if file
                 .document
@@ -3502,8 +3821,11 @@ impl<'source> Index<'source> {
             {
                 occurrence.edge_from = self.javascript_call_from(file, call.range, work);
             }
+            if attempt.refused() {
+                return Some(Err(attempt.out_of_memory()));
+            }
             if occurrence.is_some() {
-                return Some((occurrence, Vec::new(), None));
+                return Some(Ok((occurrence, Vec::new(), None)));
             }
             let external = self.external_call(file, call, work).and_then(|target| {
                 self.external_occurrence(
@@ -3515,45 +3837,39 @@ impl<'source> Index<'source> {
                     work,
                 )
             });
-            Some((None, Vec::new(), external))
+            Some(if attempt.refused() {
+                Err(attempt.out_of_memory())
+            } else {
+                Ok((None, Vec::new(), external))
+            })
         });
         if file.language == Some(ShippedLanguage::Rust) {
             file.rust_call_owners.finish();
         }
+        let mut test = None;
         for (call, found) in calls.iter().zip(found) {
-            let Some((occurrence, further, external)) = found else {
+            let Some(found) = found else {
                 continue;
+            };
+            let (occurrence, further, external) = match found {
+                Ok(found) => found,
+                Err(retry) => {
+                    // A parallel piece has its own refusal counters.
+                    result.limited |= retry;
+                    let unit = file.document.placement.unit();
+                    if let Some(coverage) = result.edge_calls.get_mut(unit) {
+                        coverage.unresolved.push(call.range);
+                    }
+                    result.record_unit_kind(unit, None, EdgeKind::Calls);
+                    continue;
+                }
             };
             if let Some(external) = external {
                 result.external.push(external);
                 continue;
             }
-            if occurrence.is_none()
-                && call.callee == rift_syntax::StaticCallee::Direct
-                && file
-                    .document
-                    .language()
-                    .is_some_and(ShippedLanguage::is_ecmascript)
-            {
-                result.javascript_lexical_alias_candidates.push(*call);
-            }
-            if occurrence.is_none()
-                && !file.facts.assigned_calls().is_empty()
-                && matches!(call.callee, rift_syntax::StaticCallee::Member { .. })
-            {
-                result
-                    .javascript_assigned_members
-                    .push(javascript::AssignedMemberSite::Call(*call));
-            }
-            if occurrence.is_none()
-                && !file.rust_extern_aliases.is_empty()
-                && call.callee == rift_syntax::StaticCallee::Qualified
-            {
-                result
-                    .rust_extern_candidates
-                    .entry(file.document.placement.unit().clone())
-                    .or_default()
-                    .push(*call);
+            if occurrence.is_none() {
+                result.defer_call(file, call);
             }
             if !occurrence
                 .iter()
@@ -3563,10 +3879,19 @@ impl<'source> Index<'source> {
             {
                 coverage.unresolved.push(call.range);
             }
+            let other = occurrence
+                .as_ref()
+                .and_then(|first| self.test_call(file, call, first, &mut test));
             result.record_kind(occurrence, rift_protocol::read::EdgeKind::Calls);
             for occurrence in further {
                 result.record(Some(occurrence));
             }
+            if other.is_some() {
+                result.record_kind(other, rift_protocol::read::EdgeKind::Calls);
+            }
+        }
+        if let Some((_, test_work)) = test {
+            work.used = work.used.saturating_add(test_work.used);
         }
     }
 
@@ -3577,7 +3902,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) -> Option<DeferredReferences> {
         for range in file.unsupported() {
-            if file.inactive(*range) {
+            if file.skip_site(*range) {
                 continue;
             }
             work.charge();
@@ -3587,11 +3912,17 @@ impl<'source> Index<'source> {
         }
         self.resolve_file_calls(file, work, result);
         for edge in file.facts.heritage_edges() {
-            if file.inactive(edge.from) {
+            if file.skip_site(edge.from) {
                 continue;
             }
             work.charge();
-            let occurrence = self.edge_heritage_occurrence(file, edge, work);
+            let attempt = crate::resolution_budget::Lookup::start();
+            let occurrence =
+                work.with_cached_answers(|work| self.edge_heritage_occurrence(file, edge, work));
+            if attempt.refused() {
+                result.record_kind(None, edge.kind);
+                continue;
+            }
             if occurrence.is_none()
                 && let Some(external) = self.external_heritage(file, edge, work)
             {
@@ -3657,11 +3988,17 @@ impl<'source> Index<'source> {
             if matches!(binding.kind, StaticBindingKind::RustExternCrate { .. }) {
                 continue;
             }
-            if file.inactive(binding.name) {
+            if file.skip_site(binding.name) {
                 continue;
             }
             work.charge();
-            if let Some((range, target)) = self.import_target(file, binding, work) {
+            let attempt = crate::resolution_budget::Lookup::start();
+            let imported = self.import_target(file, binding, work);
+            if attempt.refused() {
+                result.record_unit_kind(file.document.placement.unit(), None, EdgeKind::Imports);
+                continue;
+            }
+            if let Some((range, target)) = imported {
                 let mut written = None;
                 let occurrence = target.and_then(|target| {
                     if file.language == Some(ShippedLanguage::Rust) {
@@ -3831,7 +4168,11 @@ impl<'source> Index<'source> {
         edge: &rift_syntax::HeritageEdge,
         work: &mut Work,
     ) -> Option<NormalizedTarget> {
-        let from = if file.language == Some(ShippedLanguage::Rust) {
+        let from = if file.language == Some(ShippedLanguage::Rust)
+            && edge.kind == rift_protocol::read::EdgeKind::Implements
+        {
+            self.rust_implementation_source(file, edge.from, work)?
+        } else if file.language == Some(ShippedLanguage::Rust) {
             self.edge_type_target(file, edge.from, work)?
         } else {
             file.target_at(edge.from)
@@ -3867,13 +4208,18 @@ impl<'source> Index<'source> {
         role: ReferenceRole,
         target: external::ExternalTarget,
     ) -> Option<ExternalOccurrence> {
+        if file.unidentified_rust_caller(role, range) {
+            return None;
+        }
         file.text(range)?;
         file.text(callee_range)?;
         let range = SourceRange::new(range.start, range.end).ok()?;
         file.document.facts.source_identity()?;
+        let (target_binding, target_revision) = target.pin.map(|pin| *pin).unzip();
+        let declared = target_binding.is_some();
         Some(ExternalOccurrence {
-            target_binding: None,
-            target_revision: None,
+            target_binding,
+            target_revision,
             binding: DeclarationBinding::new(file.document.placement.unit().clone(), range),
             target: target.address,
             target_owner: target.owner,
@@ -3882,7 +4228,7 @@ impl<'source> Index<'source> {
             role,
             edge_from: None,
             edge_kind: None,
-            declared: false,
+            declared,
         })
     }
 
@@ -3955,7 +4301,14 @@ impl<'source> Index<'source> {
         }
         match file.language {
             Some(language) if language.is_ecmascript() => self.javascript_call(file, call, work),
-            Some(ShippedLanguage::Rust) => self.rust().call(file, call, work),
+            Some(ShippedLanguage::Rust) => {
+                #[cfg(test)]
+                work.scratch.charge_call(
+                    file.document.path.as_str(),
+                    file.text(call.callee_range).unwrap_or_default(),
+                )?;
+                self.rust().call(file, call, work)
+            }
             Some(ShippedLanguage::Python) => self.edge_python_call(file, call, work),
             _ => None,
         }
@@ -3978,10 +4331,32 @@ impl<'source> Index<'source> {
             StaticBindingKind::PythonImport { .. } | StaticBindingKind::PythonModule { .. } => {
                 Some((
                     binding.name,
-                    self.edge_python_binding_target(file, binding, work),
+                    work.with_cached_answers(|work| {
+                        self.edge_python_binding_target(file, binding, work)
+                    }),
                 ))
             }
             _ => None,
+        }
+    }
+
+    /// Resolve the name in the type namespace before classifying its use.
+    fn occurrence_role(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        role: ReferenceRole,
+    ) -> ReferenceRole {
+        if role == ReferenceRole::Type
+            && file.language.is_some_and(ShippedLanguage::is_ecmascript)
+            && self
+                .javascript
+                .scopes_of(file)
+                .is_some_and(|scopes| scopes.expression_type(file, range))
+        {
+            ReferenceRole::Unknown
+        } else {
+            role
         }
     }
 
@@ -3993,8 +4368,15 @@ impl<'source> Index<'source> {
         role: ReferenceRole,
         target: Target<'source>,
     ) -> Option<StaticOccurrence> {
+        if file.unidentified_rust_caller(role, range)
+            || (role != ReferenceRole::Unknown
+                && !self.permits_reference(file, range.start, target))
+        {
+            return None;
+        }
         file.text(range)?;
         file.text(callee_range)?;
+        let role = self.occurrence_role(file, range, role);
         let range = SourceRange::new(range.start, range.end).ok()?;
         let (normalized, target_binding) = replay::occurrence_target(self, target)?;
         Some(StaticOccurrence {
@@ -4049,6 +4431,32 @@ impl<'source> Index<'source> {
 }
 
 impl StaticResolution {
+    /// Keep candidates that a later pass can answer once it has seen the other files.
+    fn defer_call(&mut self, file: &File<'_>, call: &StaticCall) {
+        if call.callee == rift_syntax::StaticCallee::Direct
+            && file
+                .document
+                .language()
+                .is_some_and(ShippedLanguage::is_ecmascript)
+        {
+            self.javascript_lexical_alias_candidates.push(*call);
+        }
+        if !file.facts.assigned_calls().is_empty()
+            && matches!(call.callee, rift_syntax::StaticCallee::Member { .. })
+        {
+            self.javascript_assigned_members
+                .push(javascript::AssignedMemberSite::Call(*call));
+        }
+        if !file.rust_extern_aliases.is_empty()
+            && call.callee == rift_syntax::StaticCallee::Qualified
+        {
+            self.rust_extern_candidates
+                .entry(file.document.placement.unit().clone())
+                .or_default()
+                .push(*call);
+        }
+    }
+
     /// Adds the Python stages between the deferred references and the module specifiers.
     fn append_python_tail(&mut self) {
         self.python_initializer_start = self.append_python_rows(PythonStage::AttrsKeywords);
@@ -4096,8 +4504,15 @@ impl StaticResolution {
         }
     }
 
+    pub(crate) fn note_limited_rust(&mut self) {
+        self.limited = true;
+        self.rust_limited = true;
+    }
+
     /// Adds one file's full result after the results of the files before it.
     fn join(&mut self, file: &File<'_>, mut apart: Self) {
+        self.limited |= apart.limited;
+        self.rust_limited |= apart.limited && file.language == Some(ShippedLanguage::Rust);
         self.occurrences.append_unsealed(&mut apart.occurrences);
         self.rust_pattern_locals
             .append(&mut apart.rust_pattern_locals);
@@ -4227,7 +4642,11 @@ pub(crate) fn each_position<R: Send>(
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::IntoParallelIterator;
-        (0..count).into_par_iter().map(run).collect()
+        let budget = crate::ResolutionBudget::current();
+        (0..count)
+            .into_par_iter()
+            .map(|at| budget.enter(|| run(at)))
+            .collect()
     }
     #[cfg(not(feature = "parallel"))]
     {
@@ -4427,6 +4846,8 @@ pub(crate) struct StaticBatch<'a> {
 
 pub(crate) const STATIC_BATCHES: usize = 72;
 
+type Replacement<'a, T> = Option<&'a dyn Fn(&T) -> Option<T>>;
+
 /// The `own` rows with those of `base` at the positions `taken`, batch by batch, and where
 /// each batch starts then. Rows come with the starts of their batches and the end of the last.
 /// Within a batch the rows are joined in the order of their files; the order inside a file
@@ -4436,7 +4857,7 @@ fn joined<T: Clone, const BOUNDS: usize>(
     (base, base_starts): (&OccurrenceRows<T>, &[usize; BOUNDS]),
     taken: &[Range<usize>],
     unit: impl Fn(&T) -> &rift_core::SourceUnitId,
-    replacement: impl Fn(&T) -> Option<T>,
+    replacement: Replacement<'_, T>,
 ) -> (OccurrenceRows<T>, [usize; BOUNDS]) {
     // Split the borrowed file runs at batch boundaries. Building a second
     // array of every occurrence here held three copies during a comparison.
@@ -4469,10 +4890,10 @@ fn joined<T: Clone, const BOUNDS: usize>(
             {
                 next += 1;
             }
-            rows.append_range(own.range(first..next), |_| None);
-            rows.append_range(base.range(run), &replacement);
+            rows.append_range(own.range(first..next), None);
+            rows.append_range(base.range(run), replacement);
         }
-        rows.append_range(own.range(next..end), |_| None);
+        rows.append_range(own.range(next..end), None);
         rows.seal();
     }
     (rows, starts)
@@ -4500,6 +4921,8 @@ impl BatchBoundaries {
 impl StaticResolution {
     /// Drops the rows of every file `keep` refuses. Each kept row stays in its batch.
     pub(crate) fn retain_units(&mut self, keep: impl Fn(&rift_core::SourceUnitId) -> bool) {
+        #[cfg(test)]
+        ANSWERING_ROWS.set(ANSWERING_ROWS.get() + self.occurrences.len() + self.external.len());
         let boundaries = self.batch_boundaries();
         let internal = self.occurrences.retain(|row| keep(row.binding.unit()));
         let external = self.external.retain(|row| keep(row.binding.unit()));
@@ -4507,6 +4930,14 @@ impl StaticResolution {
             internal: boundaries.internal.map(|position| internal[position]),
             external: boundaries.external.map(|position| external[position]),
         });
+    }
+
+    /// The file directory already names every run to discard.
+    pub(crate) fn omit_runs(&mut self, internal: Vec<Range<usize>>, external: Vec<Range<usize>>) {
+        let mut bounds = self.batch_boundaries();
+        self.occurrences.omit(internal, &mut bounds.internal);
+        self.external.omit(external, &mut bounds.external);
+        self.retained_boundaries = Some(bounds);
     }
 
     /// Adds the rows `base` states of the files `units`, at its positions `internal` and
@@ -4520,12 +4951,18 @@ impl StaticResolution {
     ) {
         let places = std::mem::take(&mut self.places);
         let (own, held) = (self.batch_boundaries(), base.batch_boundaries());
+        let place = |row: &StaticOccurrence| places.replacement(row);
+        let replacements: Replacement<'_, StaticOccurrence> = if places.units().next().is_some() {
+            Some(&place)
+        } else {
+            None
+        };
         let (occurrences, starts) = joined(
             (&self.occurrences, &own.internal),
             (&base.occurrences, &held.internal),
             internal,
             |row| row.binding.unit(),
-            |row| places.replacement(row),
+            replacements,
         );
         let bounds = |boundaries: &BatchBoundaries, end| {
             let [supplemental, alias, qualifier, late] = boundaries.external;
@@ -4536,7 +4973,7 @@ impl StaticResolution {
             (&base.external, &bounds(&held, base.external.len())),
             external,
             |row| row.binding.unit(),
-            |_| None,
+            None,
         );
         let [_, supplemental, alias, qualifier, late, _] = external_starts;
         self.occurrences = occurrences;

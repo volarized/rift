@@ -1017,3 +1017,80 @@ fn a_file_that_names_no_export_is_not_walked_for_its_writes() {
         }
     }
 }
+
+#[test]
+fn anonymous_default_declaration_signatures_share_the_written_default() {
+    let provider = TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript);
+    let path = rift_core::ProjectPath::new("index.d.ts").expect("path");
+    let text = "export default function (a: string): void; export default function (): { a: string }; export declare function run(): void;";
+    let document = provider
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: None,
+            },
+            SyntaxLimits::default(),
+        )
+        .expect("signatures");
+    assert!(!document.has_errors());
+    let functions = document
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.name == "default")
+        .collect::<Vec<_>>();
+    assert_eq!(functions.len(), 1);
+    let function = functions[0];
+    assert_eq!(function.kind, "function");
+    assert_eq!(token(text, function.name_range), Some("default"));
+    assert_eq!(function.signatures.len(), 2);
+    assert!(function.signatures[1].display.ends_with("{ a: string }"));
+    assert!(document.symbols().iter().any(|symbol| symbol.name == "run"));
+    assert!(
+        document
+            .facts()
+            .export_bindings()
+            .expect("exports")
+            .iter()
+            .any(|binding| binding.kind == SyntaxExportKind::Default
+                && binding.local == function.name_range)
+    );
+}
+
+#[test]
+fn anonymous_signature_headers_skip_comments_and_quoted_examples() {
+    let provider = TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript);
+    let path = rift_core::ProjectPath::new("index.d.ts").expect("path");
+    for (header, expected) in [
+        ("export default /* doc */ function (): void;", "default"),
+        (
+            "export /* doc */ default function /* doc */ <T>(x:T): T;",
+            "default",
+        ),
+        ("export default function named(): void;", "named"),
+    ] {
+        let text = format!(
+            r#"// export default function ()
+            export type Example = "export default function ()";
+            {header}"#
+        );
+        let document = provider
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: &text,
+                    identity: None,
+                },
+                SyntaxLimits::default(),
+            )
+            .expect("signature");
+        assert!(!document.has_errors(), "{header}");
+        let functions = document
+            .symbols()
+            .iter()
+            .filter(|symbol| symbol.kind == "function")
+            .map(|symbol| token(&text, symbol.name_range))
+            .collect::<Vec<_>>();
+        assert_eq!(functions, [Some(expected)], "{header}");
+    }
+}

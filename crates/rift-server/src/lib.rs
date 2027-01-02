@@ -24,8 +24,8 @@ mod traversal;
 
 pub use callee::{CalleeDeclaration, CalleePackage, CalleeRoots, PackageCallee};
 pub use change::{
-    CommitComparison, CommitPage, CommitPair, ComparedCheckout, ComparedReads, local_change,
-    search_change,
+    CommitComparison, CommitPage, CommitPair, ComparedCheckout, ComparedReads, comparison_settings,
+    local_change, pin_comparison, require_history, search_change,
 };
 pub use configuration::{
     CONFIGURATION_FILE_BYTES_MAX, ProjectOrigin, accept_root_document, configuration_file,
@@ -34,7 +34,8 @@ pub use configuration::{
     validate_configuration_file,
 };
 pub use dependency::{project_site_packages, require_runtime_version};
-pub use engine::{EnginePool, EngineSlot, EngineWalkDeadline, LspProcessKey};
+pub use embedded::serve_python_engine;
+pub use engine::{EnginePool, EngineSlot, EngineWalkDeadline, LspProcessKey, PythonMemoryGuard};
 pub use engine_read::{
     CallCorroboration, CallDestination, CallProvider, DocumentSources, EngineInventory,
     EngineInventoryAnswer, EngineInventoryFile, EngineInventoryScope, EngineInventorySelection,
@@ -69,3 +70,7 @@ pub use search::{
 /// Compile-time marker for server-layer ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerLayer;
+
+#[cfg(test)]
+#[path = "../tests/internal_python_engine.rs"]
+mod internal_python_engine;

@@ -453,7 +453,7 @@ async fn rust_recorded_server_adds_facts_to_the_static_answer() -> TestResult {
         [
             ("calls", 7, 9),
             ("references", 17, 19),
-            ("hasType", 9, 9),
+            ("hasType", 7, 7),
             ("extends", 0, 0),
             ("implements", 3, 3),
         ]
@@ -486,6 +486,11 @@ async fn rust_recorded_server_adds_facts_to_the_static_answer() -> TestResult {
         "a call both analyses establish names both"
     );
     for implementor in ["Square", "Circle"] {
+        let pair = (implementor.to_owned(), implementor.to_owned());
+        for facts in [&static_facts, &engine] {
+            assert!(facts.edges["references"].contains_key(&pair));
+            assert!(!facts.edges["hasType"].contains_key(&pair));
+        }
         assert_eq!(
             engine.providers("implements", implementor, "Shape"),
             ["lsp", "static"],
@@ -886,5 +891,58 @@ async fn symbols_answer_overloads_as_separate_sources_with_edge_targets() -> Tes
         .ok_or_else(|| format!("selected: {selected:#}"))?;
     assert_eq!(chosen.len(), 1, "{selected:#}");
     assert_eq!(chosen[0]["source"], sources[1]["source"], "{selected:#}");
+    Ok(())
+}
+
+/// Static analysis sees both calls. No graph question that needs the configured
+/// language server can give a complete answer when its first start fails.
+pub(crate) async fn missing_server() -> TestResult<workspace_client::ServedWorkspace> {
+    served_workspace(
+        &[("index.ts", "export function main() { middle(); }\nfunction middle() { leaf('zebraquartz'); }\nfunction leaf(value: string) { return value; }\n")],
+        Some("[languages.typescript.lsp]\ncommand = ['rift_absent_engine', 'private-argument']\nrestart.attempts = 0\n".to_owned()),
+    ).await
+}
+
+pub(crate) async fn start_refusal(
+    client: &Client,
+    tool: &'static str,
+    arguments: &Value,
+) -> TestResult<String> {
+    let request = workspace_client::tool_request(tool, arguments);
+    let refused = workspace_client::failed_call(client.call_tool(request).await)?;
+    assert_eq!(
+        refused.code,
+        rift_protocol::error::ErrorCode::CapabilityUnavailable
+    );
+    assert_eq!(
+        refused.retry,
+        rift_protocol::error::RetryDirective::OperatorAction
+    );
+    let cause = std::process::Command::new("rift_absent_engine")
+        .output()
+        .expect_err("the configured program is absent")
+        .to_string();
+    for detail in [
+        "rift_absent_engine",
+        cause.as_str(),
+        "[languages.typescript.lsp]",
+        "rift.toml",
+        "correct the language server setting",
+    ] {
+        assert!(refused.message.contains(detail), "{tool}: {refused:?}");
+    }
+    assert!(!refused.text.contains("private-argument"), "{refused:?}");
+    Ok(refused.message)
+}
+
+#[tokio::test]
+async fn edges_keeps_the_start_failure_after_the_restart_budget_is_spent() -> TestResult {
+    let (_directory, client, task) = missing_server().await?;
+    let main = workspace_client::captured_seed(&client, "main", "index.ts").await?;
+    let arguments = serde_json::json!({"symbol": main, "direction": "out"});
+    let first = start_refusal(&client, "edges", &arguments).await?;
+    assert_eq!(start_refusal(&client, "edges", &arguments).await?, first);
+    client.cancel().await?;
+    task.await?;
     Ok(())
 }

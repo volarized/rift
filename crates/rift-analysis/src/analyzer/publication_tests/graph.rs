@@ -1354,7 +1354,7 @@ fn package_stores_typescript_imported_type_uses_at_each_written_site() {
     .expect("admitted TypeScript package");
     let (publication, files, semantics, _) = analysis.into_parts();
     let unit = files[0].placement.unit().to_string();
-    let target = "rift://symbol/typescript/zod#ZodType";
+    let target = "rift://symbol/javascript/zod#ZodType";
     let rows = |edges: &[rift_protocol::index::StoredEdge]| {
         let mut rows = edges
             .iter()
@@ -1698,7 +1698,12 @@ pub fn inactive() -> Number { leaf() }
         .expect("shared physical unit")
         .unit;
     for module in ["east", "west"] {
-        for (caller, spelling) in [("caller", "leaf()"), ("through_self", "self::leaf()")] {
+        // Even the disabled body has the local leaf and Number of this placement.
+        for (caller, spelling) in [
+            ("caller", "leaf()"),
+            ("through_self", "self::leaf()"),
+            ("inactive", "leaf()"),
+        ] {
             let declaration = format!("fn {caller}() -> Number");
             let first = SHARED.find(&declaration).expect("declared function");
             let start = first + SHARED[first..].find(spelling).expect("authored call");
@@ -1735,18 +1740,18 @@ pub fn inactive() -> Number { leaf() }
                     .ends_with(&format!("/beacon/{module}#caller"))
         }));
     }
-    let wrong = publication
-        .edges
-        .iter()
-        .filter(|edge| {
-            edge.from.as_str().ends_with("#inactive")
-                || (edge.from.as_str().ends_with("#shadowed")
-                    && ["/beacon/east#leaf", "/beacon/west#leaf"]
-                        .iter()
-                        .any(|suffix| edge.to.as_str().ends_with(suffix)))
-        })
-        .collect::<Vec<_>>();
-    assert!(wrong.is_empty(), "{wrong:?}");
+    // One type and one call per module, with no cross-module targets.
+    assert_eq!(
+        publication
+            .edges
+            .iter()
+            .filter(|edge| edge.from.as_str().ends_with("#inactive"))
+            .count(),
+        4
+    );
+    assert!(publication.edges.iter().all(|edge| {
+        !edge.from.as_str().ends_with("#shadowed") || !edge.to.as_str().ends_with("#leaf")
+    }));
 }
 
 #[test]
@@ -2537,15 +2542,19 @@ struct GraphFixture {
 }
 
 impl GraphFixture {
+    fn analyze_source() -> PackageAnalysis {
+        fixture::package_result(
+            rift_syntax::ShippedLanguage::Rust,
+            vec![("src/lib.rs", SOURCE)],
+            None,
+        )
+        .expect("captured physical source")
+    }
+
     fn new() -> Self {
         let package = fixture::identity();
         Self {
-            analysis: fixture::package_result(
-                rift_syntax::ShippedLanguage::Rust,
-                vec![("src/lib.rs", SOURCE)],
-                None,
-            )
-            .expect("captured physical source"),
+            analysis: Self::analyze_source(),
             namespace: package.namespace().expect("canonical package owner"),
             origin: fixture::origin(&package),
             language: Language::from_identity_segment("rust").expect("language"),
@@ -2718,7 +2727,9 @@ impl GraphFixture {
             &sources,
             limits,
         )?;
-        publish(&input, self.analysis.files(), semantics, false).map(|(publication, _)| publication)
+        // Publishing moves retained syntax out of its input. Each call needs fresh files.
+        publish(&input, &mut Self::analyze_source().files, semantics, false)
+            .map(|(publication, _)| publication)
     }
 }
 

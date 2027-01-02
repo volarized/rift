@@ -24,6 +24,28 @@ fn declaration_at(
     super::declaration_at(file, &declarations, offset).cloned()
 }
 
+fn installed_package(
+    manager: &str,
+    registry: &str,
+    name: &str,
+) -> Result<
+    (rift_protocol::identity::SymbolNamespace, ContributionOrigin),
+    Box<dyn std::error::Error>,
+> {
+    let package = PackageIdentity {
+        manager: manager.to_owned(),
+        registry: registry.to_owned(),
+        name: name.to_owned(),
+        version: "1.0.0".to_owned(),
+    };
+    let owner = package.namespace()?;
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Dependency { package }),
+        SourceKind::Authored,
+    )?;
+    Ok((owner, origin))
+}
+
 #[test]
 fn installed_declarations_use_original_namespace_and_engine_position() -> TestResult {
     let cases = [
@@ -50,6 +72,17 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
             "",
         ),
         (
+            "pypi",
+            "pypi.org",
+            "greeting",
+            "python",
+            "greeting/core.pyi",
+            "# coding: latin-1\n# café\nclass Base:\n    def get(self) -> str: ...\n",
+            "get",
+            "greeting/core#Base/get",
+            "",
+        ),
+        (
             "npm",
             "npmjs.org",
             "greeting",
@@ -62,17 +95,7 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
         ),
     ];
     for (manager, registry, name, language, path, text, target, suffix, manifest) in cases {
-        let package = PackageIdentity {
-            manager: manager.to_owned(),
-            registry: registry.to_owned(),
-            name: name.to_owned(),
-            version: "1.0.0".to_owned(),
-        };
-        let owner = package.namespace()?;
-        let origin = ContributionOrigin::new(
-            Some(SourceLocation::Dependency { package }),
-            SourceKind::Authored,
-        )?;
+        let (owner, origin) = installed_package(manager, registry, name)?;
         let language = rift_protocol::read::Language {
             name: language.to_owned(),
             dialect: None,
@@ -112,6 +135,17 @@ fn installed_declarations_use_original_namespace_and_engine_position() -> TestRe
             format!("rift://symbol/{}/{suffix}", language.name)
         );
         assert!(selected.range.start <= offset && offset < selected.range.end);
+        let file = analysis
+            .files()
+            .iter()
+            .find(|file| file.file().path() == &path)
+            .expect("file")
+            .file();
+        let original = file.original_range(selected.range.clone());
+        let delta = u64::from(!text.is_ascii());
+        assert_eq!(original.start + delta, selected.range.start);
+        assert_eq!(original.end + delta, selected.range.end);
+        assert_eq!(file.decoded_range(&original), Some(selected.range));
     }
     Ok(())
 }
@@ -326,6 +360,52 @@ fn a_refused_package_is_logged_once_with_its_file_and_bound() -> TestResult {
         for expected in [package.as_str(), first.as_str(), "512"] {
             assert!(record.contains(expected), "{expected}: {record}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn node_runtime_definition_uses_the_static_javascript_address() -> TestResult {
+    let runtime = RuntimeIdentity {
+        runtime: "node".to_owned(),
+        version: "22.14.0".to_owned(),
+    };
+    let owner = runtime.namespace()?;
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Stdlib {
+            runtime: Some(runtime),
+        }),
+        SourceKind::Authored,
+    )?;
+    let language = rift_protocol::language::ShippedLanguage::JavaScript.language();
+    for (module, name) in [
+        ("fs", "readFileSync"),
+        ("fs", "writeFileSync"),
+        ("sqlite", "DatabaseSync"),
+    ] {
+        let path = ProjectPath::new(format!("{module}.d.ts"))?;
+        let text = format!(
+            r#"declare module "node:{module}" {{ export function {name}(path: string): string; }}"#
+        );
+        let files = [PackageSource::new(&path, &text)];
+        let input = ExactPackageInput::new(
+            &owner,
+            &language,
+            &origin,
+            &files,
+            ExactPackageLimits::new(4, 4096),
+        )?;
+        let analysis = PackageAnalyzer::analyze(input, 1)?;
+        let selected = declaration_at(
+            &analysis,
+            &path,
+            u64::try_from(text.find(name).ok_or("name")?)?,
+        )?;
+        assert_eq!(
+            selected.symbol.as_str(),
+            format!("rift://symbol/javascript/{module}#{name}")
+        );
+        assert_eq!(analysis.publication().namespace, owner);
     }
     Ok(())
 }

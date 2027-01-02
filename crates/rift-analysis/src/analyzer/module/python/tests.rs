@@ -909,3 +909,51 @@ fn a_local_module_starts_at_the_nearest_project() {
         assert_eq!(module(projects, path).as_deref(), expected, "{path}");
     }
 }
+
+#[test]
+fn egg_info_places_only_listed_members_of_one_distribution() {
+    for prefix in ["", "src/"] {
+        let paths = [
+            "widget/core/util.py",
+            "widget/extra.py",
+            "my_widget.egg-info/top_level.txt",
+            "my_widget.egg-info/SOURCES.txt",
+            "other.egg-info/PKG-INFO",
+        ]
+        .map(|name| ProjectPath::new(format!("{prefix}{name}")).expect("path"));
+        let files = [
+            PackageSource::new(&paths[0], SOURCE),
+            PackageSource::new(&paths[1], SOURCE),
+        ];
+        let listed = PackageSource::new(&paths[3], paths[0].as_str());
+        let top = PackageSource::new(&paths[2], "widget\n");
+        let other = PackageSource::new(&paths[4], "");
+        let capture =
+            |name: &str, context: &[PackageSource<'_>]| egg_info_root(name, &files, context, 1024);
+        let root = capture("My-Widget", &[top, listed]).expect("recorded layout");
+        assert_eq!(root.origin(), PackageImportRootOrigin::EggInfo);
+        let roots = [root];
+        assert_eq!(
+            super::super::python_module(paths[0].as_str(), &roots),
+            Some(vec![
+                "widget".to_owned(),
+                "core".to_owned(),
+                "util".to_owned()
+            ])
+        );
+        assert_eq!(super::super::python_module(paths[1].as_str(), &roots), None);
+        assert!(capture("other", &[top, listed]).is_none());
+        assert!(capture("my-widget", &[top, listed, other]).is_none());
+        assert!(capture("my-widget", &[top]).is_none());
+        for names in [
+            "widget\nmissing",
+            "bad-name",
+            "widget.core",
+            "widget\nwidget",
+        ] {
+            assert!(
+                capture("my-widget", &[PackageSource::new(&paths[2], names), listed]).is_none()
+            );
+        }
+    }
+}

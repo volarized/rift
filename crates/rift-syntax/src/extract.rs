@@ -171,6 +171,11 @@ impl<'tree> Visits<'tree> {
         }
     }
 
+    /// Named nodes in source order, with their links into this walk.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Visited<'_, 'tree>> {
+        (0..self.links.len()).map(|index| self.visited(index))
+    }
+
     /// The visited syntax elements of one grammar kind, in source order.
     pub(crate) fn of_kind(&self, kind: u16) -> impl Iterator<Item = Node<'tree>> {
         let elements = self.links.iter().map(|link| link.node);
@@ -313,7 +318,7 @@ pub(crate) trait GrammarRules {
         parent: &str,
     ) -> Option<String> {
         self.container_name(syntax_element, text)
-            .map(|name| self.qualified_name(parent, &name))
+            .map(|name| self.declaration_qualified_name(syntax_element, text, parent, &name))
     }
 
     /// Byte offset where the visited syntax element's whole declaration starts,
@@ -376,6 +381,17 @@ pub(crate) trait GrammarRules {
     /// The internal name of one declaration under its containing scope.
     fn qualified_name(&self, parent: &str, name: &str) -> String {
         qualify(self.qualification_separator(), parent, name)
+    }
+
+    /// A declaration can spell its own scope or have a selector independent of its parent.
+    fn declaration_qualified_name(
+        &self,
+        _element: Node<'_>,
+        _text: &str,
+        parent: &str,
+        name: &str,
+    ) -> String {
+        self.qualified_name(parent, name)
     }
 
     /// What the rows of a top-level statement depend on outside it, for a walk that is kept;
@@ -785,13 +801,14 @@ fn qualified_symbol(
         .collect();
     Ok(SyntaxSymbol {
         declaration_ordinal: 0,
-        qualified_name: rules.qualified_name(qualification, &declaration.name),
+        qualified_name: rules.declaration_qualified_name(
+            visited_syntax_element,
+            text,
+            qualification,
+            &declaration.name,
+        ),
         container: (!qualification.is_empty()).then(|| qualification.to_owned()),
         name: declaration.name,
-        kind: declaration.kind,
-        syntax_element_kind: grammar.node_kind_for_id(syntax_element.kind_id()),
-        kinds: declaration.kinds,
-        visibility: declaration.visibility,
         range: ByteRange {
             start,
             end: item_range.end,
@@ -799,13 +816,19 @@ fn qualified_symbol(
         item_range,
         name_range: rules.name_range(visited_syntax_element)?,
         body_range: declaration.body_range,
-        signatures: Arc::from(signatures),
-        documentation: Arc::from(declaration.documentation),
-        documentation_ranges: declaration.documentation_ranges,
-        module_path: rules.module_path(visited, text)?,
-        python_overload: rules.python_overload(visited, text)?.map(Box::new),
-        rust_structural_impl: rules.rust_structural_impl(syntax_element),
-        ecmascript_implicit_export: rules.ecmascript_implicit_export(visited),
+        attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+            kind: declaration.kind,
+            syntax_element_kind: grammar.node_kind_for_id(syntax_element.kind_id()),
+            kinds: declaration.kinds,
+            visibility: declaration.visibility,
+            signatures: Arc::from(signatures),
+            documentation: Arc::from(declaration.documentation),
+            documentation_ranges: declaration.documentation_ranges,
+            module_path: rules.module_path(visited, text)?,
+            python_overload: rules.python_overload(visited, text)?.map(Box::new),
+            rust_structural_impl: rules.rust_structural_impl(syntax_element),
+            ecmascript_implicit_export: rules.ecmascript_implicit_export(visited),
+        }),
     })
 }
 

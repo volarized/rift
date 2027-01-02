@@ -82,6 +82,10 @@ pub struct StaticRustMacroCall {
     pub range: ByteRange,
     /// Written macro name.
     pub name: ByteRange,
+    /// Nonempty token tree, including its delimiters.
+    pub arguments: Option<ByteRange>,
+    /// Standard macro required for the expression facts, empty for an opaque call.
+    pub expressions: RustPreludeMacros,
 }
 
 /// A Rust macro declaration's name, item and textual scope.
@@ -102,6 +106,8 @@ pub struct StaticRustMacroBarrier {
     pub item: ByteRange,
     /// Source region whose textual macro scope the item can change.
     pub scope: crate::document::ScopeRange,
+    /// Name of a module with an explicit outer `#[macro_use]`.
+    pub macro_use: Option<ByteRange>,
     /// Whether the scope is a block rather than a module or the file. An item added to a
     /// block can take a name that code in the block reads from outside it.
     pub block: bool,
@@ -116,22 +122,28 @@ pub struct StaticRustMacroBarrier {
 
 /// A set of standard prelude macros that Rust resolves by name, so an import or a local
 /// macro definition can replace them: `test`, `bench`, `global_allocator`, `derive` and
-/// the standard derives.
+/// the standard derives, and function-like macros with expression arguments.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
-pub struct RustPreludeMacros(u16);
+pub struct RustPreludeMacros(u64);
 
 const _: () = assert!(
     RustPreludeMacros::DERIVES as usize
         + <crate::RustStandardDerive as strum::VariantArray>::VARIANTS.len()
-        <= u16::BITS as usize
+        <= RustPreludeMacros::FUNCTIONS as usize
+        && RustPreludeMacros::FUNCTIONS as usize
+            + <crate::RustStandardMacro as strum::VariantArray>::VARIANTS.len()
+            < u64::BITS as usize
 );
 
 impl RustPreludeMacros {
     /// The empty set.
     pub const NONE: Self = Self(0);
     /// Every prelude macro name, including all standard derives.
-    pub const ALL: Self = Self(u16::MAX);
+    pub const ALL: Self = Self(u64::MAX);
+    const FUNCTIONS: u16 = 16;
+    pub(crate) const EXPRESSIONS: Self = Self(u64::MAX << Self::FUNCTIONS);
+    pub(crate) const STANDARD_ROOT: Self = Self(1 << 63);
     const DERIVES: u16 = 4;
 
     /// The prelude macro behind one attribute, if any.
@@ -156,10 +168,24 @@ impl RustPreludeMacros {
     /// The prelude macro an authored name replaces, if any.
     #[must_use]
     pub fn named(name: &str) -> Self {
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        if name == "std" {
+            return Self::STANDARD_ROOT;
+        }
+        if let Some(function) = crate::RustStandardMacro::parse(name) {
+            return Self(1 << (Self::FUNCTIONS + function as u16));
+        }
         crate::RustAttribute::parse(name)
             .map(Self::attribute)
             .or_else(|| crate::RustStandardDerive::parse(name).map(Self::derive))
             .unwrap_or(Self::NONE)
+    }
+
+    /// Only attribute and derive names. Function-like macros defined in
+    /// this file replace the prelude from their declaration onwards.
+    #[must_use]
+    pub const fn attributes_only(self) -> Self {
+        Self(self.0 & !Self::EXPRESSIONS.0)
     }
 
     /// Adds every macro of `other`.
@@ -194,6 +220,12 @@ pub struct StaticRustFieldSite {
 /// One Rust operator between two operands, or in front of one, that a type can implement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticRustOperator {
+    /// The complete expression, including a closing index bracket.
+    pub range: ByteRange,
+    /// The original right operand, including any literal suffix.
+    pub argument: Option<ByteRange>,
+    /// Whether this expression forms part of a mutable place.
+    pub mutable: bool,
     /// The written operator.
     pub token: ByteRange,
     /// The expression the left or only operand has its value from.
@@ -266,7 +298,9 @@ pub struct StaticValue {
     pub range: ByteRange,
     /// Value inside the expression.
     pub value: ByteRange,
-    /// Other branch of a value selection.
+    /// Other branch of a selection or a related range specific to the form.
+    /// For an assertion or `satisfies`, the full written type if it describes
+    /// only the expression, including any type arguments.
     pub alternative: Option<ByteRange>,
     /// Syntactic form of the expression.
     pub kind: StaticValueKind,
@@ -651,6 +685,8 @@ pub struct StaticRustUse {
     pub scope: crate::document::ScopeRange,
     /// Whether the path imports every visible member.
     pub glob: bool,
+    /// A named import can replace a standard expression macro throughout its scope.
+    pub shadow: RustPreludeMacros,
     /// Authored visibility on the use declaration; absent for a private import.
     pub visibility: Option<ByteRange>,
 }
@@ -705,6 +741,7 @@ impl StaticRustUse {
                 .collect::<Option<Vec<_>>>()?,
             scope: shift.scope(self.scope)?,
             glob: self.glob,
+            shadow: self.shadow,
             visibility: match self.visibility {
                 Some(range) => Some(shift.text(range)?),
                 None => None,
@@ -729,6 +766,7 @@ impl StaticRustMacroBarrier {
         Some(Self {
             item: shift.range(self.item)?,
             scope: shift.scope(self.scope)?,
+            macro_use: shift.optional(self.macro_use)?,
             ..*self
         })
     }
@@ -1084,6 +1122,8 @@ pub type JvmParameter = (ByteRange, usize);
 /// Collections retained by static syntax capture.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct StaticFactsParts {
+    /// Parser errors and positions of missing tokens in Rust source.
+    pub unread_places: Vec<ByteRange>,
     /// Authored JVM calls and their argument expressions, ordered by start and end.
     pub jvm_arguments: Vec<(ByteRange, Vec<ByteRange>)>,
     /// JVM methods and each parameter's base type and array rank, in source order.
@@ -1093,6 +1133,10 @@ pub struct StaticFactsParts {
     /// Assignments to `module.exports` or a computed key of `module` that run while the file
     /// does, in no function called later, and whether no condition encloses them.
     pub commonjs_writes: Vec<(ByteRange, bool)>,
+    /// Unbound module sites, their literal interiors if fixed, and whether they call require.
+    pub unbound_imports: Vec<(ByteRange, Option<ByteRange>, bool)>,
+    /// Object mutation calls, their receivers and the keys they can replace.
+    pub object_writes: Vec<(ByteRange, ByteRange, Option<ByteRange>)>,
     /// Source a `return` can skip: from the first one of the file, or of an immediately
     /// called function, to that function's end.
     pub skippable: Vec<ByteRange>,
@@ -1151,6 +1195,8 @@ pub struct StaticFactsParts {
     pub function_values: Vec<(ByteRange, ByteRange)>,
     /// Direct JavaScript arrow initializers with written defaulted or rest parameters.
     pub javascript_wrapped_arrow_bodies: Vec<(ByteRange, ByteRange)>,
+    /// Explicit object properties written in parameter defaults.
+    pub javascript_default_properties: Vec<ByteRange>,
     /// Function expressions that establish their own receiver.
     pub function_scopes: Vec<ByteRange>,
     /// Static class initialization blocks.
@@ -1287,6 +1333,8 @@ pub struct StaticFactsParts {
     /// Rust `if` and `match` expressions a receiver or a local has its value from, in source
     /// order, with the expression each branch that gives a value takes it from.
     pub rust_branch_values: Vec<(ByteRange, Vec<ByteRange>)>,
+    /// Parsed argument expressions, parameter types and generic lists.
+    pub rust_lists: Vec<(ByteRange, Vec<ByteRange>)>,
     /// Rust operators with a readable left operand that is no literal.
     pub rust_operators: Vec<StaticRustOperator>,
     /// Rust pattern paths and complete annotations, retained before releasing the tree.
@@ -1294,10 +1342,12 @@ pub struct StaticFactsParts {
 }
 
 crate::extract::row_lists! {
-    StaticFactsParts {
+    fit StaticFactsParts {
         jvm_arguments,
         jvm_methods,
         commonjs_writes,
+        unbound_imports,
+        object_writes,
         skippable,
         typescript_module_imports,
         javascript_dynamic_imports,
@@ -1322,6 +1372,7 @@ crate::extract::row_lists! {
         call_object_selectors,
         function_values,
         javascript_wrapped_arrow_bodies,
+        javascript_default_properties,
         function_scopes,
         static_blocks,
         heritage_edges,
@@ -1344,6 +1395,7 @@ crate::extract::row_lists! {
         spread_values,
         constructed_members,
         valueless_fields,
+        unread_places,
         unsupported_bindings,
         rust_uses,
         rust_value_reads,
@@ -1380,6 +1432,7 @@ crate::extract::row_lists! {
         python_operations,
         closure_calls,
         rust_branch_values,
+        rust_lists,
         rust_operators,
         rust_pattern_bindings,
     } values {
@@ -1392,17 +1445,56 @@ crate::extract::row_lists! {
     }
 }
 
+/// One condition in order of item start. When its item ends too early for a
+/// lookup, skip to the last earlier item extending past its end.
+#[derive(Debug)]
+struct ConditionPosition {
+    item: usize,
+    /// Length of the prefix to keep, zero when no earlier item extends past this one.
+    earlier: usize,
+}
+
+impl ConditionPosition {
+    fn index(items: &[StaticConditionalItem]) -> Box<[Self]> {
+        let mut positions = (0..items.len())
+            .map(|item| Self { item, earlier: 0 })
+            .collect::<Vec<_>>();
+        positions.sort_unstable_by_key(|row| {
+            let range = items[row.item].range;
+            (range.start, std::cmp::Reverse(range.end))
+        });
+        for index in 0..positions.len() {
+            let end = items[positions[index].item].range.end;
+            let mut earlier = index;
+            while earlier > 0 {
+                let previous = &positions[earlier - 1];
+                if items[previous.item].range.end > end {
+                    break;
+                }
+                earlier = previous.earlier;
+            }
+            positions[index].earlier = earlier;
+        }
+        positions.into_boxed_slice()
+    }
+}
+
 /// Calls and binding evidence retained after the syntax tree is released.
 #[derive(Debug, Default, serde::Serialize)]
 #[serde(transparent)]
 pub struct StaticFacts(
     StaticFactsParts,
     #[serde(skip)] std::sync::OnceLock<Box<call_positions::Positions>>,
+    #[serde(skip)] std::sync::OnceLock<Box<[ConditionPosition]>>,
 );
 
 impl Clone for StaticFacts {
     fn clone(&self) -> Self {
-        Self(self.0.clone(), std::sync::OnceLock::new())
+        Self(
+            self.0.clone(),
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+        )
     }
 }
 
@@ -1414,12 +1506,12 @@ impl PartialEq for StaticFacts {
 
 impl Eq for StaticFacts {}
 
-/// A Python `del` target and the block in its function that executes it.
+/// A Python `del` target and the block that executes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PythonDeletion {
     /// The deleted name.
     pub name: ByteRange,
-    /// The function that contains the statement.
+    /// The function or class that contains the statement.
     pub function: ByteRange,
     /// The block that contains the statement.
     pub block: ByteRange,
@@ -1537,23 +1629,9 @@ impl PythonReturn {
 }
 
 impl StaticFacts {
-    /// Keep just the occupied rows of the large syntax tables.
+    /// Keep only occupied rows when the syntax tree is released.
     pub(crate) fn fit_rows(&mut self) {
-        use crate::document::fit_rows;
-        let parts = &mut self.0;
-        fit_rows(&mut parts.references);
-        fit_rows(&mut parts.members);
-        fit_rows(&mut parts.calls);
-        fit_rows(&mut parts.bindings);
-        fit_rows(&mut parts.rust_uses);
-        fit_rows(&mut parts.rust_value_reads);
-        fit_rows(&mut parts.rust_local_values);
-        fit_rows(&mut parts.rust_field_sites);
-        fit_rows(&mut parts.parameters);
-        fit_rows(&mut parts.assignments);
-        fit_rows(&mut parts.declared_types);
-        fit_rows(&mut parts.function_scopes);
-        fit_rows(&mut parts.object_members);
+        self.0.fit_rows();
     }
 
     /// Whether captured ECMAScript syntax requires module interpretation without an explicit mode.
@@ -1793,7 +1871,19 @@ impl StaticFacts {
         &self.0.destructured
     }
 
-    /// Written JavaScript object binding keys and their direct call initializer ranges.
+    /// Object mutation calls, their receivers and the keys they can replace.
+    #[must_use]
+    pub fn object_writes(&self) -> &[(ByteRange, ByteRange, Option<ByteRange>)] {
+        &self.0.object_writes
+    }
+
+    /// Unbound module sites, their literal interiors if fixed, and whether they call require.
+    #[must_use]
+    pub fn unbound_imports(&self) -> &[(ByteRange, Option<ByteRange>, bool)] {
+        &self.0.unbound_imports
+    }
+
+    /// Object binding keys and their receiver or direct call initializer ranges.
     #[must_use]
     pub fn call_object_selectors(&self) -> &[(ByteRange, ByteRange)] {
         &self.0.call_object_selectors
@@ -1809,6 +1899,20 @@ impl StaticFacts {
     #[must_use]
     pub fn javascript_wrapped_arrow_bodies(&self) -> &[(ByteRange, ByteRange)] {
         &self.0.javascript_wrapped_arrow_bodies
+    }
+
+    pub(crate) fn set_javascript_default_properties(&mut self, mut properties: Vec<ByteRange>) {
+        properties.sort_unstable();
+        self.0.javascript_default_properties = properties;
+    }
+
+    /// Whether a property reads its value while the function binds its parameters.
+    #[must_use]
+    pub fn is_javascript_default_property(&self, property: ByteRange) -> bool {
+        self.0
+            .javascript_default_properties
+            .binary_search(&property)
+            .is_ok()
     }
 
     /// Function expressions that establish their own receiver.
@@ -1839,9 +1943,72 @@ impl StaticFacts {
         limits: SyntaxLimits,
         parts: StaticFactsParts,
     ) -> Result<Self, RiftError> {
-        let facts = Self(parts, std::sync::OnceLock::new());
+        let mut facts = Self(
+            parts,
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+        );
         facts.validate(source, limits)?;
+        facts.fit_rows();
         Ok(facts)
+    }
+
+    /// Merge only the sites in methods whose input was copied verbatim. Keep the
+    /// original invocation, all other macro evidence and the original source ranges.
+    pub(crate) fn include_rust_methods(
+        &mut self,
+        source: &str,
+        limits: SyntaxLimits,
+        expanded: Self,
+        methods: &std::collections::BTreeMap<u64, ByteRange>,
+        conditions: Vec<StaticConditionalItem>,
+    ) -> Option<()> {
+        let inside = |range: ByteRange| {
+            methods
+                .range(..=range.start)
+                .next_back()
+                .is_some_and(|(_, method)| method.encloses(range))
+        };
+        let mut merged = self.clone();
+        let parts = &mut merged.0;
+        parts.calls.extend(
+            expanded
+                .0
+                .calls
+                .into_iter()
+                .filter(|call| inside(call.range)),
+        );
+        parts.calls.sort_by_key(|call| call.range.start);
+        parts.bindings.extend(
+            expanded
+                .0
+                .bindings
+                .into_iter()
+                .filter(|binding| inside(binding.name)),
+        );
+        parts.bindings.sort_by_key(|binding| binding.name.start);
+        parts.receiver_arguments.extend(
+            expanded
+                .0
+                .receiver_arguments
+                .into_iter()
+                .filter(|(range, _)| inside(*range)),
+        );
+        parts
+            .receiver_arguments
+            .sort_by_key(|(range, _)| range.start);
+        parts.conditional_items.extend(conditions);
+        parts.conditional_items.extend(
+            expanded
+                .0
+                .conditional_items
+                .into_iter()
+                .filter(|item| inside(item.range)),
+        );
+        parts.conditional_items.sort_by_key(|item| item.range.start);
+        merged.validate(source, limits).ok()?;
+        *self = merged;
+        Some(())
     }
 
     /// Captured calls, in source order.
@@ -1990,6 +2157,12 @@ impl StaticFacts {
         self.0.valueless_fields.binary_search(&name).is_ok()
     }
 
+    /// Parser errors and positions of missing tokens in Rust source.
+    #[must_use]
+    pub fn unread_places(&self) -> &[ByteRange] {
+        &self.0.unread_places
+    }
+
     /// Scopes where an unsupported binding can affect lookup.
     #[must_use]
     pub fn unsupported_bindings(&self) -> &[ByteRange] {
@@ -2019,7 +2192,24 @@ impl StaticFacts {
         Some(&rows[at].1)
     }
 
-    /// Rust operators whose left operand is no literal and has a readable type.
+    /// The parsed generic arguments or parameters following this path.
+    #[must_use]
+    pub fn rust_generics(&self, path: ByteRange) -> Option<&[ByteRange]> {
+        let rows = &self.0.rust_lists;
+        let index = rows.partition_point(|(range, _)| range.start < path.end);
+        let (range, items) = rows.get(index)?;
+        (range.start == path.end).then_some(items)
+    }
+
+    /// The parsed parameter types of a function or arguments of a call.
+    #[must_use]
+    pub fn rust_list(&self, range: ByteRange) -> Option<&[ByteRange]> {
+        let rows = &self.0.rust_lists;
+        let index = rows.binary_search_by_key(&range, |row| row.0).ok()?;
+        Some(&rows[index].1)
+    }
+
+    /// The operators in source order.
     #[must_use]
     pub fn rust_operators(&self) -> &[StaticRustOperator] {
         &self.0.rust_operators
@@ -2058,7 +2248,7 @@ impl StaticFacts {
         &self.0.rust_root_macro_calls
     }
 
-    /// Authored Rust macro calls with a bare name.
+    /// Bare Rust macro calls and paths without an established root.
     #[must_use]
     pub fn rust_textual_macro_calls(&self) -> &[StaticRustMacroCall] {
         &self.0.rust_textual_macro_calls
@@ -2298,6 +2488,29 @@ impl StaticFacts {
         &self.0.conditional_items
     }
 
+    /// Conditions on items intersecting `range`, latest start first. All builds of
+    /// the file share the positions, each evaluating the attributes in its own crate.
+    pub fn conditions_overlapping(
+        &self,
+        range: ByteRange,
+    ) -> impl Iterator<Item = &StaticConditionalItem> {
+        let items = self.conditional_items();
+        let positions = self.2.get_or_init(|| ConditionPosition::index(items));
+        let mut before = positions.partition_point(|row| items[row.item].range.start < range.end);
+        std::iter::from_fn(move || {
+            while before > 0 {
+                let row = &positions[before - 1];
+                let item = &items[row.item];
+                if range.start < item.range.end {
+                    before -= 1;
+                    return Some(item);
+                }
+                before = row.earlier;
+            }
+            None
+        })
+    }
+
     /// Python, JavaScript and TypeScript loop statements.
     #[must_use]
     pub fn loops(&self) -> &[ByteRange] {
@@ -2417,6 +2630,14 @@ impl StaticFacts {
         )
     }
 
+    fn retained_condition_bytes(&self) -> usize {
+        vector_capacity(&self.0.conditional_items).saturating_add(
+            self.2
+                .get()
+                .map_or(0, |rows| std::mem::size_of_val(rows.as_ref())),
+        )
+    }
+
     fn retained_reference_bytes(&self) -> usize {
         vector_capacity(&self.0.references)
             .saturating_add(vector_capacity(&self.0.javascript_documented_types))
@@ -2440,7 +2661,9 @@ impl StaticFacts {
         let fields = self.python_initializers().iter();
         let paths = self.rust_uses().iter();
         let arguments = self.0.closure_calls.iter();
-        let arguments = arguments.chain(&self.0.rust_branch_values);
+        let arguments = arguments
+            .chain(&self.0.rust_branch_values)
+            .chain(&self.0.rust_lists);
         fields
             .map(|row| vector_capacity(&row.fields))
             .chain(paths.map(|row| vector_capacity(&row.path)))
@@ -2500,6 +2723,7 @@ impl StaticFacts {
             vector_capacity(&self.0.call_object_selectors),
             vector_capacity(&self.0.function_values),
             vector_capacity(&self.0.javascript_wrapped_arrow_bodies),
+            vector_capacity(&self.0.javascript_default_properties),
             vector_capacity(&self.0.function_scopes),
             vector_capacity(&self.0.static_blocks),
             vector_capacity(&self.0.heritage_edges),
@@ -2522,6 +2746,7 @@ impl StaticFacts {
             vector_capacity(&self.0.spread_values),
             vector_capacity(&self.0.constructed_members),
             vector_capacity(&self.0.valueless_fields),
+            vector_capacity(&self.0.unread_places),
             vector_capacity(&self.0.unsupported_bindings),
             vector_capacity(&self.0.inherent_impls),
             vector_capacity(&self.0.rust_uses),
@@ -2539,7 +2764,7 @@ impl StaticFacts {
             vector_capacity(&self.0.rust_macro_definitions),
             vector_capacity(&self.0.rust_macro_barriers),
             vector_capacity(&self.0.rust_mutable_locals),
-            vector_capacity(&self.0.conditional_items),
+            self.retained_condition_bytes(),
             vector_capacity(&self.0.receiver_arguments),
             vector_capacity(&self.0.loops),
             vector_capacity(&self.0.expression_scopes),
@@ -2557,9 +2782,12 @@ impl StaticFacts {
             vector_capacity(&self.0.python_returns),
             vector_capacity(&self.0.python_operations),
             vector_capacity(&self.0.commonjs_writes),
+            vector_capacity(&self.0.unbound_imports),
+            vector_capacity(&self.0.object_writes),
             vector_capacity(&self.0.skippable),
             vector_capacity(&self.0.closure_calls),
             vector_capacity(&self.0.rust_branch_values),
+            vector_capacity(&self.0.rust_lists),
             vector_capacity(&self.0.rust_operators),
             vector_capacity(&self.0.rust_pattern_bindings),
         ]
@@ -2568,8 +2796,20 @@ impl StaticFacts {
         .saturating_add(self.retained_nested_bytes())
     }
 
-    fn validate_counts(&self, limits: &SyntaxLimits) -> Result<(), RiftError> {
-        let lengths = [
+    fn valid_heritage(&self, valid: impl Fn(ByteRange) -> bool) -> bool {
+        self.heritage_edges().iter().all(|edge| {
+            valid(edge.from)
+                && valid(edge.target)
+                && matches!(
+                    edge.kind,
+                    rift_protocol::read::EdgeKind::Extends
+                        | rift_protocol::read::EdgeKind::Implements
+                )
+        })
+    }
+
+    fn fact_counts(&self) -> impl Iterator<Item = usize> {
+        [
             self.commonjs_export()
                 .map_or(0, |export| export.initialized.len()),
             self.typescript_module_imports().len(),
@@ -2597,6 +2837,7 @@ impl StaticFacts {
             self.call_object_selectors().len(),
             self.function_values().len(),
             self.javascript_wrapped_arrow_bodies().len(),
+            self.0.javascript_default_properties.len(),
             self.function_scopes().len(),
             self.static_blocks().len(),
             self.heritage_edges().len(),
@@ -2619,6 +2860,7 @@ impl StaticFacts {
             self.spread_values().len(),
             self.constructed_members().len(),
             self.0.valueless_fields.len(),
+            self.unread_places().len(),
             self.unsupported_bindings().len(),
             self.inherent_impls().len(),
             self.rust_uses().len(),
@@ -2654,14 +2896,21 @@ impl StaticFacts {
             self.python_returns().len(),
             self.python_operations().len(),
             self.commonjs_writes().len(),
+            self.unbound_imports().len(),
+            self.object_writes().len(),
             self.skippable().len(),
             self.closure_calls().len(),
             self.0.rust_branch_values.len(),
+            self.0.rust_lists.len(),
             self.rust_operators().len(),
             self.0.rust_pattern_bindings.len(),
-        ];
-        if lengths
-            .into_iter()
+        ]
+        .into_iter()
+    }
+
+    fn validate_counts(&self, limits: &SyntaxLimits) -> Result<(), RiftError> {
+        if self
+            .fact_counts()
             .any(|length| !limits.accepts_rows(length))
         {
             return errors::syntax::facts_count_exceeded().fail();
@@ -2704,10 +2953,12 @@ impl StaticFacts {
                 valid(*call) && valid(*argument) && contains(*call, *argument)
             })
             && self.0.rust_branch_values.is_sorted()
+            && self.0.rust_lists.is_sorted()
             && self
                 .closure_calls()
                 .iter()
                 .chain(&self.0.rust_branch_values)
+                .chain(&self.0.rust_lists)
                 .all(|(call, arguments)| {
                     valid(*call)
                         && limits.accepts_rows(arguments.len())
@@ -2782,7 +3033,15 @@ impl StaticFacts {
                         && operator.token.end <= value.start
                 }
             };
-            valid(operator.token) && valid(operator.left) && is_ordered
+            valid(operator.range)
+                && operator.range.encloses(operator.token)
+                && operator.range.encloses(operator.left)
+                && operator
+                    .argument
+                    .is_none_or(|value| valid(value) && operator.range.encloses(value))
+                && valid(operator.token)
+                && valid(operator.left)
+                && is_ordered
         })
     }
 
@@ -2790,7 +3049,14 @@ impl StaticFacts {
         self.rust_root_macro_calls()
             .iter()
             .chain(self.rust_textual_macro_calls())
-            .all(|call| valid(call.range) && valid(call.name) && call.range.encloses(call.name))
+            .all(|call| {
+                valid(call.range)
+                    && valid(call.name)
+                    && call.range.encloses(call.name)
+                    && call
+                        .arguments
+                        .is_none_or(|args| valid(args) && call.range.encloses(args))
+            })
             && self.rust_macro_definitions().iter().all(|definition| {
                 valid(definition.name)
                     && valid(definition.item)
@@ -2800,6 +3066,9 @@ impl StaticFacts {
             })
             && self.rust_macro_barriers().iter().all(|barrier| {
                 valid(barrier.item)
+                    && barrier
+                        .macro_use
+                        .is_none_or(|name| valid(name) && barrier.item.encloses(name))
                     && Self::scope_valid(barrier.scope, valid)
                     && barrier.scope.encloses(barrier.item)
             })
@@ -2832,7 +3101,14 @@ impl StaticFacts {
     /// Whether the facts that connect function values and bound names to written types
     /// hold source ranges.
     fn typed_values_valid(&self, valid: impl Fn(ByteRange) -> bool + Copy) -> bool {
-        self.parameters().iter().all(|parameter| {
+        self.unbound_imports().iter().all(|(site, module, _)| {
+            valid(*site) && module.is_none_or(|module| valid(module) && site.encloses(module))
+        }) && self.object_writes().iter().all(|(call, receiver, key)| {
+            valid(*call)
+                && valid(*receiver)
+                && call.encloses(*receiver)
+                && key.is_none_or(|key| valid(key) && call.encloses(key))
+        }) && self.parameters().iter().all(|parameter| {
             valid(parameter.function) && valid(parameter.name) && parameter.owner.is_none_or(valid)
         }) && self.callback_pattern_parameters().iter().all(|parameter| {
             valid(parameter.function)
@@ -3017,6 +3293,13 @@ impl StaticFacts {
                 .javascript_wrapped_arrow_bodies()
                 .iter()
                 .all(|(scope, body)| valid(*scope) && valid(*body) && contains(*scope, *body))
+            && self.0.javascript_default_properties.is_sorted()
+            && self
+                .0
+                .javascript_default_properties
+                .iter()
+                .copied()
+                .all(valid)
             && self.function_scopes().iter().copied().all(valid)
             && self.static_blocks().iter().copied().all(valid)
     }
@@ -3039,15 +3322,7 @@ impl StaticFacts {
         {
             return errors::syntax::facts_range_invalid().fail();
         }
-        let edges = self.heritage_edges().iter().all(|edge| {
-            valid(edge.from)
-                && valid(edge.target)
-                && matches!(
-                    edge.kind,
-                    rift_protocol::read::EdgeKind::Extends
-                        | rift_protocol::read::EdgeKind::Implements
-                )
-        });
+        let edges = self.valid_heritage(valid);
         let calls =
             self.jvm_rows_valid(valid, limits) && self.calls().iter().all(|call| call.valid(valid));
         let mut argument_requires = BTreeSet::new();
@@ -3084,7 +3359,12 @@ impl StaticFacts {
                             && member.receiver.end <= name.start
                     })
             });
-        let unsupported = self.unsupported_bindings().iter().copied().all(valid);
+        let unsupported = self.unsupported_bindings().iter().copied().all(valid)
+            && self.unread_places().iter().all(|range| {
+                valid(*range)
+                    || range.start == range.end
+                        && usize::try_from(range.start).is_ok_and(|at| source.is_char_boundary(at))
+            });
         let implementations = self.inherent_impls().iter().all(|row| {
             valid(row.range) && valid(row.type_path) && contains(row.range, row.type_path)
         });
@@ -3544,7 +3824,21 @@ impl<'source> Capture<'source> {
             Grammar::Rust(kinds, ..) => {
                 #[cfg(test)]
                 ANCESTOR_VISITS.set(ANCESTOR_VISITS.get() + 1);
-                blocked |= syntax_element.is_error() || syntax_element.is_missing();
+                // An error at the root may still have complete items before the
+                // unfinished function. record_error marks the unread tail first.
+                let root_error = visited.enclosing(0).syntax_element().is_error();
+                blocked |= syntax_element.is_missing()
+                    || (syntax_element.is_error() && visited.position() != 0)
+                    || (root_error
+                        && self
+                            .facts
+                            .0
+                            .unsupported_bindings
+                            .first()
+                            .is_some_and(|tail| {
+                                u64::try_from(syntax_element.end_byte())
+                                    .is_ok_and(|end| end > tail.start)
+                            }));
                 if blocked || kinds.opaque(syntax_element) {
                     self.opaque.get_or_insert(depth);
                 }
@@ -3842,6 +4136,7 @@ mod commonjs_argument_require_tests {
         assert_eq!(&restored, facts);
         let parts = SyntaxFactsParts {
             origin: captured.origin(),
+            places: captured.places().clone(),
             language: captured.language().clone(),
             symbols: captured.symbols().to_vec(),
             left_out_symbols: captured.left_out_symbols().to_vec(),
@@ -3899,6 +4194,37 @@ mod rust_local_read_tests {
     use super::StaticFacts;
     use crate::rust::RustSyntaxProvider;
     use crate::{SyntaxLimits, SyntaxProvider, SyntaxSource};
+
+    #[test]
+    fn condition_lookup_keeps_all_overlaps_and_stops_at_adjacent_items() {
+        use super::{ByteRange, StaticConditionalItem};
+
+        let mut facts = StaticFacts::default();
+        for (start, end) in [(3, 5), (1, 10), (6, 8), (3, 5), (8, 12)] {
+            let range = ByteRange { start, end };
+            facts.0.conditional_items.push(StaticConditionalItem {
+                range,
+                attribute: range,
+            });
+        }
+        for start in 0..13 {
+            for end in start + 1..=13 {
+                let mut expected = facts
+                    .conditional_items()
+                    .iter()
+                    .map(|item| item.range)
+                    .filter(|item| item.start < end && start < item.end)
+                    .collect::<Vec<_>>();
+                let mut actual = facts
+                    .conditions_overlapping(ByteRange { start, end })
+                    .map(|item| item.range)
+                    .collect::<Vec<_>>();
+                expected.sort_unstable();
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "{start}..{end}");
+            }
+        }
+    }
 
     #[test]
     fn test_rust_local_reads_restore_after_existing_field_references() {
@@ -4501,6 +4827,19 @@ mod javascript_member_tests {
         let mut oversized = parts(receiver, None);
         oversized.members.push(oversized.members[0]);
         assert!(StaticFacts::from_parts(source, limits, oversized).is_err());
+    }
+
+    #[test]
+    fn restored_tables_keep_only_occupied_rows() {
+        let mut parts = StaticFactsParts::default();
+        parts.valueless_fields.reserve(256);
+        let name = ByteRange { start: 12, end: 17 };
+        parts.valueless_fields.push(name);
+        let restored =
+            StaticFacts::from_parts("class Box { store; }", SyntaxLimits::default(), parts)
+                .expect("field");
+        assert_eq!(restored.valueless_fields(), &[name]);
+        assert_eq!(restored.0.valueless_fields.capacity(), 1);
     }
 
     #[test]

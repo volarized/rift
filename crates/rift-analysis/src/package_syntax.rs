@@ -48,7 +48,10 @@ impl PackageSyntax {
     /// are refused because framework context applies after raw parsing.
     #[must_use]
     pub fn new(identity: PackageSyntaxIdentity, facts: Arc<SyntaxFacts>) -> Self {
-        Self { identity, facts }
+        Self {
+            identity,
+            facts: facts.into_package_facts(),
+        }
     }
 
     /// Returns the producer inputs, including the analyzer build revision.
@@ -163,7 +166,7 @@ impl<'source> PackageSyntaxSource<'source> {
     /// Panics if this source invokes its provider more than `u64::MAX` times.
     pub fn parse(&self) -> Result<PackageSyntax, RiftError> {
         let facts = match self.provider {
-            Some(_) => self.parse_document()?.into_facts(),
+            Some(_) => self.parse_document()?.into_package_facts(),
             None if self.documentation => {
                 SyntaxDocument::empty(self.identity.language.clone(), self.file.path().clone())
                     .into_facts()
@@ -217,6 +220,7 @@ impl<'source> PackageSyntaxSource<'source> {
 
     pub(crate) fn accepts(&self, syntax: &PackageSyntax) -> bool {
         self.provider.is_some()
+            && syntax.facts.places().captured()
             && syntax.facts.origin() == rift_syntax::SyntaxOrigin::Provider
             && self.identity == syntax.identity
             && syntax.facts.language() == &self.identity.language

@@ -36,10 +36,7 @@ pub(super) fn retain(
         let Some(file) = inventory.get(path.as_str()) else {
             continue;
         };
-        if file.syntax.has_errors()
-            || file.syntax.left_out_declaration_count() != 0
-            || !source_is_valid(file)
-        {
+        if file.syntax.left_out_declaration_count() != 0 || !source_is_valid(file) {
             continue;
         }
         let written = per_parent.entry(parent).or_insert_with(|| {

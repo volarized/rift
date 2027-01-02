@@ -7,7 +7,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.0.130"
+version = "0.0.131"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -186,8 +186,8 @@ tree-sitter-javascript = { git = "https://github.com/volarized/tree-sitter-javas
 tree-sitter-json = "=0.24.8"
 tree-sitter-kotlin-ng = { git = "https://github.com/volarized/tree-sitter-kotlin", rev = "924f026058a537ab687631a4b3172f566948e3e8" }
 tree-sitter-md = { version = "=0.5.4", default-features = false }
-tree-sitter-python = { git = "https://github.com/volarized/tree-sitter-python", rev = "395814d9fe25a41551e71c2013b71c99e5be9c83" }
-tree-sitter-rust = { git = "https://github.com/volarized/tree-sitter-rust", rev = "f3b7e384c9733ef166bd88587073e7d490e16424" }
+tree-sitter-python = { git = "https://github.com/volarized/tree-sitter-python", rev = "32fc5e811c10588763c95746c85254007c206a3b" }
+tree-sitter-rust = { git = "https://github.com/volarized/tree-sitter-rust", rev = "f0801a8600dd7e074ca9b79fdd8a6b273bc277a9" }
 tree-sitter-toml-ng = "=0.7.0"
 tree-sitter-typescript = { git = "https://github.com/volarized/tree-sitter-typescript", rev = "e61e8594ae04e7ad616830fcaf48f2d2341b67f0" }
 tree-sitter-yaml = { git = "https://github.com/volarized/tree-sitter-yaml", rev = "1bdc7f35e14a370591fc8eee22f0d357a8a2f0ad" }
@@ -202,14 +202,14 @@ zstd = { version = "=0.14.4", default-features = false }
 # Embedded ty comes from the volarized/ruff fork: the Ruff revision that moved its archive
 # reader to zip 9, plus one patch to `ty_python_semantic`. Use deflate for the bundled typeshed
 # archive. Every ruff and ty crate comes from this one revision; move all of them together.
-ty_project = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af", default-features = false, features = ["deflate"] }
-ty_ide = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
-ruff_db = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af", features = ["os"] }
-ruff_notebook = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
-ruff_text_size = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
-ty_python_core = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
-ty_site_packages = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
-ty_vendored = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
+ty_project = { git = "https://github.com/volarized/ruff", rev = "4d5a1443c88579f6f25891fdac34a64c00a35eef", default-features = false, features = ["deflate"] }
+ty_ide = { git = "https://github.com/volarized/ruff", rev = "4d5a1443c88579f6f25891fdac34a64c00a35eef" }
+ruff_db = { git = "https://github.com/volarized/ruff", rev = "4d5a1443c88579f6f25891fdac34a64c00a35eef", features = ["os"] }
+ruff_notebook = { git = "https://github.com/volarized/ruff", rev = "4d5a1443c88579f6f25891fdac34a64c00a35eef" }
+ruff_text_size = { git = "https://github.com/volarized/ruff", rev = "4d5a1443c88579f6f25891fdac34a64c00a35eef" }
+ty_python_core = { git = "https://github.com/volarized/ruff", rev = "4d5a1443c88579f6f25891fdac34a64c00a35eef" }
+ty_site_packages = { git = "https://github.com/volarized/ruff", rev = "4d5a1443c88579f6f25891fdac34a64c00a35eef" }
+ty_vendored = { git = "https://github.com/volarized/ruff", rev = "4d5a1443c88579f6f25891fdac34a64c00a35eef" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

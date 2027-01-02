@@ -12,6 +12,7 @@ const LAYOUT: &[&str] = &[
         parent INTEGER REFERENCES repo_generations,
         revision TEXT NOT NULL,
         git_commit TEXT,
+        commit_files INTEGER, commit_bytes INTEGER,
         documents INTEGER NOT NULL DEFAULT 0
     )",
     "CREATE INDEX repo_generation_parent ON repo_generations(parent)",
@@ -42,6 +43,20 @@ const LAYOUT: &[&str] = &[
         PRIMARY KEY(scope,selection,oid)
     ) WITHOUT ROWID",
     "CREATE INDEX repo_commits_generation ON repo_commits(generation)",
+    "CREATE INDEX repo_commit_positions ON repo_commits(scope,selection,position)",
+    // A sliding checkpoint of the oldest retained tree. The generation of
+    // each file is its actual writer, which may have left the window.
+    "CREATE TABLE repo_roots(
+        id INTEGER PRIMARY KEY, scope BLOB NOT NULL, selection TEXT NOT NULL,
+        generation INTEGER UNIQUE REFERENCES repo_generations ON DELETE CASCADE,
+        UNIQUE(scope,selection)
+    )",
+    "CREATE TABLE repo_root_files(
+        root INTEGER NOT NULL REFERENCES repo_roots ON DELETE CASCADE,
+        path TEXT NOT NULL, generation INTEGER NOT NULL,
+        PRIMARY KEY(root,path)
+    ) WITHOUT ROWID",
+    "CREATE INDEX repo_root_origins ON repo_root_files(generation,path)",
     // Generations their writer has not published yet, with the change in lexical documents
     // counted so far. No view names them, so compaction keeps them by this table.
     "CREATE TABLE repo_stages(
@@ -50,8 +65,8 @@ const LAYOUT: &[&str] = &[
         documents INTEGER NOT NULL DEFAULT 0
     )",
     "CREATE TABLE repo_payloads(
-        source_key TEXT PRIMARY KEY, bytes BLOB NOT NULL
-    ) WITHOUT ROWID",
+        source_key TEXT NOT NULL PRIMARY KEY, bytes BLOB NOT NULL
+    )",
     "CREATE TABLE repo_semantic_contexts(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         scope BLOB NOT NULL, language TEXT NOT NULL, bytes BLOB NOT NULL,
@@ -66,6 +81,7 @@ const LAYOUT: &[&str] = &[
         path TEXT NOT NULL,
         source TEXT REFERENCES repo_payloads, executable INTEGER NOT NULL,
         lexical INTEGER, semantic INTEGER REFERENCES repo_semantic,
+        angular INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(generation,path),
         CHECK (source IS NOT NULL OR (executable=0 AND lexical IS NULL AND semantic IS NULL))
     ) WITHOUT ROWID",
@@ -79,6 +95,28 @@ const LAYOUT: &[&str] = &[
         PRIMARY KEY(generation,path),
         FOREIGN KEY(generation,path) REFERENCES repo_paths(generation,path)
             ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+    ) WITHOUT ROWID",
+    // A component names its templates even before they exist or share its package.
+    "CREATE TABLE repo_component_templates(
+        generation INTEGER NOT NULL, path TEXT NOT NULL, template TEXT NOT NULL,
+        PRIMARY KEY(generation,path,template),
+        FOREIGN KEY(generation,path) REFERENCES repo_paths(generation,path)
+            ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+    ) WITHOUT ROWID",
+    "CREATE INDEX repo_component_paths ON repo_component_templates(path)",
+    // Only the seed writer uses this index. The empty manifest lists all
+    // references. Each other entry names a possible package boundary.
+    "CREATE TABLE repo_template_links(
+        root INTEGER NOT NULL REFERENCES repo_roots ON DELETE CASCADE,
+        component TEXT NOT NULL, template TEXT NOT NULL, manifest TEXT NOT NULL,
+        PRIMARY KEY(root,component,template,manifest)
+    ) WITHOUT ROWID",
+    "CREATE INDEX repo_template_owners ON repo_template_links(root,manifest,template,component)",
+    // Components whose links have moved since the last atomic publication.
+    "CREATE TABLE repo_template_edits(
+        root INTEGER NOT NULL REFERENCES repo_roots ON DELETE CASCADE,
+        component TEXT NOT NULL,
+        PRIMARY KEY(root,component)
     ) WITHOUT ROWID",
     "CREATE INDEX repo_paths_semantic_source ON repo_paths(path,source,generation DESC)
         WHERE semantic IS NOT NULL",
@@ -123,7 +161,12 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
 /// did not register, with the other revisions' registrations. Generations whose scope no
 /// revision registered go with them.
 pub(crate) fn retire(tx: &Transaction<'_>, analyzer: &str) -> rusqlite::Result<()> {
-    for table in ["repo_views", "repo_commits", "repo_generations"] {
+    for table in [
+        "repo_views",
+        "repo_commits",
+        "repo_roots",
+        "repo_generations",
+    ] {
         tx.execute(
             &format!(
                 "DELETE FROM {table} WHERE scope NOT IN
@@ -166,7 +209,9 @@ pub(crate) fn compact(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     retire(&tx)?;
     release_removed_checkouts(&tx, common_directory)?;
-    super::stage::release_abandoned(&tx, database)?;
+    for id in super::stage::abandoned(&tx, database)?.into_iter().rev() {
+        tx.execute("DELETE FROM repo_generations WHERE id=?1", [id])?;
+    }
     release_unreachable(&tx)?;
     fold(&tx, None)?;
     tx.execute("UPDATE repo_views SET depth=0,dead=0", [])?;
@@ -360,7 +405,24 @@ fn fold(tx: &Transaction<'_>, head: Option<i64>) -> rusqlite::Result<()> {
              AND NOT EXISTS(SELECT 1 FROM repo_paths chosen WHERE chosen.generation=?1 AND chosen.path=prior.path)",
             [child, parent],
         )?;
-            tx.execute("INSERT OR IGNORE INTO repo_paths SELECT ?1,path,source,executable,lexical,semantic FROM repo_paths WHERE generation=?2",[child,parent])?;
+            tx.execute(
+                "INSERT INTO repo_component_templates SELECT ?1,prior.path,prior.template
+                 FROM repo_component_templates prior WHERE prior.generation=?2
+                 AND NOT EXISTS(SELECT 1 FROM repo_paths chosen WHERE chosen.generation=?1 AND chosen.path=prior.path)",
+                [child, parent],
+            )?;
+            tx.execute("INSERT OR IGNORE INTO repo_paths SELECT ?1,path,source,executable,lexical,semantic,angular FROM repo_paths WHERE generation=?2",[child,parent])?;
+            // A fold changes the physical writer. Carry its filled rows with it.
+            tx.execute(
+                "UPDATE repo_history_versions SET generation=?1 WHERE generation=?2
+                 AND EXISTS(SELECT 1 FROM repo_root_files b
+                     WHERE b.generation=?2 AND b.path=repo_history_versions.path)",
+                [child, parent],
+            )?;
+            tx.execute(
+                "UPDATE repo_root_files SET generation=?1 WHERE generation=?2",
+                [child, parent],
+            )?;
             tx.execute("UPDATE repo_generations SET parent=(SELECT parent FROM repo_generations WHERE id=?2) WHERE id=?1",[child,parent])?;
             tx.execute(
                 "UPDATE repo_live SET generation=?1 WHERE generation=?2",

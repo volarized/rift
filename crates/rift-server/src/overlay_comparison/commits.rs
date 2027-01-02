@@ -113,8 +113,249 @@ const PACKAGE: Language = Language {
 };
 
 #[test]
-fn a_commit_keeps_the_package_entry_the_checkout_observed() -> TestResult {
+fn a_commit_keeps_its_package_entry_across_checkout_edits() -> TestResult {
     compare_commit(&PACKAGE, Part::WHOLE)
+}
+
+/// Prepare the first commit with local edits to the package, then commit only
+/// an unrelated file. The second commit can reuse the first one's placements.
+fn compare_package_heads(files: &[(&'static str, &'static str)], edits: &[Edit]) -> TestResult {
+    let checkouts = LinkedWorktree::of(&[("package", files)])?;
+    checkouts.edit_main(edits)?;
+    let base = checkouts.main_index()?;
+    let first = checkouts.commit_over(Arc::clone(&base))?;
+    let (_, committed) = checkouts.committed("HEAD")?;
+    let earlier = EarlierTree {
+        index: first.index(),
+        committed: Some(&committed),
+    };
+    let clean = checkouts.whole()?;
+    let mut differing = differences(
+        "the first commit",
+        &tree_answers(&first, PACKAGE.flow)?,
+        &tree_answers(&clean, PACKAGE.flow)?,
+    );
+
+    checkouts.edit_main(&[("x.py", Some("x = 1\n"))])?;
+    let root = base.root();
+    rift_history::fixture::git(root, &["add", "x.py"]);
+    rift_history::fixture::git(root, &["commit", "-q", "-m", "another source"]);
+    let next = checkouts.commit_after(base, &[earlier])?;
+    let answered = tree_answers(&next, PACKAGE.flow)?;
+    checkouts.restore_main(files, edits)?;
+    let clean_next = checkouts.whole_main()?;
+    differing.extend(differences(
+        "the next commit",
+        &answered,
+        &tree_answers(&clean_next, PACKAGE.flow)?,
+    ));
+    assert_none_differ(&differing);
+    for (prepared, whole) in [(&first, &clean), (&next, &clean_next)] {
+        assert_eq!(
+            prepared.index().build_path_requests(),
+            whole.index().build_path_requests()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn both_commits_use_their_own_package_main() -> TestResult {
+    compare_package_heads(
+        &[
+            (
+                "package.json",
+                r#"{"name":"beacon","version":"1.0.0","type":"module","main":"lib/entry"}"#,
+            ),
+            ("lib/entry.js", "export function lit() { return 1; }\n"),
+        ],
+        &[
+            (
+                "package.json",
+                Some(
+                    r#"{"name":"beacon","version":"1.0.0","type":"module","main":"lib/entry.js"}"#,
+                ),
+            ),
+            (
+                "lib/entry.js",
+                Some("export function lit() { return 2; }\n"),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn both_commits_use_their_own_package_exports() -> TestResult {
+    compare_package_heads(
+        &[
+            (
+                "package.json",
+                r#"{"name":"beacon","version":"1.0.0","type":"module","exports":"./lib/entry.js"}"#,
+            ),
+            ("lib/entry.js", "export function lit() { return 1; }\n"),
+            ("lib/other.js", "export function dark() { return 2; }\n"),
+        ],
+        &[(
+            "package.json",
+            Some(
+                r#"{"name":"beacon","version":"1.0.0","type":"module","exports":"./lib/other.js"}"#,
+            ),
+        )],
+    )
+}
+
+#[test]
+fn both_commits_use_their_own_package_types() -> TestResult {
+    compare_package_heads(
+        &[
+            (
+                "package.json",
+                r#"{"name":"beacon","version":"1.0.0","types":"lib/entry"}"#,
+            ),
+            ("lib/entry.d.ts", "export declare function lit(): number;\n"),
+        ],
+        &[(
+            "package.json",
+            Some(r#"{"name":"beacon","version":"1.0.0","types":"lib/entry.d.ts"}"#),
+        )],
+    )
+}
+
+#[test]
+fn both_commits_use_their_own_nested_package_main() -> TestResult {
+    compare_package_heads(
+        &[
+            (
+                "package.json",
+                r#"{"name":"beacon","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("index.js", "module.exports = require('./sub');\n"),
+            ("sub/package.json", r#"{"main":"missing"}"#),
+            (
+                "sub/index.js",
+                "exports.lit = function lit() { return 1; };\n",
+            ),
+            (
+                "user.js",
+                "var i = require('./index');\nfunction user() { i.lit(); }\n",
+            ),
+        ],
+        &[("sub/package.json", Some(r#"{"main":"index.js"}"#))],
+    )
+}
+
+#[test]
+fn a_commit_counts_only_its_own_package_entry_paths() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[("package", PACKAGE.files)])?;
+    let clean = checkouts.main_index()?;
+    let paths = clean.build_path_requests();
+    assert!(paths.contains(&rift_protocol::read::ProjectPath("lib/entry".to_owned())));
+    let limits = WorkspaceIndexLimits::new(PACKAGE.files.len() + paths.len(), 1024, 4096, 8)?;
+    checkouts.edit_main(&[(
+        "package.json",
+        Some(r#"{"name":"beacon","version":"1.0.0","type":"module","main":"lib/other"}"#),
+    )])?;
+    let base = Arc::new(whole_index_within(clean.root(), limits)?);
+    assert_eq!(base.build_path_requests().len(), paths.len());
+    let commit = checkouts.index_after("HEAD", base, &[], limits)?;
+    assert_eq!(commit.build_path_requests(), paths);
+    Ok(())
+}
+
+#[test]
+fn both_commits_fall_back_to_the_index_under_a_missing_entry_folder() -> TestResult {
+    compare_package_heads(
+        &[
+            (
+                "package.json",
+                r#"{"name":"beacon","version":"1.0.0","type":"module","main":"dist/entry.js"}"#,
+            ),
+            ("index.js", "export function lit() { return 1; }\n"),
+        ],
+        &[(
+            "package.json",
+            Some(r#"{"name":"beacon","version":"1.0.0","type":"module","main":"index.js"}"#),
+        )],
+    )
+}
+
+#[test]
+fn a_commit_ignores_a_checkout_only_package_entry_in_a_tracked_folder() -> TestResult {
+    let mut files = PACKAGE.files.to_vec();
+    files.push((".gitignore", "lib/entry\n"));
+    let checkouts = LinkedWorktree::of(&[("package", &files)])?;
+    checkouts.edit_main(&[("lib/entry", Some("module.exports = {};\n"))])?;
+    let base = checkouts.main_index()?;
+    let path = rift_protocol::read::ProjectPath("lib/entry".to_owned());
+    let file = Some(Some(rift_index::ArchiveMemberKind::File));
+    assert_eq!(base.build_paths().get(&path).copied(), file);
+    let commit = checkouts.commit_over(Arc::clone(&base))?;
+    assert_eq!(commit.index().build_paths().get(&path), Some(&None));
+    assert_eq!(base.build_paths().get(&path).copied(), file);
+    compare_entry(&commit, &checkouts.whole()?)
+}
+
+fn compare_entry(commit: &ReadService, clean: &ReadService) -> TestResult {
+    assert_none_differ(&differences(
+        "the committed package entry",
+        &tree_answers(commit, PACKAGE.flow)?,
+        &tree_answers(clean, PACKAGE.flow)?,
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_commit_ignores_a_checkout_only_package_entry_in_node_modules() -> TestResult {
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","type":"module","main":"node_modules/p/index.js"}"#,
+        ),
+        ("index.js", "export function lit() { return 1; }\n"),
+        (".gitignore", "node_modules/\n"),
+    ];
+    let checkouts = LinkedWorktree::of(&[("package", &files)])?;
+    checkouts.edit_main(&[("node_modules/p/index.js", Some("module.exports = {};\n"))])?;
+    compare_entry(
+        &checkouts.commit_over(checkouts.main_index()?)?,
+        &checkouts.whole()?,
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_commit_observes_its_package_entry_link_after_local_deletion() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[("package", PACKAGE.files)])?;
+    let link = checkouts.main_index()?.root().join("lib/entry");
+    std::os::unix::fs::symlink("entry.js", &link)?;
+    checkouts.commit_main("an entry link");
+    let clean = checkouts.whole_main()?;
+    std::fs::remove_file(link)?;
+    compare_entry(&checkouts.commit_over(checkouts.main_index()?)?, &clean)
+}
+
+#[test]
+fn a_commit_ignores_a_checkout_only_package_entry_below_a_gitlink() -> TestResult {
+    use rift_history::fixture::git;
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","type":"module","main":"child/index.js"}"#,
+        ),
+        ("index.js", "export function lit() { return 1; }\n"),
+    ];
+    let checkouts = LinkedWorktree::of(&[("package", &files)])?;
+    let main = checkouts.main_index()?.root().to_path_buf();
+    let commit = Repository::open(&main)?.resolve("HEAD")?.commit_id();
+    let entry = format!("160000,{commit},child");
+    git(&main, &["update-index", "--add", "--cacheinfo", &entry]);
+    git(&main, &["commit", "-q", "-m", "record the child"]);
+    let clean = checkouts.whole_main()?;
+    git(
+        &main,
+        &["worktree", "add", "-q", "--detach", "child", &commit],
+    );
+    compare_entry(&checkouts.commit_over(checkouts.main_index()?)?, &clean)
 }
 
 /// Pages the commit under a checkout adds to its base, more than any edit changes files. So a
@@ -279,7 +520,7 @@ fn a_commit_under_an_edited_manifest_reads_as_a_clean_one() -> TestResult {
 }
 
 /// The files the static resolution runs again while `read` reads a commit.
-fn resolved_again(read: impl FnOnce() -> TestResult<Option<ReadService>>) -> TestResult<usize> {
+fn resolved_again<T>(read: impl FnOnce() -> TestResult<Option<T>>) -> TestResult<usize> {
     let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
         .capture("rift_analysis=info")
         .install()?;
@@ -317,6 +558,89 @@ fn a_commit_of_a_resolved_edit_resolves_fewer_files() -> TestResult {
             "{edit}: {after_edited} files after the edited checkout, {over_base} over the base"
         );
     }
+    Ok(())
+}
+
+/// The first comparison after a commit adds a Python file. Two tracked modules are
+/// absent from the checkout index, but the startup comparison already placed both.
+#[test]
+fn a_new_commit_keeps_the_modules_prepared_at_startup() -> TestResult {
+    let mut files = tree_of(&TYPESCRIPT);
+    files.extend([
+        ("made/value.ts", "export function value() { return 1; }\n"),
+        ("made/index.ts", "export * from './value';\n"),
+    ]);
+    let checkouts =
+        LinkedWorktree::of(&[("main", &files), ("ignored", &[(".gitignore", "made/\n")])])?;
+    let main = checkouts.whole_main()?;
+    let limits = WorkspaceIndexLimits::default();
+    in_memory(&main, limits)?.ok_or("the initial comparison")?;
+    checkouts.edit_main(&[("new.py", Some("def added():\n    return 1\n"))])?;
+    checkouts.commit_main("another source");
+    checkouts.edit_main(&[("new.py", Some("def edited():\n    return 2\n"))])?;
+    let edited = checkouts.edited_main(&main)?;
+
+    let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+        .capture("rift_analysis=info")
+        .install()?;
+    let after = in_memory(&edited, limits)?.ok_or("the comparison after the commit")?;
+    drop(recorder);
+    let records = drain.queued_records();
+    let mut placements = Vec::new();
+    let mut carried = 0;
+    for record in &records {
+        match record.operation() {
+            "analysis.ecmascript_placements" => {
+                let fields: serde_json::Value = serde_json::from_str(record.fields())?;
+                placements.push(fields["kept"] == "true");
+            }
+            "analysis.captured_admission" => {
+                let fields: serde_json::Value = serde_json::from_str(record.fields())?;
+                if fields["files"] == "3" {
+                    let count = fields["carried_files"].as_str().ok_or("carried files")?;
+                    carried += count.parse::<usize>()?;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((placements, carried), (vec![true], 2));
+    let answered = tree_answers(&after, TYPESCRIPT.flow)?;
+    let whole = tree_answers(&from_repository(&main)?, TYPESCRIPT.flow)?;
+    assert_none_differ(&differences("the new commit", &answered, &whole));
+    Ok(())
+}
+
+#[test]
+fn comparing_a_new_commit_resolves_no_files_until_a_graph_read() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[("main", &tree_of(&TYPESCRIPT))])?;
+    let main = checkouts.whole_main()?;
+    let limits = main.workspace_limits();
+    in_memory(&main, limits)?.ok_or("first commit")?;
+    checkouts.edit_main(&[("new.py", Some("def added(): return 1\n"))])?;
+    checkouts.commit_main("another source");
+    checkouts.edit_main(&[("new.py", Some("def edited(): return 2\n"))])?;
+    let edited = checkouts.edited_main(&main)?;
+    edited.expect_first_comparison(
+        SourceVisibility::default(),
+        TextFileInclusion::default(),
+        LanguageFileSelections::default(),
+    );
+    let ask = serde_json::from_value(serde_json::json!({"from": {"revision":"HEAD"}}))?;
+    let resolved = resolved_again(|| {
+        edited.prepare_commit(&|| false)?;
+        let root = edited.index().root();
+        let delta = crate::change::local_change(root, &ask, (&edited).into(), limits, &|| false)?;
+        assert!(!delta.changes.is_empty());
+        Ok(Some(()))
+    })?;
+    assert_eq!(resolved, 0);
+    let full = in_memory(&edited, limits)?.ok_or("graph")?;
+    let repeated = in_memory(&edited, limits)?.ok_or("shared graph")?;
+    assert!(std::ptr::eq(full.index(), repeated.index()));
+    let clean = tree_answers(&from_repository(&main)?, TYPESCRIPT.flow)?;
+    let actual = tree_answers(&full, TYPESCRIPT.flow)?;
+    assert_none_differ(&differences("the graph after change", &actual, &clean));
     Ok(())
 }
 
@@ -1147,4 +1471,77 @@ in_parts! {
         compare_every_answer(&TYPESCRIPT_COMMITS) in first second third fourth;
     an_angular_commit_answers_everything_as_a_clean_checkout:
         compare_every_answer(&ANGULAR_COMMITS) in first second third;
+}
+
+#[test]
+fn refused_lookup_in_a_commit_is_retried_on_the_next_read() -> TestResult {
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"app","version":"1.0.0","type":"module"}"#,
+        ),
+        (
+            "run.ts",
+            "function leaf() {} export function run() { leaf(); }",
+        ),
+    ];
+    let checkouts = LinkedWorktree::of(&[("main", &files)])?;
+    checkouts.edit_main(&[("run.ts", Some("export function run() {}"))])?;
+    let main = checkouts.whole_main()?;
+    let read = || in_memory(&main, WorkspaceIndexLimits::default());
+    let calls_leaf = |service: &ReadService| {
+        service.index().static_uses().any(|used| {
+            used.kind == rift_protocol::read::EdgeKind::Calls
+                && matches!(used.target, NormalizedTarget::Symbol(target)
+                    if target.as_str().ends_with("#leaf"))
+        })
+    };
+    let first = rift_analysis::ResolutionBudget::new(1, || false)
+        .enter(read)?
+        .ok_or("commit under the edited checkout")?;
+    assert!(!calls_leaf(&first));
+    let second = read()?.ok_or("read the commit again")?;
+    assert!(calls_leaf(&second));
+    let third = read()?.ok_or("reuse the complete commit")?;
+    assert!(Arc::ptr_eq(
+        &second.workspace_index_handle(),
+        &third.workspace_index_handle()
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_prepared_limited_commit_is_delivered_before_a_retry() -> TestResult {
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"app","version":"1.0.0","type":"module"}"#,
+        ),
+        (
+            "run.ts",
+            "function leaf() {} export function run() { leaf(); }",
+        ),
+    ];
+    let checkouts = LinkedWorktree::of(&[("main", &files)])?;
+    checkouts.edit_main(&[("run.ts", Some("export function run() {}"))])?;
+    let main = checkouts.whole_main()?;
+    main.expect_first_comparison(
+        SourceVisibility::default(),
+        TextFileInclusion::default(),
+        LanguageFileSelections::default(),
+    );
+    rift_analysis::ResolutionBudget::new(1, || false).enter(|| main.prepare_commit(&|| false))?;
+    let read = || in_memory(&main, WorkspaceIndexLimits::default());
+    let first = read()?.ok_or("prepared commit")?;
+    assert!(
+        first.index().has_limited_lookups(),
+        "use the finished preparation"
+    );
+    let next = read()?.ok_or("commit read again")?;
+    assert!(!next.index().has_limited_lookups());
+    assert!(next.index().static_uses().any(|used| {
+        used.kind == rift_protocol::read::EdgeKind::Calls
+            && matches!(used.target, NormalizedTarget::Symbol(target) if target.as_str().ends_with("#leaf"))
+    }));
+    Ok(())
 }

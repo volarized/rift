@@ -413,13 +413,24 @@ fn package_rust_top_level_and_path_qualified_pattern_macro_calls_keep_file_restr
     for item in [
         "pub const C: u8 = match 3 {\n    three!() => 0,\n    _ => 1,\n};\n",
         "pub const F: fn(u8) -> u8 = |three!(): u8| 0;\n",
-        "pub fn m(v: u8) -> u8 {\n    match v {\n        other::three!() => 0,\n        x => x,\n    }\n}\n",
     ] {
         let source = format!("{definition}{item}{CHOOSE}");
         let result = analyze(&[("src/lib.rs", &source)]);
         assert_eq!(locals(&result, &format!("{ROOT}#choose")), [], "{source}");
         assert_eq!(reads(&result, &format!("{ROOT}#choose")), [], "{source}");
     }
+
+    // The full path now identifies this invocation inside m. It can affect the
+    // patterns there, but it cannot introduce bindings into choose.
+    let item = "pub fn m(v: u8) -> u8 {\n    match v {\n        other::three!() => 0,\n        x => x,\n    }\n}\n";
+    let source = format!("{definition}{item}{CHOOSE}");
+    let result = analyze(&[("src/lib.rs", &source)]);
+    assert_choose(&result, &source, &format!("{ROOT}#choose"));
+    assert_eq!(locals(&result, &format!("{ROOT}#m")), [], "{source}");
+    assert_eq!(reads(&result, &format!("{ROOT}#m")), [], "{source}");
+    assert!(!result.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Calls] && edge.to.as_str() == format!("{ROOT}#three")
+    }));
 }
 
 const TEST: &str = "#[test]\nfn t() {\n    let a = 1;\n    a;\n}\n";
@@ -1111,4 +1122,57 @@ fn package_rust_shared_projections_keep_the_same_shadowed_explicit_locals() {
         }
     }
     assert_eq!(actual_rows, expected_rows);
+}
+
+#[test]
+fn package_rust_outline_conditions_keep_internal_edges() {
+    let body = r"
+        pub trait Shape { fn area(&self); }
+        pub struct Square;
+        impl Shape for Square { fn area(&self) { leaf() } }
+        pub fn leaf() {}
+        pub fn run() { leaf() }
+    ";
+    for predicate in [
+        "any()",
+        "test",
+        "debug_assertions",
+        "doc",
+        "loom",
+        "not(loom)",
+        "feature = \"extra\"",
+    ] {
+        let root =
+            format!("#[cfg({predicate})] pub mod shapes; pub fn outside() {{ shapes::leaf(); }}");
+        let publication = analyze(&[("src/lib.rs", &root), ("src/shapes.rs", body)]);
+        for (kind, from, to) in [
+            (EdgeKind::Contains, "/shapes", "/shapes#Square"),
+            (EdgeKind::Contains, "/shapes#Square", "/shapes#Square/area"),
+            (EdgeKind::Implements, "/shapes#Square", "/shapes#Shape"),
+            (
+                EdgeKind::Overrides,
+                "/shapes#Square/area",
+                "/shapes#Shape/area",
+            ),
+            (EdgeKind::Calls, "/shapes#Square/area", "/shapes#leaf"),
+            (EdgeKind::Calls, "/shapes#run", "/shapes#leaf"),
+        ] {
+            assert!(
+                publication
+                    .edges
+                    .iter()
+                    .any(|edge| edge.kinds.contains(&kind)
+                        && edge.from.as_str() == format!("{ROOT}{from}")
+                        && edge.to.as_str() == format!("{ROOT}{to}")),
+                "{predicate} {kind:?} {from} -> {to}"
+            );
+        }
+        assert!(
+            publication
+                .edges
+                .iter()
+                .all(|edge| !edge.kinds.contains(&EdgeKind::Calls)
+                    || !edge.from.as_str().ends_with("#outside"))
+        );
+    }
 }

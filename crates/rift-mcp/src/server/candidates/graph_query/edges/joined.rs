@@ -5,7 +5,8 @@
 //! target. What joins them comes from the project and the engine alone, so an
 //! answer has the same targets whatever the global index does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rift_dependency::DependencyContext;
 use rift_protocol::identity::{
@@ -74,12 +75,15 @@ impl EngineTarget {
             EdgeProvider::Static => return None,
         }
         let revision = revision?;
-        matches!(
-            revision.owner()?,
-            SymbolNamespace::Runtime { .. } | SymbolNamespace::Package { .. }
-        )
-        .then(|| Self {
-            symbol: symbol.clone(),
+        let symbol = match revision.owner()? {
+            SymbolNamespace::Runtime { .. } => {
+                rift_analysis::rust_standard_definition(symbol).unwrap_or_else(|| symbol.clone())
+            }
+            SymbolNamespace::Package { .. } => symbol.clone(),
+            _ => return None,
+        };
+        Some(Self {
+            symbol,
             revision: revision.clone(),
             source: None,
         })
@@ -89,16 +93,17 @@ impl EngineTarget {
     /// hold it, of the library `owner` at the same release.
     ///
     /// The module can differ, because a library can export an item from several modules. A
-    /// renamed export differs in the item, so it stays a target of its own.
+    /// renamed export requires an explicit alias in the same installed release.
     fn is_same_item(
         &self,
         written: &SymbolAddress,
         owner: &SymbolAddressNamespace,
         release: Option<&Revision>,
+        alias: bool,
     ) -> bool {
         let (written_path, found_path) = (written.path(), self.symbol.path());
         let is_same_name = !written_path.declarations().is_empty()
-            && written_path.declarations() == found_path.declarations()
+            && (alias || written_path.declarations() == found_path.declarations())
             && written.language() == self.symbol.language();
         let is_same_release = match (release, owner) {
             (Some(release), _) => release == &self.revision,
@@ -113,6 +118,7 @@ impl EngineTarget {
 #[derive(Clone, Debug, Default)]
 pub(in crate::server::candidates) struct EngineTargets {
     places: BTreeMap<UsePlace, Vec<EngineTarget>>,
+    aliases: BTreeMap<SymbolAddress, (Revision, Arc<BTreeSet<SymbolAddress>>)>,
     claims: BTreeMap<UsePlace, Vec<(SymbolAddress, Option<Revision>)>>,
     /// A flow groups every relation at one occurrence, as the walk does.
     flow: bool,
@@ -138,9 +144,20 @@ impl EngineTargets {
     }
 
     /// Those among `edges`.
-    pub(super) fn of_edges<'edge>(edges: impl IntoIterator<Item = &'edge StoredEdge>) -> Self {
+    pub(super) fn of_edges<'edge>(
+        edges: impl IntoIterator<Item = &'edge StoredEdge>,
+        installed: &BTreeMap<SymbolAddress, Arc<super::InstalledTarget>>,
+    ) -> Self {
         let mut found = Self::default();
         for edge in edges {
+            if let Some(target) = installed.get(&edge.to)
+                && !target.aliases.is_empty()
+            {
+                found.aliases.insert(
+                    edge.to.clone(),
+                    (target.revision.clone(), Arc::clone(&target.aliases)),
+                );
+            }
             found.add(
                 UsePlace::of_edge(edge),
                 edge.provider,
@@ -194,12 +211,19 @@ impl EngineTargets {
             return;
         }
         let place = self.place(place);
-        let claim = (symbol.clone(), revision.cloned());
+        let target = EngineTarget::of(provider, symbol, revision);
+        let claim = (
+            target
+                .as_ref()
+                .map_or(symbol, |found| &found.symbol)
+                .clone(),
+            revision.cloned(),
+        );
         let claims = self.claims.entry(place.clone()).or_default();
         if !claims.contains(&claim) {
             claims.push(claim);
         }
-        if let Some(mut target) = EngineTarget::of(provider, symbol, revision) {
+        if let Some(mut target) = target {
             if self.flow {
                 target.source = source.cloned();
             }
@@ -208,6 +232,30 @@ impl EngineTargets {
                 held.push(target);
             }
         }
+    }
+
+    /// Index a provider's whole invocation under the static callee key too.
+    /// The observation keeps its original source and range.
+    fn index_invocation(
+        &mut self,
+        record: &StoredOccurrence,
+        place: &UsePlace,
+    ) -> Option<UsePlace> {
+        if !record.kinds.contains(&rift_protocol::read::EdgeKind::Calls) {
+            return None;
+        }
+        let range = record.source.range()?;
+        let mut full = self.place(place.clone());
+        full.occurrence = format!("{}-{}", range.start, range.end);
+        if full.occurrence == place.occurrence {
+            return None;
+        }
+        // A flow keeps the exact source of every engine target. Rebuilding the
+        // targets from just the symbol and release would merge distinct declarations.
+        let token = self.place(place.clone());
+        copy_invocation(&mut self.claims, &full, &token);
+        copy_invocation(&mut self.places, &full, &token);
+        Some(full)
     }
 
     /// The one declaration at `place` that `written` names.
@@ -222,9 +270,33 @@ impl EngineTargets {
             .places
             .get(&self.place(place.clone()))?
             .iter()
-            .filter(|target| target.is_same_item(written, owner, release));
+            .filter(|target| {
+                let alias = self
+                    .aliases
+                    .get(&target.symbol)
+                    .is_some_and(|(revision, aliases)| {
+                        *revision == target.revision && aliases.contains(written)
+                    });
+                target.is_same_item(written, owner, release, alias)
+            });
         let first = same.next()?;
         same.next().is_none().then_some(first)
+    }
+}
+
+/// Make the rows for the invocation visible at its callee as well.
+fn copy_invocation<T: Clone + PartialEq>(
+    rows: &mut BTreeMap<UsePlace, Vec<T>>,
+    full: &UsePlace,
+    token: &UsePlace,
+) {
+    if let Some(found) = rows.get(full).cloned() {
+        let held = rows.entry(token.clone()).or_default();
+        for row in found {
+            if !held.contains(&row) {
+                held.push(row);
+            }
+        }
     }
 }
 
@@ -262,11 +334,13 @@ impl JoinedUses {
         if engine.places.is_empty() {
             return Self::default();
         }
+        let mut engine = engine.clone();
         for record in records.into_iter().filter(|record| is_name_only(record)) {
             let name = &record.target.candidate.owner;
             let (Some(owner), Some(place)) = (owners.get(name), UsePlace::of_record(record)) else {
                 continue;
             };
+            let invocation = engine.index_invocation(record, &place);
             let release = selected
                 .entry(owner)
                 .or_insert_with(|| selected_release(owner, context));
@@ -286,6 +360,9 @@ impl JoinedUses {
                         written: record.target.clone(),
                     })
                 });
+            if let Some(full) = invocation {
+                uses.entry(full).or_insert_with(|| name.clone());
+            }
             uses.entry(engine.place(place))
                 .or_insert_with(|| name.clone());
         }
@@ -297,7 +374,7 @@ impl JoinedUses {
         Self {
             names,
             uses,
-            engine: engine.clone(),
+            engine,
         }
     }
 
@@ -431,6 +508,10 @@ mod tests {
     }
 
     fn joined(records: &[StoredOccurrence]) -> JoinedUses {
+        joined_with(records, &EngineTargets::of_records(records))
+    }
+
+    fn joined_with(records: &[StoredOccurrence], engine: &EngineTargets) -> JoinedUses {
         let mut context = DependencyContext::default();
         context.add_standard_libraries(StandardLibraryAnswer {
             entries: vec![PackageContextEntry::new(
@@ -448,12 +529,64 @@ mod tests {
             .iter()
             .map(|record| (record.target.candidate.owner.clone(), runtime.clone()))
             .collect();
-        JoinedUses::of(
-            records,
-            &EngineTargets::of_records(records),
-            &owners,
-            &context,
-        )
+        JoinedUses::of(records, engine, &owners, &context)
+    }
+
+    #[test]
+    fn both_invocation_and_token_join_without_moving_the_provider() {
+        let mut call = occurrence("10-18", "calls", STD_READ, None);
+        call.key = "10-14".into();
+        for (span, expected) in [("10-14", true), ("10-18", true), ("15-16", false)] {
+            let engine = occurrence(span, "calls", CORE_READ, Some(RELEASE));
+            let original = engine.source.clone();
+            let joined = joined(&[call.clone(), engine.clone()]);
+            assert_eq!(
+                joined.declaration_of(&address(STD_READ)).is_some(),
+                expected
+            );
+            let mut shown = engine;
+            joined.write_as_project(&mut shown);
+            assert_eq!(shown.source, original);
+            assert_eq!(
+                shown.target.symbol,
+                address(if expected { STD_READ } else { CORE_READ })
+            );
+        }
+    }
+
+    #[test]
+    fn a_flow_keeps_the_engine_source_when_the_call_spans_the_invocation() {
+        let mut call = occurrence("10-18", "calls", STD_READ, None);
+        call.key = "10-14".into();
+        let mut engine = occurrence("10-18", "calls", CORE_READ, Some(RELEASE));
+        let source = occurrence("42-58", "calls", CORE_READ, Some(RELEASE)).source;
+        engine.target.source = Some(source.clone());
+        let records = [call, engine];
+        let joined = joined_with(&records, &EngineTargets::of_flow_records(&records));
+        let target = joined
+            .declaration_of(&address(STD_READ))
+            .expect("joined call");
+        assert_eq!(target.source.as_ref(), Some(&source));
+    }
+
+    #[test]
+    fn renamed_exports_require_a_binding_in_the_selected_release() {
+        let alias = "std/fs#load";
+        let records = [written("10-14", alias), found("10-14", CORE_READ)];
+        assert!(joined(&records).is_empty());
+        let mut engine = EngineTargets::of_records(&records);
+        let release = records[1].target.revision.clone().expect("release");
+        engine.aliases.insert(
+            address(CORE_READ),
+            (release, Arc::new(BTreeSet::from([address(alias)]))),
+        );
+        assert_eq!(
+            joined_with(&records, &engine)
+                .declaration_of(&address(alias))
+                .expect("alias")
+                .symbol,
+            address(CORE_READ)
+        );
     }
 
     /// The addresses `records` end in, once those of one symbol stand under one name.

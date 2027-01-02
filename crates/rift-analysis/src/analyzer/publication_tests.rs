@@ -1150,3 +1150,140 @@ fn before_release_binding(
     }
     edge
 }
+
+#[test]
+fn explicit_python_root_respects_the_archive_inventory() {
+    for included in ["core", "extra"] {
+        let listing = format!("widget/{included}.py\n");
+        let result = publication(
+            &[
+                ("widget/core.py", "def core(): pass\n"),
+                ("widget/extra.py", "def extra(): pass\n"),
+                ("click.egg-info/top_level.txt", "widget\n"),
+                ("click.egg-info/SOURCES.txt", &listing),
+            ],
+            None,
+            &["widget"],
+        );
+        for name in ["core", "extra"] {
+            let id = format!("rift://symbol/python/widget/{name}#{name}");
+            assert_eq!(
+                result.objects.iter().any(|object| object
+                    .fqdn
+                    .as_ref()
+                    .is_some_and(|address| address.as_str() == id)),
+                name == included,
+                "{id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn restored_mixed_python_sources_recover_original_declaration_bytes() {
+    let path = ProjectPath::new("sample.py").expect("path");
+    let bytes = b"# -*- coding: iso-8859-1 -*-\n# caf\xe9\ndef read_value():\n    return 1\n";
+    let decoded = PackageSource::decode(&path, bytes).expect("Latin-1");
+    let utf8 = "# café\ndef other():\n    return 2\n";
+    let result = publication(
+        &[("sample.py", decoded.as_ref()), ("plain.py", utf8)],
+        None,
+        &["plain", "sample"],
+    );
+    let records = rift_core::package_records::encode_package_publication(&result).expect("records");
+    let restored = rift_core::package_records::decode_package_publication(records.as_bytes())
+        .expect("publication");
+    for unit in &restored.units {
+        let declaration = restored
+            .declarations
+            .iter()
+            .find(|row| row.unit == unit.unit && row.range.start > 0)
+            .expect("function");
+        let original = unit
+            .original_range(&declaration.range)
+            .expect("original range");
+        if unit.path.0 == "sample.py" {
+            assert_eq!(declaration.range.start, 37);
+            assert_eq!(original.start, 36);
+            assert_eq!(
+                unit.utf8_to_original.as_ref().expect("map").original_bytes,
+                bytes.len() as u64
+            );
+            assert!(
+                bytes[usize::try_from(original.start).expect("source offset")..]
+                    .starts_with(b"def read_value")
+            );
+        } else {
+            assert_eq!(original, declaration.range);
+            assert_eq!(
+                usize::try_from(original.start).expect("source offset"),
+                utf8.find("def").expect("function")
+            );
+        }
+    }
+    assert_eq!(restored.units.len(), 2);
+}
+
+#[test]
+fn unsupported_python_encoding_and_bom_conflict_name_the_file() {
+    let path = ProjectPath::new("sample.py").expect("path");
+    for bytes in [
+        b"\xef\xbb\xbf# coding: latin-1\n".as_slice(),
+        b"# coding: nonsense\n",
+    ] {
+        let refusal = PackageSource::decode(&path, bytes).expect_err("invalid declaration");
+        assert!(refusal.detail().contains("sample.py"), "{refusal:?}");
+    }
+}
+
+#[test]
+fn dense_windows_maps_fit_the_budget_only_when_the_full_map_is_charged() {
+    let text = format!("# coding: cp1252\n# {}\n", "€".repeat(8192));
+    let map = rift_core::source_text::byte_map(std::path::Path::new("unit.py"), &text)
+        .expect("decoded")
+        .expect("CP1252");
+    let bytes = map.charged_bytes();
+    assert!(bytes < 2 * 8192);
+    for (decoded, _) in text.char_indices() {
+        let range = rift_protocol::read::TextRange {
+            start: decoded as u64,
+            end: text.len() as u64,
+        };
+        assert_eq!(
+            map.decoded_range(&map.original_range(&range).expect("boundary")),
+            Some(range)
+        );
+    }
+    let mut records = Records {
+        retained_source: Some(RetainedSourceLimits {
+            record_bytes_max: 1,
+            total_bytes_max: bytes,
+        }),
+        ..Records::default()
+    };
+    records.charge_retained(Some(bytes)).expect("exact fit");
+    assert!(records.charge_retained(Some(1)).is_err());
+    assert_eq!(records.retained_source_bytes, bytes);
+}
+
+#[test]
+fn rust_syntax_warning_names_the_broken_file_and_its_unread_places() {
+    let source = "pub fn f() { let made = ; leaf(); }";
+    let publication = fixture::analyzed(
+        ShippedLanguage::Rust,
+        vec![
+            ("src/lib.rs", "mod broken; pub fn leaf() {}"),
+            ("src/broken.rs", source),
+        ],
+    );
+    let warning = publication.warnings.iter().find(|warning| matches!(
+        warning, PackageAnalysisWarning::SyntaxError { path, places }
+        if path.0 == "src/broken.rs" && !places.is_empty()
+            && places.iter().all(|range| range.start <= range.end && range.end <= source.len() as u64)
+    )).expect("a syntax warning for the broken file");
+    let encoded = serde_json::to_value(warning).expect("warning");
+    assert_eq!(
+        serde_json::from_value::<PackageAnalysisWarning>(encoded).expect("restored"),
+        *warning
+    );
+}

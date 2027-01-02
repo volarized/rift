@@ -5,8 +5,7 @@
 //! kept until the pass ends, so a link asks for the answer of the one before it, and a chain
 //! takes work in proportion to its length.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rift_syntax::ByteRange;
@@ -20,9 +19,6 @@ use crate::static_resolution::{File, Target, Work};
 /// stack. The outer loop resumes each suspended lookup once the next owner is known.
 const OWNERS_PER_BATCH: usize = 4;
 
-/// How many nested reads can contribute references to one method selection.
-const NESTED_MAX: usize = 32;
-
 /// A receiver: its source and crate context, and its range.
 ///
 /// The address stands for the source because one path has several when several crates compile
@@ -30,7 +26,16 @@ const NESTED_MAX: usize = 32;
 pub(super) type Receiver = (usize, Option<usize>, ByteRange);
 
 /// Each receiver with its owner, or with none when it has no known one.
-type Answers = HashMap<Receiver, Option<KeptOwner>>;
+type Owners = HashMap<Receiver, Option<KeptOwner>>;
+
+/// Keep completed probes with the owners for the same pass. In particular,
+/// a method with no receiver type must not walk its entire prefix again.
+#[derive(Debug, Default)]
+struct Answers {
+    owners: Owners,
+    probes: HashMap<ProbeKey, Option<Answer>>,
+}
+
 type SharedAnswers = Arc<Mutex<Answers>>;
 
 /// The calls of a file share answers even when each lookup has its own work.
@@ -79,7 +84,7 @@ pub(in crate::static_resolution) struct ReceiverOwners {
     pub(super) types: super::value_types::WrittenTypes,
     pub(super) joined: bool,
     pub(super) segments: Segments,
-    callables: SharedAnswers,
+    callables: Arc<Mutex<Owners>>,
     trait_scopes: Arc<Mutex<TraitScopes>>,
     iterator_methods: Arc<Mutex<IteratorMethods>>,
     prelude_names: Arc<Mutex<PreludeNames>>,
@@ -91,18 +96,142 @@ pub(in crate::static_resolution) struct ReceiverOwners {
     references: NestedReferences,
     /// How many owners were read and not taken from `answers`.
     pub(in crate::static_resolution) read: usize,
-    /// Whether the pass has told of a walk that ended at its limit.
-    is_cut: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(in crate::static_resolution) probes: usize,
+    /// Avoid taking the publication lock again for a known cause.
+    reported: BTreeSet<&'static str>,
 }
 
-/// The reads of references in front of values that run inside one another. In
-/// `let a2 = a1.read(); let a3 = a2.read();` those of `a3` follow from the method `a2` takes,
-/// and that one can follow from the references of `a2`.
-#[derive(Debug, Default)]
+/// A method may need the references returned by another method. Keep the
+/// pending questions on a work list so a long chain does not use the call stack.
+#[derive(Clone, Debug)]
+pub(super) enum Probe {
+    Value(ByteRange),
+    Pattern(rift_syntax::StaticBinding),
+    Pointer(ByteRange, String),
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum Answer {
+    Value(super::reference_owners::ValueReferences),
+    Pattern(
+        Option<rift_core::ProjectPath>,
+        ByteRange,
+        Vec<super::receivers::Reference>,
+        bool,
+    ),
+    Pointer(TypePlace),
+}
+
+type ProbeKey = (Receiver, Option<String>, bool);
+
+#[derive(Default, Debug)]
 struct NestedReferences {
-    nested: usize,
-    /// Whether one of them ended at [`NESTED_MAX`].
-    is_cut: bool,
+    file: Option<(usize, Option<usize>)>,
+    pending: Option<Probe>,
+    // Unsettled values belong to this walk alone. A suspended parent still
+    // needs their answers when it resumes.
+    values: BTreeMap<ProbeKey, super::reference_owners::ValueReferences>,
+}
+
+impl Probe {
+    fn key(&self, file: &File<'_>) -> ProbeKey {
+        match self {
+            Self::Value(range) => (receiver(file, *range), None, false),
+            Self::Pattern(binding) => (receiver(file, binding.name), None, true),
+            Self::Pointer(range, member) => (receiver(file, *range), Some(member.clone()), false),
+        }
+    }
+}
+
+impl<'source> Namespaces<'source> {
+    pub(super) fn probe(
+        &self,
+        file: &File<'source>,
+        probe: Probe,
+        work: &mut Work,
+    ) -> Option<Answer> {
+        if work.rust_owners.waits() {
+            return None;
+        }
+        let source = (
+            std::ptr::from_ref(file.document).addr(),
+            file.rust_crate_context,
+        );
+        if let Some(answer) = work.rust_owners.answers().probes.get(&probe.key(file)) {
+            return answer.clone();
+        }
+        let reads = &mut work.rust_owners.references;
+        if reads.file == Some(source) {
+            if let Some(value) = reads.values.get(&probe.key(file)) {
+                return Some(Answer::Value(value.clone()));
+            }
+            reads.pending = Some(probe);
+            return None;
+        }
+        let around = std::mem::take(reads);
+        reads.file = Some(source);
+        let result = self.finish_probe(file, probe, work);
+        work.rust_owners.references = around;
+        result
+    }
+
+    fn finish_probe(&self, file: &File<'source>, probe: Probe, work: &mut Work) -> Option<Answer> {
+        let mut open = Vec::new();
+        let mut active = BTreeSet::new();
+        let mut next = probe;
+        let attempt = crate::resolution_budget::Lookup::start();
+        loop {
+            #[cfg(test)]
+            {
+                work.rust_owners.probes += 1;
+            }
+            let answer = match &next {
+                Probe::Value(range) => {
+                    Some(Answer::Value(self.followed_references(file, *range, work)))
+                }
+                Probe::Pattern(binding) => self.agreed_pattern_type(file, binding, work).map(|p| {
+                    let path = (!std::ptr::eq(p.written.0, file))
+                        .then(|| p.written.0.document.path.clone());
+                    Answer::Pattern(path, p.written.1, p.references, p.expression)
+                }),
+                Probe::Pointer(range, name) => self
+                    .pointer_method(file, *range, name, work)
+                    .and_then(|(target, declared)| {
+                        TypePlace::capture((target, Some(declared)), self.sources())
+                    })
+                    .map(Answer::Pointer),
+            };
+            if work.rust_owners.awaited.is_some() || attempt.refused() {
+                return None;
+            }
+            let reads = &mut work.rust_owners.references;
+            if let Some(child) = reads.pending.take() {
+                active.insert(next.key(file));
+                if active.contains(&child.key(file)) {
+                    return None;
+                }
+                open.push(next);
+                next = child;
+            } else {
+                if let Some(Answer::Value(value)) = &answer
+                    && (!work.rust_owners.joined || value.known().is_none())
+                {
+                    reads.values.insert(next.key(file), value.clone());
+                } else {
+                    work.rust_owners
+                        .answers()
+                        .probes
+                        .insert(next.key(file), answer.clone());
+                }
+                let Some(parent) = open.pop() else {
+                    return answer;
+                };
+                active.remove(&next.key(file));
+                next = parent;
+            }
+        }
+    }
 }
 
 /// A [`ReceiverOwner`] without a borrow of the sources, which `Work` does not hold.
@@ -137,44 +266,21 @@ impl ReceiverOwners {
             iterator_methods: Arc::clone(&self.iterator_methods),
             import_scopes: Arc::clone(&self.import_scopes),
             prelude_names: Arc::clone(&self.prelude_names),
-            is_cut: Arc::clone(&self.is_cut),
             ..Self::default()
         }
     }
 
     /// Whether the read that runs has to end, since it waits for another owner.
     pub(super) const fn waits(&self) -> bool {
-        self.awaited.is_some()
+        self.awaited.is_some() || self.references.pending.is_some()
     }
 
-    /// A nested read already reached the end of this reference walk.
-    pub(super) const fn references_cut(&self) -> bool {
-        self.references.is_cut
-    }
-
-    /// Starts to read the references of one more value. False past [`NESTED_MAX`] reads
-    /// inside one another, which the outermost one learns from [`Self::leave_references`].
-    pub(super) const fn enter_references(&mut self) -> bool {
-        let is_within = self.references.nested < NESTED_MAX;
-        if is_within {
-            self.references.nested += 1;
-        } else {
-            self.references.is_cut = true;
-        }
-        is_within
-    }
-
-    /// Ends the read that [`Self::enter_references`] started. True for the outermost one
-    /// where a read inside it ended at the limit.
-    pub(super) fn leave_references(&mut self) -> bool {
-        self.references.nested -= 1;
-        self.references.nested == 0 && std::mem::take(&mut self.references.is_cut)
-    }
-
-    /// Tells the operator, once for a pass, that a walk over `followed` ended at its limit in
+    /// Tells the operator, once for the publication, that a walk over `followed` ended at its limit in
     /// `file`, so what it was for has no edge.
-    pub(super) fn end_walk(&self, file: &File<'_>, followed: &'static str) {
-        if !self.is_cut.swap(true, Ordering::Relaxed) {
+    pub(super) fn end_walk(&mut self, file: &File<'_>, followed: &'static str) {
+        if self.reported.insert(followed)
+            && crate::ResolutionBudget::current().first_rust_warning(followed)
+        {
             rift_tracing::warn!(
                 component = "analysis",
                 operation = "analysis.static_rust_values",
@@ -403,6 +509,7 @@ impl<'source> Namespaces<'source> {
         let known = work
             .rust_owners
             .answers()
+            .owners
             .get(&receiver(file, range))
             .cloned();
         if let Some(known) = known {
@@ -501,7 +608,7 @@ impl<'source> Namespaces<'source> {
             "an owner of this publication"
         );
         let mut answers = work.rust_owners.answers();
-        answers.insert(receiver(file, range), kept);
+        answers.owners.insert(receiver(file, range), kept);
     }
 
     fn bound_owner(&self, kept: &KeptOwner) -> Option<ReceiverOwner<'source>> {

@@ -52,7 +52,9 @@ def lay_out_workspace(root: Path) -> None:
     (root / "README.md").write_text("# Beacon\n", encoding="utf-8", newline="")
 
 
-async def symbol_hit(client: Client, name: str, language: str = "rust") -> JsonObject:
+async def symbol_hit(
+    client: Client, name: str, language: str = "rust", *, identity: str | None = None
+) -> JsonObject:
     """Select an exact named declaration from the validated lookup answer."""
     answer = await settled_local(
         client,
@@ -65,7 +67,9 @@ async def symbol_hit(client: Client, name: str, language: str = "rust") -> JsonO
     matches = [
         row
         for row in bindings(answer)
-        if literal(row, "name") == name and literal(row, "language") == language
+        if literal(row, "name") == name
+        and literal(row, "language") == language
+        and (identity is None or symbol_fqdn(row) == identity)
     ]
     require(len(matches) == 1, f"expected one {name} declaration: {answer}")
     return matches[0]
@@ -176,11 +180,11 @@ def check_database_readings_follow_close(telemetry: Collector) -> None:
             )
 
 
-async def check_artifact(binary: Path, version: str) -> None:
+async def check_artifact(binary: Path, directory: Path, version: str) -> None:
     """Run the real executable without compiling or replacing its bytes."""
     async with gate_deadline("artifact", ARTIFACT_SECONDS):
         verify_version(binary, version)
-        base = retained_directory("artifact")
+        base = retained_directory(directory)
         root = base / "workspace"
         root.mkdir()
         lay_out_workspace(root)

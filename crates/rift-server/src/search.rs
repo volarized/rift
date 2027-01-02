@@ -805,6 +805,13 @@ pub(crate) struct HitPayloads {
 }
 
 impl HitPayloads {
+    pub(crate) const fn change(source: bool) -> Self {
+        Self {
+            source,
+            score: false,
+        }
+    }
+
     pub(crate) fn requested(params: &SearchParams) -> Self {
         Self {
             source: params.include.source,
@@ -1042,6 +1049,13 @@ fn validate_change(
             .violation(LOCAL_SCOPE_NEEDED)
             .fail();
     }
+    validate_change_sides(change)
+}
+
+/// Both request planning and execution report the offending side of a comparison.
+pub(crate) fn validate_change_sides(
+    change: &rift_protocol::change::ChangeSelection,
+) -> Result<(), RiftError> {
     for (field, state) in [("change.from", &change.from), ("change.to", &change.to)] {
         state.source("selection").map_err(|error| {
             errors::server::read_invalid()
@@ -1490,7 +1504,25 @@ impl ResolvedCandidate<'_> {
         let matched_by = matched_fields(candidate);
         match self {
             Self::Declaration(held, found) => {
-                build_symbol_hit(held, found, score, matched_by, criteria.payloads)
+                // Both local results and captured ranking inputs pass here. Rank the
+                // matching declaration, but locate the symbol as a symbol read would.
+                let (symbol, _) = wire_symbol(held, found)?;
+                let location = match &symbol.fqdn {
+                    Some(address) => held
+                        .symbols_by_identity(address, 1)?
+                        .into_iter()
+                        .next()
+                        .unwrap_or(found),
+                    None => found,
+                };
+                Ok(assembled_symbol_hit(
+                    symbol,
+                    (location.file, location.symbol.range),
+                    project_path(location.file.path()),
+                    score,
+                    matched_by,
+                    criteria.payloads,
+                ))
             }
             Self::SourceFile(file) => {
                 let (line, range, text) = locate_query_line(file.source(), criteria.query);
@@ -1649,7 +1681,7 @@ fn assembled_symbol_hit(
         score,
         matched_by,
         source: payloads.source.then(|| excerpt(file, range).to_owned()),
-        range: Some(text_range(range)),
+        range: Some(file.original_range(text_range(range))),
         line: None,
         path: Some(path),
         unit: None,
@@ -1717,7 +1749,9 @@ fn populate_symbol_lines(
                 .file(&path)
                 .or_else(|| force_include.and_then(|extra| extra.file(&path)))
                 .ok_or_else(|| errors::server::read_not_found().path(path.as_str()).error())?;
-            hit.line = Some(lines.line(path.as_str(), file.source(), range.start));
+            hit.line = file
+                .decoded_range(range)
+                .map(|range| lines.line(path.as_str(), file.source(), range.start));
         }
         Ok(())
     })
@@ -1733,13 +1767,13 @@ fn source_file_hit(
 ) -> SearchHit {
     SearchHit {
         hit: SearchHitTarget::File {
-            size: u64::try_from(file.source().len()).unwrap_or(u64::MAX),
+            size: file.original_len(),
             languages: vec![file.syntax().language().clone()],
         },
         score,
         matched_by,
         source: payloads.source.then_some(text),
-        range: Some(text_range(range)),
+        range: Some(file.original_range(text_range(range))),
         line: Some(line),
         path: Some(project_path(file.path())),
         unit: None,
@@ -2837,6 +2871,64 @@ impl Tower {
         }))?;
         let result = service.search(&params, &store)?;
         assert_eq!(hit_identities(&result), ["docs/note#1"], "{result:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn search_and_candidate_inputs_locate_the_type_before_its_implementations() -> TestResult {
+        for module in ["facade", "zfacade"] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path();
+            fs::create_dir(root.join("src"))?;
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname='beacon'\nversion='1.0.0'\n",
+            )?;
+            fs::write(
+                root.join("src/lib.rs"),
+                format!("pub mod task; pub mod {module};"),
+            )?;
+            fs::write(root.join("src/task.rs"), "\npub struct Task;\n")?;
+            fs::write(
+                root.join(format!("src/{module}.rs")),
+                "use crate::task::Task; impl Task { pub fn start() {} }",
+            )?;
+            let service = ReadService::build(
+                root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &rift_core::TextFileInclusion::default(),
+                HistoryConfiguration::default(),
+            )?;
+            let params: SearchParams = serde_json::from_value(json!({
+                "query":"Task","target":"symbol","include":{"source":true},"max_results":1
+            }))?;
+            let store = StoreAnswer::identifier_only();
+            let results = service.search(&params, &store)?.results;
+            assert_eq!(results.len(), 1);
+            let inputs = service.search_candidate_inputs(
+                &params,
+                &store,
+                &super::EngineReferences::default(),
+            )?;
+            let hits = inputs
+                .precise
+                .iter()
+                .flat_map(|input| &input.order)
+                .map(|item| item.hit.as_ref())
+                .filter(|hit| {
+                    super::hit_symbol_fqdn(hit).is_some_and(|id| id.as_str().ends_with("#Task"))
+                })
+                .collect::<Vec<_>>();
+            assert!(!hits.is_empty());
+            for hit in results.iter().chain(hits) {
+                let value = serde_json::to_value(hit)?;
+                assert_eq!(value["path"], "src/task.rs");
+                assert_eq!(value["line"], 2);
+                assert_eq!(value["range"]["start"], 1);
+                assert_eq!(value["source"], "pub struct Task;");
+            }
+        }
         Ok(())
     }
 

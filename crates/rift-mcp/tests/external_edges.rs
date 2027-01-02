@@ -109,7 +109,7 @@ async fn test_rust_edges_name_crates_and_the_standard_library() -> TestResult {
              impl std::fmt::Display for Task {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(\"\") }\n}\n\
              impl undeclared::Trait for Task {}\n\
              pub fn encode() -> String { serde_json::to_string(&1).unwrap_or_default() }\n\
-             pub fn build() { let built: Vec<u8> = Vec::new(); }\n",
+             pub fn build() { let built: Vec<u8> = Vec::new(); }\n pub fn written() { let other = std::vec::Vec::<u8>::new(); }\n pub fn explicit() { let other = std::prelude::v1::Vec::<u8>::new(); }\n",
         ),
         (
             "src/globbed.rs",
@@ -123,6 +123,16 @@ async fn test_rust_edges_name_crates_and_the_standard_library() -> TestResult {
     for (seed, predicate, expected) in [
         ("fixture#Task", "implements", display),
         ("fixture#encode", "calls", to_string),
+        (
+            "fixture#written",
+            "calls",
+            "rift://symbol/rust/alloc/vec#Vec/new",
+        ),
+        (
+            "fixture#explicit",
+            "calls",
+            "rift://symbol/rust/alloc/vec#Vec/new",
+        ),
         (
             "fixture#build",
             "calls",
@@ -177,6 +187,33 @@ async fn test_python_edges_name_distributions_and_builtins() -> TestResult {
     let greet = "rift://symbol/python/greeting/core#greet";
     let base = "rift://symbol/python/greeting/core#Base";
     let join = "rift://symbol/python/os/path#join";
+    for from in ["<rift://symbol/python/app#encode>", "?caller"] {
+        let joined = answer(
+            &client,
+            &format!("SELECT DISTINCT ?name {{ {from} :calls ?target . ?target :name ?name }}"),
+        )
+        .await?;
+        let names = workspace_client::query::rows(&joined)?
+            .iter()
+            .map(|row| workspace_client::query::literal(row, "name"))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        assert_eq!(names, BTreeSet::from(["greet", "join", "len"]));
+    }
+    for name in ["greet", "len"] {
+        let callers = answer(
+            &client,
+            &format!(
+                "SELECT DISTINCT ?caller {{ ?caller :calls ?target . ?target :name '{name}' }}"
+            ),
+        )
+        .await?;
+        let matched = workspace_client::query::rows(&callers)?;
+        assert_eq!(matched.len(), 1, "{callers}");
+        assert_eq!(
+            workspace_client::query::iri(&matched[0], "caller")?,
+            "rift://symbol/python/app#encode"
+        );
+    }
     let cases: [(&str, &str, &[&str]); 4] = [
         ("app#Child", "extends", &[base]),
         (
@@ -224,7 +261,7 @@ async fn test_typescript_edges_name_packages_and_node_modules() -> TestResult {
     ];
     let (_directory, client, task) = served_workspace(&files, None).await?;
     captured_seed(&client, "encode", "src/app.ts").await?;
-    let zod = "rift://symbol/typescript/zod";
+    let zod = "rift://symbol/javascript/zod";
     let read_file = "rift://symbol/javascript/fs#readFileSync";
     let types = format!("{zod}#ZodType");
     let cases: [(&str, &str, &[&str]); 4] = [
@@ -289,13 +326,20 @@ async fn assert_named_callees(
     assert_eq!(row["line"], line, "{edges}");
     let from_run = format!("<{run}> :calls ?symbol");
     let to_library = format!("?symbol :calls <{library}>");
-    for (walk, expected) in [(from_run, "helper"), (to_library, "run")] {
+    let library_name = library.rsplit('#').next().ok_or("library member")?;
+    for (walk, expected) in [
+        (from_run, vec!["helper", library_name]),
+        (to_library, vec!["run"]),
+    ] {
         let query = format!("SELECT ?name {{ {walk} . ?symbol :name ?name }}");
-        let named = answer(&client, &query).await?;
-        let rows = workspace_client::query::rows(&named)?;
-        assert_eq!(rows.len(), 1, "{query}: {named}");
-        let name = workspace_client::query::literal(&rows[0], "name")?;
-        assert_eq!(name, expected, "{query}: {named}");
+        let response = answer(&client, &query).await?;
+        let rows = workspace_client::query::rows(&response)?;
+        assert_eq!(rows.len(), expected.len(), "{query}: {response}");
+        let names = rows
+            .iter()
+            .map(|row| workspace_client::query::literal(row, "name"))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        assert_eq!(names, expected.into_iter().collect(), "{query}: {response}");
     }
     client.cancel().await?;
     task.await?;
@@ -329,7 +373,7 @@ async fn a_typescript_walk_names_its_project_callees_beside_a_broken_file() -> T
              export function run() { helper(); parse(1); }\n",
         ),
     ];
-    let library = "rift://symbol/typescript/zod#parse";
+    let library = "rift://symbol/javascript/zod#parse";
     assert_named_callees(&files, "src/app.ts", 2, library).await
 }
 
@@ -1345,14 +1389,257 @@ async fn symbols_of_a_standard_library_address_keeps_the_page_asked() -> TestRes
     Ok(())
 }
 
+/// A package and a runtime can supply the same address.
+#[tokio::test]
+async fn a_shared_address_reports_uses_without_choosing_an_owner() -> TestResult {
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"app","dependencies":{"test":"^3.3.0"}}"#,
+        ),
+        (
+            "a.mjs",
+            "import { describe } from 'node:test';\ndescribe('runtime');\n",
+        ),
+        (
+            "b.mjs",
+            "import { describe } from 'test';\ndescribe('package');\n",
+        ),
+    ];
+    let (_directory, client, task) = served_workspace(&files, None).await?;
+    let request = json!({"symbol": "rift://symbol/javascript/test#describe"});
+    let symbols = symbols_of(&client, request.clone()).await?;
+    let entry = &symbols["symbols"][0];
+    assert_eq!(entry["undeclared"], true, "{symbols}");
+    assert!(
+        entry.get("library").is_none() && entry.get("closest").is_none(),
+        "{symbols}"
+    );
+    let text = tool_text(&client, "symbols", &request).await?;
+    assert!(text.contains("The project uses this symbol"), "{text}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// A distribution of the same name cannot explain away the closed project folder.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_closed_project_folder_takes_precedence_over_a_package_with_uses() -> TestResult {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt as _;
+    let files = [
+        (
+            "pyproject.toml",
+            "[project]\nname='app'\nversion='0.1.0'\ndependencies=['greeting==1.0.0']\n",
+        ),
+        ("greeting/core.py", "def greet(): pass\n"),
+        (
+            "app.py",
+            "from greeting.core import greet\n\ndef hello():\n    greet()\n",
+        ),
+    ];
+    let (directory, client, task) =
+        workspace_client::served_prepared_workspace(&files, None, |root| {
+            fs::set_permissions(root.join("greeting"), Permissions::from_mode(0o000))
+                .expect("close folder");
+        })
+        .await?;
+    let target = "rift://symbol/python/greeting/core#greet";
+    let caller = "rift://symbol/python/app#hello";
+    let incoming = json!({"symbol": target, "direction": "in"});
+    let symbols = symbols_of(&client, json!({"symbol": target})).await?;
+    let edges = first_edges(&client, &incoming).await?;
+    let text = tool_text(&client, "edges", &incoming).await?;
+    fs::set_permissions(
+        directory.path().join("greeting"),
+        Permissions::from_mode(0o755),
+    )?;
+    for answer in [&symbols, &edges] {
+        let entry = &answer["symbols"][0];
+        assert_eq!(entry["unreadable"]["path"], "greeting", "{answer}");
+        assert!(entry.get("library").is_none(), "{answer}");
+    }
+    assert!(
+        text.contains("folder greeting cannot be opened") && text.contains(caller),
+        "{text}"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_package_use_selects_only_the_callers_locked_release() -> TestResult {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nanyhow='1'\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n[[package]]\nname='fixture'\nversion='0.1.0'\n\
+         dependencies=['anyhow 1.0.105']\n[[package]]\nname='anyhow'\nversion='1.0.100'\n\
+         source='registry+https://github.com/rust-lang/crates.io-index'\n\
+         [[package]]\nname='anyhow'\nversion='1.0.105'\n\
+         source='registry+https://github.com/rust-lang/crates.io-index'\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub fn load() -> anyhow::Result<()> { Ok(()) }\n",
+        ),
+    ];
+    let global = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        empty: true,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, task) =
+        served_workspace(&files, Some(default_limits(&global.endpoint))).await?;
+    let address = "rift://symbol/rust/anyhow#Result";
+    let project = symbols_of(&client, json!({"symbol": address})).await?;
+    assert_eq!(
+        project["symbols"][0]["library"]["version"], "1.0.105",
+        "{project}"
+    );
+    let other = symbols_of(
+        &client,
+        json!({
+            "symbol": address, "context": "package=pkg:cargo/anyhow@1.0.100"
+        }),
+    )
+    .await?;
+    assert!(other["symbols"][0].get("closest").is_some(), "{other}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_used_package_symbol_survives_an_empty_global_answer() -> TestResult {
+    assert_used_package_symbol(global_api::FixtureOptions {
+        empty: true,
+        ..global_api::FixtureOptions::default()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_used_package_symbol_survives_a_global_503() -> TestResult {
+    assert_used_package_symbol(global_api::FixtureOptions {
+        problem: Some(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+        ..global_api::FixtureOptions::default()
+    })
+    .await
+}
+
+/// A package address used in a return type stays readable as a name when the global index
+/// has no declaration. A misspelling in that package has no such use.
+async fn assert_used_package_symbol(options: global_api::FixtureOptions) -> TestResult {
+    let empty = options.empty;
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = 'fixture'\nversion = '0.1.0'\nedition = '2024'\n\
+             [dependencies]\nanyhow = '1.0.105'\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = 'fixture'\nversion = '0.1.0'\n\
+             dependencies = ['anyhow']\n\n[[package]]\nname = 'anyhow'\nversion = '1.0.105'\n\
+             source = 'registry+https://github.com/rust-lang/crates.io-index'\n",
+        ),
+        ("src/lib.rs", "pub mod config;\n"),
+        (
+            "src/config.rs",
+            "pub struct Config;\npub fn load_config(_: &str) -> anyhow::Result<Config> { Ok(Config) }\n",
+        ),
+    ];
+    let used = "rift://symbol/rust/anyhow#Result";
+    let absent = "rift://symbol/rust/anyhow#Reslut";
+    let caller = "rift://symbol/rust/fixture/config#load_config";
+    let package = json!({"name": "anyhow", "version": "1.0.105"});
+    let global = global_api::GlobalFixture::start_with(options).await?;
+    let (_directory, client, task) =
+        served_workspace(&files, Some(default_limits(&global.endpoint))).await?;
+    captured_seed(&client, "load_config", "src/config.rs").await?;
+    let outgoing = settled_edges(&client, &json!({"symbol": caller, "direction": "out"})).await?;
+    let written = written_rows(&outgoing)?;
+    assert!(
+        written
+            .iter()
+            .any(|row| row[0] == "has_type" && row[1] == used),
+        "{outgoing}"
+    );
+    let incoming_request = json!({"symbol": used, "direction": "in"});
+    let incoming = first_edges(&client, &incoming_request).await?;
+    let entry = &incoming["symbols"][0];
+    let rows = entry["edges"]["in"]["items"]
+        .as_array()
+        .ok_or("incoming uses")?;
+    assert!(
+        rows.iter()
+            .any(|row| row["kind"] == "has_type" && row["symbol"] == caller),
+        "{incoming}"
+    );
+    let symbols_request = json!({"symbol": [used, absent]});
+    for (tool, request) in [("symbols", &symbols_request), ("edges", &incoming_request)] {
+        let text = tool_text(&client, tool, request).await?;
+        assert!(
+            text.contains(&format!("{used} belongs to anyhow 1.0.105.")),
+            "{text}"
+        );
+        let explanation = if tool == "symbols" {
+            "Rift cannot read its declaration now. `edges` lists its uses in the project."
+        } else {
+            "Rift cannot read its declaration now. Only uses that Rift's own analysis finds"
+        };
+        assert!(text.contains(explanation), "{text}");
+        if tool == "symbols" {
+            assert!(
+                text.contains(&format!("{absent} does not exist.")),
+                "{text}"
+            );
+        }
+    }
+    let symbols = symbols_of(&client, symbols_request).await?;
+    assert_eq!(symbols["symbols"][0]["library"], package, "{symbols}");
+    assert_eq!(entry["library"], package, "{incoming}");
+    let symbols = if empty {
+        json!([used, absent])
+    } else {
+        json!(used)
+    };
+    let release = symbols_of(
+        &client,
+        json!({
+            "symbol": symbols,
+            "context": "package=pkg:cargo/anyhow@1.0.105"
+        }),
+    )
+    .await?;
+    assert_eq!(release["symbols"][0]["library"], package, "{release}");
+    if empty {
+        assert!(release["symbols"][1].get("library").is_none(), "{release}");
+        assert!(release["symbols"][1].get("closest").is_some(), "{release}");
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
 /// The text of one `symbols` read of the standard library address with everything included.
 async fn standard_text(client: &Client) -> TestResult<String> {
     let request = json!({
         "symbol": STD_READ,
         "include": ["documentation", "edges", "preview"],
     });
+    tool_text(client, "symbols", &request).await
+}
+
+async fn tool_text(client: &Client, tool: &'static str, request: &Value) -> TestResult<String> {
     let result = client
-        .call_tool(workspace_client::tool_request("symbols", &request))
+        .call_tool(workspace_client::tool_request(tool, request))
         .await?;
     Ok(result
         .content
@@ -2871,3 +3158,79 @@ async fn an_installed_target_on_a_later_search_page_accepts_incoming_edges() -> 
     task.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn project_registry_settings_leave_only_public_npm_calls() -> TestResult {
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"@std/path":"jsr:^1.0.0","@acme/kit":"1.0.0","zod":"4.6.7"}}"#,
+        ),
+        (".npmrc", "@acme:registry=https://registry.example.test/\n"),
+        (
+            "src/app.ts",
+            "import { join } from '@std/path'; import { open } from '@acme/kit'; import { parse } from 'zod'; export function run() { join(); open(); parse(1); }",
+        ),
+    ];
+    let (_directory, client, task) = served_workspace(&files, None).await?;
+    captured_seed(&client, "run", "src/app.ts").await?;
+    let (result, warnings) =
+        answer_with_warnings(&client, "SELECT ?to { ?caller :calls ?to }").await?;
+    assert_eq!(
+        targets(&result)?,
+        BTreeSet::from(["rift://symbol/javascript/zod#parse".to_owned()])
+    );
+    assert!(warns_of(&warnings, "calls"), "{warnings:?}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn installed_pyyaml_without_a_lockfile_names_the_import_and_call() -> TestResult {
+    for (metadata, text) in [
+        ("RECORD", "yaml/__init__.py,,\n"),
+        ("top_level.txt", "yaml\n"),
+    ] {
+        let file = format!(".venv/lib/python3.12/site-packages/PyYAML-6.0.3.dist-info/{metadata}");
+        let (_directory, client, task) = served_workspace(
+            &[
+                (
+                    "pyproject.toml",
+                    "[project]\nname='app'\nversion='1'\ndependencies=['PyYAML==6.0.3']\n",
+                ),
+                (
+                    "app.py",
+                    "import yaml\ndef load(text): return yaml.safe_load(text)\n",
+                ),
+                (&file, text),
+            ],
+            Some("[source]\nexclude=['.venv/**']\n".to_owned()),
+        )
+        .await?;
+        captured_seed(&client, "load", "app.py").await?;
+        assert_edges(
+            &client,
+            "rift://symbol/python/app",
+            "imports",
+            &["rift://symbol/python/yaml"],
+        )
+        .await?;
+        assert_edges(
+            &client,
+            "rift://symbol/python/app#load",
+            "calls",
+            &["rift://symbol/python/yaml#safe_load"],
+        )
+        .await?;
+        client.cancel().await?;
+        task.await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+use rift_server::serve_python_engine;
+#[cfg(test)]
+#[path = "../../rift-server/tests/internal_python_engine.rs"]
+mod internal_python_engine;

@@ -1290,3 +1290,83 @@ fn a_publication_without_earlier_python_tables_replays_no_python_file() {
     let warm = tree.warm(2, &first, "no tables");
     assert_eq!(counts(&warm).0, TREE.len());
 }
+
+#[test]
+fn import_call_changes_wake_the_base_but_unrelated_edits_reuse_calls() {
+    let mut tree = Tree::of(&[
+        ("base.py", "class Base: pass\n"),
+        ("child.py", "import base\nclass Child(base.Base): pass\n"),
+        ("writer.py", "import base\ndef inject(): base.Base=None\n"),
+        ("run.py", "from writer import inject\nsaved=inject\n"),
+        ("other.py", TOOLS),
+    ]);
+    let first = tree.publish(1, None);
+    tree.edit((
+        "other.py",
+        Some("def helper(): return 2\ndef other(): return helper()\n"),
+    ));
+    let next = tree.warm(2, &first, "unrelated edit");
+    assert!(counts(&next).2 <= 4);
+    tree.edit(("run.py", Some("from writer import inject\ninject()\n")));
+    let active = tree.warm(3, &next, "invoke");
+    assert_ne!(used_by(&active, "child.py"), used_by(&next, "child.py"));
+    tree.edit(("run.py", Some("from writer import inject\nsaved=inject\n")));
+    let restored = tree.warm(4, &active, "store");
+    assert_eq!(used_by(&restored, "child.py"), used_by(&next, "child.py"));
+}
+
+#[test]
+fn refused_lookup_of_a_python_base_is_retried_on_a_caller_edit() {
+    let mut tree = Tree::of(TREE);
+    let first = crate::ResolutionBudget::new(1, || false)
+        .checked(|| tree.publish(1, None))
+        .expect("publish without the inherited method");
+    let uses_area = |view| {
+        used_by(view, "app.py")
+            .iter()
+            .any(|target| target.contains("#Base/area"))
+    };
+    assert!(!uses_area(&first));
+    tree.edit((
+        "app.py",
+        Some("from lib import Shape\n\ndef run():\n    shape = Shape()\n    return shape.area()\n"),
+    ));
+    let next = tree.warm(2, &first, "only the caller changed");
+    assert!(uses_area(&next));
+}
+
+#[test]
+fn a_repeated_python_table_shortage_retries_only_the_affected_files() {
+    let exercise = |extra: usize| {
+        let mut tree = Tree::of(&[
+            ("base.py", "class Base:\n    pass\n"),
+            (
+                "shapes.py",
+                "from base import Base\nclass Shape(Base): pass\n",
+            ),
+            ("edited.py", "import base\n"),
+        ]);
+        for i in 0..extra {
+            tree.edit((format!("extra{i}.py").leak(), Some("import base\n")));
+        }
+        let small = crate::ResolutionBudget::new(1, || false);
+        let first = small.enter(|| tree.publish(1, None));
+        assert!(first.has_limited_lookups());
+        tree.edit(("edited.py", Some("import base as origin\n")));
+        let edited = small.enter(|| tree.warm(2, &first, "unrelated edit"));
+        assert!(edited.has_limited_lookups());
+        let again = tree.warm(3, &edited, "no edit, room for the base");
+        assert!(!again.has_limited_lookups());
+        assert!(
+            used_by(&again, "shapes.py")
+                .iter()
+                .any(|target| target.contains("#Base"))
+        );
+        let (resolved, reused, _) = counts(&edited);
+        assert_eq!(resolved + reused, extra + 3);
+        (resolved, counts(&again).0)
+    };
+    let few = exercise(2);
+    assert_eq!(few, exercise(48));
+    assert_eq!(few, (2, 1), "only the edit and the refused file run again");
+}

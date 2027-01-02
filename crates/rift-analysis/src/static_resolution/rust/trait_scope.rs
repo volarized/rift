@@ -1,7 +1,6 @@
 //! The traits visible in the module and imports around a method call.
 
 use super::receivers::{CallPlace, Fit, enclosing_method};
-use super::value_types::IMPORTS_READ_MAX;
 use super::{
     File, GlobTarget, Method, Namespace, Namespaces, Target, Work, enclosing_inherent_impl,
     same_declaration,
@@ -20,7 +19,7 @@ pub(super) struct Visible<'source> {
 }
 
 /// Leaves out the defaults that are not known to apply, where an implementation writes a
-/// method of the name: such a default is not the answer, and it refuses none. `read` gives
+/// method of the name. An unknown build still participates in probing. `read` gives
 /// whether a method of the package is known to apply, and the method.
 pub(super) fn leave_out_open_defaults<'source, T>(
     candidates: &mut Vec<T>,
@@ -30,7 +29,9 @@ pub(super) fn leave_out_open_defaults<'source, T>(
         |candidate: &T| read(candidate).is_some_and(|(_, method)| !method.is_default());
     if candidates.iter().any(is_written) {
         candidates.retain(|candidate| {
-            read(candidate).is_none_or(|(is_known, method)| is_known || !method.is_default())
+            read(candidate).is_none_or(|(is_known, method)| {
+                is_known || method.conditional || !method.is_default()
+            })
         });
     }
 }
@@ -63,12 +64,10 @@ pub(super) fn distinct_defaults<'source>(
     methods: impl IntoIterator<Item = Method<'source>>,
 ) -> Vec<Method<'source>> {
     let mut selected = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for method in methods {
-        let repeated = method.is_default()
-            && selected.iter().any(|other: &Method<'source>| {
-                other.is_default() && same_declaration(other.target, method.target)
-            });
-        if !repeated {
+        let target = method.target;
+        if !method.is_default() || seen.insert((target.file.path, target.symbol.item_range)) {
             selected.push(method);
         }
     }
@@ -112,10 +111,11 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<bool> {
         let declaring = self.source_files.naming(declared)?;
-        if declaring.inactive(declared.symbol.item_range) {
+        let admitted_here = self.admitted_here(file, position, declared);
+        if declaring.inactive(declared.symbol.item_range) && !admitted_here {
             return Some(false);
         }
-        let is_admitted = self.available(declared);
+        let is_admitted = admitted_here || self.available(declared);
         let module = self.module(file, position, work)?;
         let scope = self.module_scope(file, position, work)?;
         let inner = work.rust_owners.import_scope(file, scope, position);
@@ -160,9 +160,6 @@ impl<'source> Namespaces<'source> {
             self.resolved_path(file, position, &[name], work)
                 .and_then(|path| self.lookup(file, position, &path, Namespace::Type, work))
                 .map(|target| same_declaration(target, declared))
-        } else if imports.len() > IMPORTS_READ_MAX {
-            work.rust_owners.end_walk(file, "imports");
-            None
         } else {
             let mut is_unknown = false;
             let mut is_found = imports.iter().any(|import| import.glob)
@@ -249,7 +246,7 @@ impl<'source> Namespaces<'source> {
         for method in methods {
             work.charge();
             let declared = self.method_file(method)?;
-            let mut is_known = self.available(method.target) && !method.conditional;
+            let mut is_known = self.method_available(file, position, method);
             let mut scope_only = false;
             let otherwise_known = is_known;
             let implemented = if let Some(trait_) = method.provided {
@@ -345,11 +342,30 @@ impl<'source> Namespaces<'source> {
         };
         match (of_kind(true).as_slice(), of_kind(false).as_slice()) {
             ([method], _) | ([], [method]) => Some(*method),
-            ([], methods) => {
-                enclosing_method(at.0, at.1, methods).or_else(|| known_trait_method(candidates))
-            }
+            ([], methods) => enclosing_method(at.0, at.1, methods)
+                .or_else(|| known_trait_method(candidates))
+                .or_else(|| self.generic_default(at, candidates, work)),
             (methods, _) => self.method_for_arguments(at, methods, work),
         }
+    }
+
+    fn admitted_here(&self, file: &File<'source>, position: u64, target: Target<'source>) -> bool {
+        file.guard(position).is_some_and(|source| {
+            self.source_files
+                .naming(target)
+                .and_then(|owner| owner.guard(target.symbol.item_range.start))
+                .is_some_and(|required| source.permits(required))
+        })
+    }
+
+    fn method_available(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        method: Method<'source>,
+    ) -> bool {
+        !method.conditional
+            && (self.available(method.target) || self.admitted_here(file, position, method.target))
     }
 
     /// The declaration of `method`, where the configuration admits it and a call at
@@ -365,6 +381,6 @@ impl<'source> Namespaces<'source> {
         let visibility = target.symbol.visibility.as_deref();
         let is_visible = visibility.is_none_or(|written| RustKeyword::Pub.matches(written))
             || self.declaration_visible(file, position, target, work);
-        (is_visible && self.available(target) && !method.conditional).then_some(target)
+        (is_visible && self.method_available(file, position, method)).then_some(target)
     }
 }

@@ -16,7 +16,9 @@ from pathlib import Path
 from rift_dev import doctest_run, nextest_run
 from rift_dev.build_run import run as run_cargo_build
 from rift_dev.commands import REPOSITORY, CargoCommand
-from rift_dev.config import CorpusName
+from rift_dev.config import TestCorpusName
+from rift_dev.corpus_cache import index_pins
+from rift_dev.report_paths import output_directory
 
 # `generate-check` validates the generated client's bytes, so coverage measures
 # the Rust source maintained by hand.
@@ -33,7 +35,6 @@ CACHEDIR_TAG = (
     "# For information about cache directory tags see https://bford.info/cachedir/\n"
 )
 
-COVERAGE_ENV_TARGET = REPOSITORY / "target/llvm-cov-tracing-opentelemetry"
 TRACING_OPENTELEMETRY = "tracing-opentelemetry"
 
 
@@ -64,9 +65,9 @@ def coverage_target(target: Path | None = None) -> None:
 def coverage_directory(environment: Mapping[str, str] | None = None) -> Path:
     """The directory an instrumented build writes and its report reads."""
     source = os.environ if environment is None else environment
-    return Path(
-        source.get("CARGO_LLVM_COV_TARGET_DIR", REPOSITORY / "target/llvm-cov-target")
-    )
+    if configured := source.get("CARGO_LLVM_COV_TARGET_DIR"):
+        return REPOSITORY / configured
+    return output_directory(source) / "llvm-cov-target"
 
 
 def coverage_isolation(target: Path) -> dict[str, str]:
@@ -135,7 +136,8 @@ def coverage_environment(
     packages: Sequence[str] = (TRACING_OPENTELEMETRY,),
 ) -> dict[str, str]:
     """Return coverage variables for selected dependency packages."""
-    coverage_target(COVERAGE_ENV_TARGET)
+    target = output_directory() / "llvm-cov-tracing-opentelemetry"
+    coverage_target(target)
     output = (
         CargoCommand(
             "llvm-cov",
@@ -144,10 +146,10 @@ def coverage_environment(
             "--dep-coverage",
             ",".join(packages),
         )
-        .with_env(**coverage_isolation(COVERAGE_ENV_TARGET))
+        .with_env(**coverage_isolation(target))
         .output()
     )
-    return parse_coverage_environment(output) | coverage_isolation(COVERAGE_ENV_TARGET)
+    return parse_coverage_environment(output) | coverage_isolation(target)
 
 
 def coverage_report(arguments: Sequence[str]) -> None:
@@ -184,44 +186,11 @@ def archive_selection(archive: Path | None, sources: list[str]) -> list[str]:
 
 
 def unit(*, report: bool = True) -> None:
-    """Run the unit suite once and optionally write and check its report.
-
-    Unit tests use local fixtures and require no language servers or model
-    downloads. The run starts from `coverage_clean`, as each CI group's fresh
-    checkout does.
-    """
-    coverage_clean()
-    nextest_run.run(
-        coverage_command(
-            "nextest",
-            "--no-report",
-            "--workspace",
-            "--all-targets",
-            "--all-features",
-            "--locked",
-            "--profile",
-            os.environ.get("NEXTEST_PROFILE", "ci"),
-            "--no-tests",
-            "fail",
-        )
-    )
-
+    """Run every CI unit test group under coverage."""
+    lcov = output_directory() / "lcov.info"
+    groups_unit(tuple(JOB_GROUPS.values()), lcov, report=report)
     if report:
-        unit_report()
-
-
-def unit_report() -> None:
-    """Write the unit LCOV report and enforce its line coverage floor."""
-    coverage_report(
-        [
-            "--ignore-filename-regex",
-            GENERATED_CLIENT,
-            "--lcov",
-            "--output-path",
-            "lcov.info",
-        ]
-    )
-    coverage_merge(REPOSITORY / "lcov.info", [REPOSITORY / "lcov.info"])
+        coverage_merge(lcov, [lcov])
 
 
 class TestGroup(StrEnum):
@@ -473,30 +442,32 @@ def group_selection(
 
 def job_unit(job: TestJob, lcov: Path | None) -> None:
     """Run the unit tests of each of `job`'s groups from one build, as `groups_unit` does."""
-    groups_unit(JOB_GROUPS[job], lcov)
+    groups_unit((JOB_GROUPS[job],), lcov)
 
 
-def groups_unit(groups: Sequence[TestGroup], lcov: Path | None) -> None:
-    """Run the unit tests of `groups` one group after another.
+def groups_unit(
+    jobs: Sequence[Sequence[TestGroup]], lcov: Path | None, *, report: bool = True
+) -> None:
+    """Run each job's groups in order and raise the first failure after the last group.
 
-    A group runs whether or not the one before it passed, and the first failure is raised
-    after the last group. With `lcov` the tests run under coverage, and once every group
-    passed one report of all of them goes there.
+    Each job reuses its own build selection. With `lcov` the tests run under coverage,
+    and once every group passed one report of all of them goes there if requested.
     """
     if lcov is not None:
         coverage_clean()
     failures: dict[TestGroup, Exception] = {}
-    for group in groups:
-        print(f"test group {group}", flush=True)
-        try:
-            group_run(group, groups, coverage=lcov is not None)
-        except Exception as failure:  # noqa: BLE001 - raised after the last group.
-            print(f"test group {group} failed: {failure}", flush=True)
-            failures[group] = failure
+    for groups in jobs:
+        for group in groups:
+            print(f"test group {group}", flush=True)
+            try:
+                group_run(group, groups, coverage=lcov is not None)
+            except Exception as failure:  # noqa: BLE001 - raised after the last group.
+                print(f"test group {group} failed: {failure}", flush=True)
+                failures[group] = failure
     if failures:
         print(f"failed test groups: {', '.join(failures)}", flush=True)
         raise next(iter(failures.values()))
-    if lcov is None:
+    if lcov is None or not report:
         return
     coverage_report(
         [
@@ -517,7 +488,7 @@ def group_run(group: TestGroup, built: Sequence[TestGroup], *, coverage: bool) -
     with the test results.
     """
     profile = os.environ.get("NEXTEST_PROFILE", "ci")
-    written = REPOSITORY / "target/nextest" / profile / "junit.xml"
+    written = output_directory() / "nextest" / profile / "junit.xml"
     kept = written.with_name(f"{group}.junit.xml")
     for earlier in (written, kept):
         earlier.unlink(missing_ok=True)
@@ -598,8 +569,11 @@ def live() -> None:
     )
 
 
-def corpus(name: CorpusName, test_name: str | None, archive: Path | None) -> None:
-    """Runs one repository's corpus suite, or one test of it, collecting coverage."""
+def corpus(name: TestCorpusName, test_name: str | None, archive: Path | None) -> None:
+    """Run a repository's corpus suite or the index floor tests."""
+    if name == "index":
+        index_corpus(test_name, archive)
+        return
     coverage_target()
     binary = f"corpus_{name}"
     if archive is None:
@@ -628,6 +602,39 @@ def corpus(name: CorpusName, test_name: str | None, archive: Path | None) -> Non
         "--run-ignored",
         "all",
         *selection,
+    )
+    if test_name:
+        command.with_args("--", "--exact", test_name)
+    nextest_run.run(command)
+
+
+def index_corpus(test_name: str | None, archive: Path | None) -> None:
+    """Run the rift-index floor tests on their pinned source trees."""
+    if archive is not None:
+        raise ValueError("the index corpus requires a local rift-index test build")
+    command = CargoCommand(
+        "nextest",
+        "run",
+        "--profile",
+        "corpus",
+        "--no-tests",
+        "fail",
+        "--run-ignored",
+        "all",
+        "--locked",
+        "-p",
+        "rift-index",
+        "--test",
+        "it",
+        "--cargo-profile",
+        "corpus",
+        "-E",
+        "package(=rift-index) & binary(=it) & test(/^corpus_/)",
+    ).with_env(
+        **{
+            f"RIFT_CORPUS_{name.upper()}": str(pin.sync())
+            for name, pin in index_pins().items()
+        }
     )
     if test_name:
         command.with_args("--", "--exact", test_name)

@@ -172,9 +172,24 @@ async fn answered(server: &RiftMcp, query: &str) -> TestResult<(Vec<String>, Vec
     Ok((rows, result.warnings))
 }
 
+fn assert_external_name(rows: &[String], query: &str) -> TestResult {
+    assert_eq!(rows.len(), 1, "{query}");
+    let row: serde_json::Value = serde_json::from_str(&rows[0])?;
+    assert_eq!(
+        row,
+        serde_json::json!({
+            "b": {"type":"iri","value":"rift://symbol/javascript/ext#tool"},
+            "n": {"type":"literal","value":"tool","datatype":"http://www.w3.org/2001/XMLSchema#string"}
+        })
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn queries_by_constant_names_answer_as_the_whole_inventory_does() -> TestResult {
     use rift_search::sparql::{GraphLimits, GraphQuery};
+
+    const OUTER_NAME: &str = "SELECT ?b ?n { ?a :calls ?b . ?b :name ?n . @a:outer@ }";
 
     let (_directory, server) = named_fixture().await?;
     for (text, rows) in [
@@ -241,11 +256,8 @@ async fn queries_by_constant_names_answer_as_the_whole_inventory_does() -> TestR
             "SELECT ?a ?b ?n { ?a :calls ?b . ?b :name ?n . @a:same@ }",
             true,
         ),
-        // The inventory holds no name of a package's function.
-        (
-            "SELECT ?b ?n { ?a :calls ?b . ?b :name ?n . @a:outer@ }",
-            false,
-        ),
+        // An external call supplies the target's name even without a declaration.
+        (OUTER_NAME, true),
         ("SELECT ?b { ?a :calls ?b . @a:outer@ }", true),
         (
             "SELECT ?n (COUNT(?a) AS ?callers) { ?a :calls ?b; :name ?n . @b:leaf@ } GROUP BY ?n",
@@ -265,6 +277,9 @@ async fn queries_by_constant_names_answer_as_the_whole_inventory_does() -> TestR
             assert_eq!(parsed.constant_names().is_some(), constant, "{query}");
             let answer = answered(&server, &query).await?;
             assert_eq!(!answer.0.is_empty(), rows, "{query}");
+            if text == OUTER_NAME {
+                assert_external_name(&answer.0, &query)?;
+            }
             answers.push(answer);
         }
         assert_eq!(answers[0], answers[1], "{text}");
@@ -291,7 +306,7 @@ async fn every_call_has_its_place() -> TestResult {
     let rust = RiftMcp::build_settled(&root, limits).await?;
     for (server, outside) in [
         (&scripts, "rift://symbol/javascript/ext#tool"),
-        (&rust, "rift://symbol/rust/std/mem#drop"),
+        (&rust, "rift://symbol/rust/core/mem#drop"),
     ] {
         let (calls, _) = answered(server, "SELECT DISTINCT ?f ?t { ?f :calls ?t }").await?;
         assert!(calls.iter().any(|row| row.contains(outside)), "{calls:?}");
@@ -990,6 +1005,7 @@ async fn inventory_triples(server: &RiftMcp, text: &str) -> TestResult<usize> {
             local_semantics: query.semantic_inventory(),
             exact: None,
         },
+        None,
         &mut dataset,
         &cancellation,
         server.request_deadline().await,

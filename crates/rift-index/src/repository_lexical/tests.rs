@@ -39,6 +39,7 @@ fn lexical_projection<'a>(
             source,
             source_key: crate::test_capture(source),
             executable: false,
+            angular: false,
             lexical: Some(LexicalRows::Encoded(bytes)),
             lexical_context: None,
             semantic: None,
@@ -366,6 +367,7 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
                 source: text,
                 source_key: fixture_file_key_1.clone(),
                 executable: false,
+                angular: false,
                 lexical: Some(LexicalRows::Encoded(&bytes)),
                 lexical_context: None,
                 semantic: None,
@@ -454,6 +456,7 @@ fn each_generation_keeps_its_exact_document_range_through_compaction() -> TestRe
                 source: revision,
                 source_key: fixture_file_key_1.clone(),
                 executable: false,
+                angular: false,
                 lexical: Some(LexicalRows::Encoded(&bytes)),
                 lexical_context: None,
                 semantic: None,
@@ -907,6 +910,84 @@ fn encode(records: &[LexicalDocumentRecord]) -> serde_json::Result<Vec<u8>> {
         })
         .collect::<Vec<_>>();
     serde_json::to_vec(&rows)
+}
+
+#[test]
+fn a_failed_batch_withholds_only_the_uncertain_history_matches_until_retry() -> TestResult {
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = WorkspaceContentCache::default()
+        .for_workspace(tmp.path())?
+        .repository_view(&SymbolNamespace::Local, "history")?
+        .ok_or("repository")?;
+    let (a, b) = (ProjectPath::new("a.rs")?, ProjectPath::new("b.rs")?);
+    let source = |path, text| GenerationChange {
+        path,
+        file: Some(GenerationFile::source(
+            text,
+            crate::test_capture(text),
+            false,
+        )),
+    };
+    let first = view.publish_commit("first", None, &[source(&a, "a1"), source(&b, "b1")])?;
+    let middle = view.publish_commit(
+        "middle",
+        Some(first.id),
+        &[source(&a, "a2"), source(&b, "b2")],
+    )?;
+    let last = view.publish_commit(
+        "last",
+        Some(middle.id),
+        &[
+            GenerationChange {
+                path: &a,
+                file: None,
+            },
+            GenerationChange {
+                path: &b,
+                file: None,
+            },
+        ],
+    )?;
+    let versions = BTreeMap::from([
+        (
+            a.clone(),
+            encode(&[declaration("a.rs", "sym/a", "beacon", 0)])?,
+        ),
+        (
+            b.clone(),
+            encode(&[declaration("b.rs", "sym/b", "signal", 0)])?,
+        ),
+    ]);
+    assert_eq!(view.fill_history(first.id, &versions)?, 2);
+    // Roll back the first batch. The next one records a real, empty projection.
+    assert!(
+        view.fill_history(middle.id, &BTreeMap::from([(a.clone(), vec![])]))
+            .is_err()
+    );
+    assert_eq!(
+        view.fill_history(middle.id, &BTreeMap::from([(b, encode(&[])?)]))?,
+        1
+    );
+    let before = view.pin_generation(last.id)?;
+    assert!(history(&before, "beacon")?.is_empty());
+    assert_eq!(
+        history(&before, "beacon signal")?,
+        [("sym/b".to_owned(), 0, "first".to_owned())]
+    );
+
+    // Give the writer its retry while the first reader holds its snapshot.
+    let retry = BTreeMap::from([(a, encode(&[declaration("a.rs", "sym/a", "beacon", 8)])?)]);
+    assert_eq!(view.fill_history(middle.id, &retry)?, 1);
+    assert!(history(&before, "beacon")?.is_empty());
+    let after = before.second()?.ok_or("new snapshot")?;
+    assert_eq!(
+        history(&after, "beacon")?,
+        [("sym/a".to_owned(), 8, "middle".to_owned())]
+    );
+    Ok(())
 }
 
 #[test]

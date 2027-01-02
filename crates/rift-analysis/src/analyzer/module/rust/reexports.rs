@@ -8,7 +8,7 @@ use rift_syntax::{ByteRange, RustKeyword, StaticRustUse};
 
 use super::{
     file_rows::strings,
-    local_declarations::LocalDeclarations,
+    local_declarations::{Bindings, LocalDeclarations},
     macros,
     module_scope::{ModuleScope, import_segments},
     requested_path,
@@ -54,10 +54,9 @@ impl Imports {
             .globs
             .iter()
             .map(|glob| strings(glob.namespace.iter().chain(&glob.target)) + size_of::<Glob>());
-        let shadows = self
-            .shadows
-            .iter()
-            .map(|(module, name)| strings(module) + name.len() + size_of::<Shadow>());
+        let shadows = self.shadows.iter().map(|(module, name, target)| {
+            strings(module.iter().chain(target)) + name.len() + size_of::<Shadow>()
+        });
         requested
             .chain(globs)
             .chain(shadows)
@@ -65,8 +64,8 @@ impl Imports {
     }
 }
 
-/// A module and a name a private import binds in it.
-pub(super) type Shadow = (Vec<String>, String);
+/// The module, bound name and path of a private import beside a glob.
+pub(super) type Shadow = (Vec<String>, String, Vec<String>);
 
 impl Globs {
     pub(super) const fn is_empty(&self) -> bool {
@@ -112,6 +111,7 @@ pub(super) fn imports(
     file: &SelectedFile<'_>,
     namespace: &[String],
     anchors: &BTreeMap<String, SymbolAddress>,
+    configuration: &super::configuration::Configuration<'_>,
 ) -> Imports {
     let mut imports = Imports::default();
     let Some(facts) = file.syntax.static_facts() else {
@@ -140,6 +140,10 @@ pub(super) fn imports(
         .iter()
         .filter_map(|(scope, children)| Some((*scope, children.as_deref()?)))
         .collect::<BTreeMap<_, _>>();
+    // Only imports that can bind a name take precedence over a glob.
+    let inactive = |imported: &StaticRustUse| {
+        configuration.admitted(file.syntax, file.source, imported.range) == Some(false)
+    };
     let mut glob_modules = BTreeSet::new();
     for imported in facts.rust_uses() {
         let Some(visibility) = imported.visibility else {
@@ -151,6 +155,9 @@ pub(super) fn imports(
         let Some(range) = written_item(&barriers, items.get(&imported.scope), imported) else {
             continue;
         };
+        if inactive(imported) {
+            continue;
+        }
         let Some(target) = import_segments(file, &imported.path) else {
             continue;
         };
@@ -179,7 +186,10 @@ pub(super) fn imports(
     }
     // A module's private imports live in the file that writes its globs.
     for imported in facts.rust_uses() {
-        if imported.visibility.is_some() || imported.glob || !glob_modules.contains(&imported.scope)
+        if imported.visibility.is_some()
+            || imported.glob
+            || !glob_modules.contains(&imported.scope)
+            || inactive(imported)
         {
             continue;
         }
@@ -187,7 +197,10 @@ pub(super) fn imports(
             module_scope.module_of(imported.scope),
             module_scope.name(file.source, imported),
         ) {
-            imports.shadows.insert((module.to_vec(), name));
+            let target = import_segments(file, &imported.path)
+                .map(|path| path.segments)
+                .unwrap_or_default();
+            imports.shadows.insert((module.to_vec(), name, target));
         }
     }
     imports
@@ -213,25 +226,127 @@ fn written_item<'a>(
         .filter(|range| range.start <= start)
 }
 
+/// Reserve the request, its conflict and wake-up entries, and the binding
+/// before allocating any of their owned paths. Trees and growing vectors
+/// can hold spare slots alongside the occupied ones.
+fn reserve(
+    scratch: &mut crate::resolution_budget::Scratch,
+    namespace: &[String],
+    path: &ProjectPath,
+    name: &str,
+    target: &[String],
+) -> Option<()> {
+    let text = strings(namespace.iter().chain(target))
+        .saturating_add(path.as_str().len())
+        .saturating_add(name.len());
+    let row = size_of::<super::Requested<'_>>()
+        + size_of::<super::super::ExportBinding>()
+        + size_of::<Shadow>();
+    scratch.reserve(
+        row.saturating_mul(3)
+            .saturating_add(text.saturating_mul(12)),
+        path.as_str(),
+        name,
+    )
+}
+
+type NamedImports<'a> = BTreeMap<(&'a [String], &'a str), Option<&'a [String]>>;
+
+fn named_imports<'a>(globs: &'a Globs, requests: &'a [Request]) -> NamedImports<'a> {
+    let mut imports = NamedImports::new();
+    let private = globs
+        .shadows
+        .iter()
+        .map(|(module, name, target)| (module, name, target));
+    let public = requests
+        .iter()
+        .map(|(module, (_, _, name, target, _))| (module, name, target));
+    for (module, name, target) in private.chain(public) {
+        imports
+            .entry((module, name))
+            .and_modify(|held| *held = None)
+            .or_insert(Some(target));
+    }
+    imports
+}
+
+/// A named import excludes a glob member only in a namespace it binds.
+/// An unknown target cannot prove that the names are independent.
+fn disjoint(
+    declarations: &mut LocalDeclarations<'_, '_, '_>,
+    from: (&[String], &[String]),
+    member: (&[String], &str),
+    work: &mut usize,
+) -> Option<()> {
+    let source = requested_path(from.0, from.1)?;
+    let mut other = member.0.to_vec();
+    other.push(member.1.to_owned());
+    let mut names = Bindings::default();
+    for path in [source, other] {
+        let found = declarations.named(&path, work)?;
+        if found.is_empty()
+            || found
+                .into_iter()
+                .any(|(file, symbol, _)| !names.insert(Bindings::of(symbol, file.source)))
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn initial_names(
+    requested: &[Request],
+    scratch: &mut crate::resolution_budget::Scratch,
+) -> Option<BTreeMap<Vec<String>, BTreeSet<String>>> {
+    let mut gained = BTreeMap::<Vec<String>, BTreeSet<String>>::new();
+    for (module, (path, _, name, _, _)) in requested {
+        scratch.reserve(
+            strings(module) + name.len() + 3 * size_of::<Shadow>(),
+            path.as_str(),
+            name,
+        )?;
+        gained
+            .entry(module.clone())
+            .or_default()
+            .insert(name.clone());
+    }
+    Some(gained)
+}
+
 /// Expand local globs into ordinary requests so visibility, admission and ambiguity
 /// checks remain identical for explicit and glob reexports.
 #[rift_tracing::timed("analysis.rust_expand_globs", component = "analysis")]
 pub(super) fn expand(
     globs: &Globs,
     declarations: &mut LocalDeclarations<'_, '_, '_>,
-    requested: &mut Vec<Request>,
+    requested: &[Request],
+    scratch: &mut crate::resolution_budget::Scratch,
+    mut emit: impl FnMut(&Request, bool, bool),
     work: &mut usize,
 ) -> Option<()> {
-    let mut explicit = globs.shadows.clone();
-    // The names each module gained since its globs were visited last.
-    let mut gained = BTreeMap::<Vec<String>, BTreeSet<String>>::new();
-    for (module, (_, _, name, _, _)) in requested.iter() {
-        explicit.insert((module.clone(), name.clone()));
-        gained
-            .entry(module.clone())
-            .or_default()
-            .insert(name.clone());
+    for request in requested {
+        let (namespace, (path, _, name, target, _)) = request;
+        scratch.ready()?;
+        let fits = reserve(scratch, namespace, path, name, target).is_some();
+        emit(request, fits, false);
     }
+    if globs.is_empty() {
+        return Some(());
+    }
+    // A glob is a question about a complete set. Never let a prefix
+    // establish a unique export when its other source was unread.
+    let mut expanded = Vec::new();
+    for glob in &globs.members {
+        scratch.reserve(
+            strings(glob.namespace.iter().chain(&glob.target)) + 3 * size_of::<Glob>(),
+            glob.file.as_str(),
+            "*",
+        )?;
+    }
+    let explicit = named_imports(globs, requested);
+    // The names each module gained since its globs were visited last.
+    let mut gained = initial_names(requested, scratch)?;
     let targets = globs
         .members
         .iter()
@@ -257,26 +372,45 @@ pub(super) fn expand(
                 continue;
             };
             let gained = gained.get(module);
-            declarations.charge(work, gained.map_or(0, BTreeSet::len).checked_add(1)?)?;
+            LocalDeclarations::charge(work, gained.map_or(0, BTreeSet::len).checked_add(1)?)?;
+            let mut batch = crate::resolution_budget::Scratch::new();
             let mut names = if first {
-                declarations.members(module, work)?
+                declarations.members(module, &glob.namespace, work, &mut batch)?
             } else {
                 BTreeSet::new()
             };
-            names.extend(gained.into_iter().flatten().cloned());
+            for name in gained.into_iter().flatten() {
+                batch.reserve(
+                    3 * size_of::<String>() + name.len(),
+                    glob.file.as_str(),
+                    name,
+                )?;
+                names.insert(name.clone());
+            }
             for name in names {
-                if explicit.contains(&(glob.namespace.clone(), name.clone()))
-                    || !seen.insert((index, name.clone()))
+                scratch.ready()?;
+                if seen.contains(&(index, name.clone())) {
+                    continue;
+                }
+                let key = (glob.namespace.as_slice(), name.as_str());
+                if let Some(target) = explicit.get(&key)
+                    && target
+                        .and_then(|path| {
+                            disjoint(declarations, (key.0, path), (module, &name), work)
+                        })
+                        .is_none()
                 {
                     continue;
                 }
+                reserve(scratch, &glob.namespace, &glob.file, &name, &glob.target)?;
+                seen.insert((index, name.clone()));
                 let mut target = glob.target.clone();
                 target.push(name.clone());
                 added
                     .entry(glob.namespace.clone())
                     .or_default()
                     .insert(name.clone());
-                requested.push((
+                expanded.push((
                     glob.namespace.clone(),
                     (glob.file.clone(), glob.range, name, target, glob.visibility),
                 ));
@@ -291,14 +425,10 @@ pub(super) fn expand(
         gained = added;
         first = false;
     }
+    for request in &expanded {
+        emit(request, true, true);
+    }
     Some(())
-}
-
-/// Bounds declaration lookup and glob expansion by the captured syntax limits.
-pub(super) fn work_max(limits: rift_syntax::SyntaxLimits) -> Option<usize> {
-    limits
-        .syntax_elements_max()
-        .checked_mul(limits.syntax_depth_max())
 }
 
 /// Qualifies literal macro exports at the file module where they were requested.

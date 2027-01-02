@@ -84,7 +84,7 @@ pub(super) struct ChosenFacts {
     /// The candidates of each shared IRI that no read fact tells apart.
     pub(super) alike: HashMap<String, Vec<OccurrenceCandidate>>,
     /// The choices that each let a triple hold; none when its candidates never stand together.
-    needs: HashMap<Triple, Vec<Choice>>,
+    pub(super) needs: HashMap<Triple, Vec<Choice>>,
     /// The predicates of those triples.
     pub(super) predicates: HashSet<NamedNode>,
     /// The graphs of the read facts, in the order their facts are read.

@@ -272,9 +272,9 @@ async fn require_engine_root(logs: &Path, name: &str, root: &Path) -> TestResult
     let expected_uri = format!("file://{}", root.canonicalize()?.display());
     let root_field = format!("\"rootUri\":\"{expected_uri}\"");
     let recorded = super::wait_for(100, "profile engine initialization", || {
-        fs::read_to_string(&requests)
+        Ok(fs::read_to_string(&requests)
             .ok()
-            .filter(|text| text.contains(&root_field))
+            .filter(|text| text.contains(&root_field)))
     })
     .await?;
     assert!(recorded.contains("workspaceFolders"), "{recorded}");

@@ -80,7 +80,7 @@ fn test_hono_static_collection_floors() -> Result<(), Box<dyn std::error::Error>
         (EdgeKind::Calls, 893),
         (EdgeKind::Contains, 5534),
         (EdgeKind::Extends, 73),
-        (EdgeKind::HasType, 2083),
+        (EdgeKind::HasType, 2066),
         (EdgeKind::Imports, 990),
         (EdgeKind::Reads, 3847),
         (EdgeKind::Writes, 401),

@@ -66,13 +66,16 @@ impl fmt::Debug for WorkspaceBase {
 }
 
 /// Whether an index holds every file itself or reads the unchanged ones from a base.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum IndexLayer {
     /// The index holds every file: the main checkout's.
     Whole,
     /// The index holds the files that differ from `base` and reads the rest from it.
     Overlay {
         base: WorkspaceBase,
+        /// A build over the whole tree already observed the paths of its
+        /// unchanged packages. An index of only the changed files did not.
+        observed_tree: bool,
         /// Paths never read from the base: changed, deleted, and renamed-from.
         shadowed: Arc<BTreeSet<ProjectPath>>,
         /// Paths whose rows the base no longer answers for: the shadowed and the added
@@ -99,6 +102,7 @@ impl IndexLayer {
             Self::Whole => Ok(Self::Whole),
             Self::Overlay {
                 base,
+                observed_tree,
                 shadowed,
                 invalidated,
                 edges,
@@ -107,6 +111,7 @@ impl IndexLayer {
                 let index = base.index.reselect_documentation(selection, cancelled)?;
                 Ok(Self::Overlay {
                     base: WorkspaceBase::new(base.generation, Arc::new(index)),
+                    observed_tree: *observed_tree,
                     shadowed: Arc::clone(shadowed),
                     invalidated: Arc::clone(invalidated),
                     edges: edges.clone(),
@@ -468,7 +473,7 @@ impl WorkspaceIndex {
     /// edit of a manifest can, are found by a build over the tree.
     #[must_use]
     pub fn over(self, base: WorkspaceBase, removed: BTreeSet<ProjectPath>) -> Self {
-        self.laid_over(base, removed, &BTreeSet::new())
+        self.laid_over(base, removed, &BTreeSet::new(), false)
     }
 
     /// Lays this index over `base` as [`Self::over`] does, where the files of `republished`
@@ -481,6 +486,7 @@ impl WorkspaceIndex {
         base: WorkspaceBase,
         removed: BTreeSet<ProjectPath>,
         republished: &BTreeSet<ProjectPath>,
+        observed_tree: bool,
     ) -> Self {
         self.build_inputs = OnceLock::new();
         let files = std::mem::take(&mut self.files).into_own();
@@ -537,6 +543,7 @@ impl WorkspaceIndex {
         ));
         self.layer = IndexLayer::Overlay {
             base,
+            observed_tree,
             shadowed,
             invalidated,
             edges: None,
@@ -570,8 +577,7 @@ impl WorkspaceIndex {
     ///
     /// `contents` holds every file of the tree. A file the base holds under the same
     /// bytes is one the build took from it, and the overlay holds none of those. `edit`
-    /// names what an edit of `prior` can have changed; without it every file is compared.
-    /// A build without `prior` can name an index in `edit` whose edges its own ones follow.
+    /// names where the tree can differ from the base; without it every file is compared.
     ///
     /// A tree whose invalidated files are more than half of it is built whole, but not by an
     /// edit, which waits for the files it changed alone: the whole build is left to the next
@@ -669,14 +675,15 @@ impl WorkspaceIndex {
             })
             .collect();
         super::check_cancelled(cancelled)?;
-        index
-            .laid_over(base.clone(), removed, &republished)
-            .with_shared_reads(reads)
-            .resolved_after(
-                prior.or_else(|| edit.and_then(|edit| edit.resolved)),
-                edit.is_some(),
-                cancelled,
-            )
+        let index = index
+            .laid_over(base.clone(), removed, &republished, true)
+            .with_shared_reads(reads);
+        // Placement supplies the whole tree's binding dependents. An empty
+        // overlay may have skipped placement and still needs the base's.
+        if edit.is_some_and(|edit| edit.declarations_only) && !index.files.own().is_empty() {
+            return Ok(index);
+        }
+        index.resolved_after(prior, edit.is_some(), cancelled)
     }
 
     /// This overlay with its edges resolved: the edges of `prior`, another build over the
@@ -692,7 +699,10 @@ impl WorkspaceIndex {
         match prior.filter(|prior| self.holds_tree_resolved_by(prior)) {
             Some(prior) => Ok(self.carrying_resolution_of(prior)),
             None if !edited && self.outgrows_base() => self.folded(cancelled),
-            None => self.resolve_edges_after(prior, cancelled),
+            None => self.resolve_edges_after(
+                prior.and_then(Self::resolved_edges).map(Arc::as_ref),
+                cancelled,
+            ),
         }
     }
 
@@ -731,12 +741,14 @@ impl WorkspaceIndex {
         let (
             IndexLayer::Overlay {
                 base,
+                observed_tree,
                 shadowed,
                 invalidated,
                 ..
             },
             IndexLayer::Overlay {
                 base: prior_base,
+                observed_tree: prior_observed_tree,
                 shadowed: prior_shadowed,
                 invalidated: prior_invalidated,
                 edges: Some(_),
@@ -746,9 +758,12 @@ impl WorkspaceIndex {
         else {
             return false;
         };
-        Arc::ptr_eq(base.index(), prior_base.index())
+        !prior.has_limited_lookups()
+            && Arc::ptr_eq(base.index(), prior_base.index())
+            && observed_tree == prior_observed_tree
             && self.root == prior.root
             && self.build_path_requests == prior.build_path_requests
+            && self.python_imports == prior.python_imports
             && self.build_paths == prior.build_paths
             && (Arc::ptr_eq(shadowed, prior_shadowed) || shadowed == prior_shadowed)
             && prior_invalidated.is_superset(invalidated)
@@ -885,7 +900,7 @@ impl WorkspaceIndex {
             let identity = &rows[0].0;
             let shared = below
                 .bindings(identity)
-                .filter(|(path, _)| !shadowed.contains(path))
+                .filter(|(path, _)| !shadowed.contains(path.as_ref()))
                 .cloned()
                 .collect::<Vec<_>>();
             if shared.is_empty() {
@@ -954,7 +969,19 @@ impl WorkspaceIndex {
             }
             selected.insert(identity.clone(), choice);
         }
+        // Old names split the base's ordered runs even when a declaration
+        // was removed or its replacement has a different name.
+        let previous_names = below
+            .records
+            .as_ref()
+            .map_or_else(RecordNames::default, |records| {
+                let positions = selected
+                    .keys()
+                    .flat_map(|id| base.index.candidate_reads.positions(graph, id));
+                RecordNames::of(graph, &records.rows, positions)
+            });
         declarations.under = Some(DeclarationsUnder {
+            previous_names,
             base: Arc::clone(below),
             shadowed: Arc::clone(shadowed),
             selected,
@@ -1050,6 +1077,24 @@ impl WorkspaceIndex {
         self.resolve_edges_after(None, &|| false)
     }
 
+    /// Finish the graph of a commit held for comparisons. Concurrent
+    /// comparisons keep reading the same declarations while this runs.
+    ///
+    /// # Errors
+    /// Returns the resolution error or cancellation.
+    pub fn resolve_commit(
+        &self,
+        earlier: &WorkspaceSemantics,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        self.with_layer(
+            self.layer.clone(),
+            self.notebooks.clone(),
+            self.documentation_declarations.clone(),
+        )
+        .resolve_edges_after(Some(earlier), cancelled)
+    }
+
     /// A module with only local bindings can resolve its own body against
     /// the placements already held by the base. A changed exported result
     /// or a reader outside this set needs the tree's resolution.
@@ -1116,12 +1161,11 @@ impl WorkspaceIndex {
     }
 
     /// Resolves the edges as [`Self::resolve_edges`] does, and asks `cancelled` between the
-    /// phases. Over the base `prior` lies over, the passes `prior` recorded replay in place
-    /// of the base's, so a file that differs from the base is resolved again only when it,
-    /// or something its passes read, changed since `prior`.
+    /// phases. A file that differs from the base is resolved again only when
+    /// it, or something its passes read, changed since `earlier`.
     fn resolve_edges_after(
         mut self,
-        prior: Option<&Self>,
+        earlier: Option<&WorkspaceSemantics>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         let IndexLayer::Overlay {
@@ -1139,6 +1183,7 @@ impl WorkspaceIndex {
                     files: self.files.clone(),
                     text_files: self.text_files.clone(),
                     framework_sources: self.framework_sources.flattened().into_owned(),
+                    python_imports: Arc::clone(&self.python_imports),
                     build_path_requests,
                     build_paths,
                     raw_syntax: self.raw_syntax.flattened().into_owned(),
@@ -1149,7 +1194,9 @@ impl WorkspaceIndex {
                 }
                 .sorted()
             });
-        if let Some(local) = self.local_leaf_edges(base, &contents, &invalidated, cancelled)? {
+        if !base.has_limited_lookups()
+            && let Some(local) = self.local_leaf_edges(base, &contents, &invalidated, cancelled)?
+        {
             let answering = local.answering(&invalidated, &base.semantics);
             if let IndexLayer::Overlay { edges, .. } = &mut self.layer {
                 *edges = Some(Arc::new(answering));
@@ -1167,7 +1214,7 @@ impl WorkspaceIndex {
                 preparation: Some(self.semantics.as_ref()),
                 overlaid: Some(rift_analysis::OverlaidResolution {
                     base: base.semantics.as_ref(),
-                    earlier: prior.and_then(Self::resolved_edges).map(Arc::as_ref),
+                    earlier,
                 }),
             },
         )?;
@@ -1184,8 +1231,8 @@ impl WorkspaceIndex {
         Ok(self)
     }
 
-    /// The target observations of this tree: the base's, which the unchanged packages'
-    /// module placement reads, with the overlay's own laid over them.
+    /// Resolution must see the same candidates as placement. Only an overlay
+    /// built from changed files alone needs the base's other observations.
     fn build_observations(
         &self,
         base: &Self,
@@ -1193,6 +1240,15 @@ impl WorkspaceIndex {
         BTreeSet<rift_protocol::read::ProjectPath>,
         BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>>,
     ) {
+        if matches!(
+            self.layer,
+            IndexLayer::Overlay {
+                observed_tree: true,
+                ..
+            }
+        ) {
+            return (self.build_path_requests.clone(), self.build_paths.clone());
+        }
         let mut build_path_requests = base.build_path_requests.clone();
         build_path_requests.extend(self.build_path_requests.iter().cloned());
         let mut build_paths = base.build_paths.clone();
@@ -1299,6 +1355,7 @@ impl WorkspaceIndex {
             files: self.files.flattened().into_owned().into(),
             text_files: self.text_files.flattened().into_owned().into(),
             framework_sources: self.framework_sources.flattened().into_owned(),
+            python_imports: Arc::clone(&self.python_imports),
             build_path_requests,
             build_paths: BTreeMap::new(),
             raw_syntax: self.raw_syntax.flattened().into_owned(),
@@ -1311,7 +1368,13 @@ impl WorkspaceIndex {
         // The base observed the paths of packages this tree removed as well. The fold asks for
         // what its own manifests state, as the edit that follows it does, and keeps the kinds
         // this tree was resolved with.
-        contents.capture_build_paths(&self.root, self.limits, (&self.content_cache, cancelled))?;
+        let inputs = contents.build_inputs();
+        self.incremental_build_paths(
+            &mut contents,
+            &inputs,
+            &super::PathChanges::default(),
+            cancelled,
+        )?;
         for (path, kind) in &mut contents.build_paths {
             if let Some(held) = build_paths.get(path) {
                 *kind = *held;
@@ -1388,6 +1451,8 @@ pub(super) type Reframed<'contents> = (
 
 /// What an edit of a publication can have changed over the base both trees lie over.
 pub(super) struct EditedPaths<'edit> {
+    /// A comparison reads the placed declarations without their uses.
+    pub(super) declarations_only: bool,
     /// Every path at which the edited tree can differ from the base, or `None` when the
     /// publication lay over another base: every file is then compared, by the address of its
     /// text.
@@ -1397,9 +1462,6 @@ pub(super) struct EditedPaths<'edit> {
     /// The publication's own reads of the files it shares with the base.
     pub(super) reads: Option<&'edit Arc<CheckoutReads>>,
     pub(super) inherits_reads: bool,
-    /// An index over the same base whose edges the ones of a build without a publication
-    /// before it follow. Nothing else of the build reads it.
-    pub(super) resolved: Option<&'edit WorkspaceIndex>,
 }
 
 impl EditedPaths<'_> {
@@ -1519,7 +1581,7 @@ impl IndexContents {
         });
     }
 
-    /// The one of `earlier` that lies over `base` with its edges resolved and holds the
+    /// The one of `earlier` that lies over `base` and holds the
     /// fewest other files than these contents, or `None` when `base` itself holds as few.
     /// `touched` names every path at which these contents can differ from `base`.
     pub(super) fn nearest_over<'index>(
@@ -1535,10 +1597,9 @@ impl IndexContents {
         earlier
             .iter()
             .filter(|index| {
-                index.resolved_edges().is_some()
-                    && index
-                        .base()
-                        .is_some_and(|held| Arc::ptr_eq(held.index(), base.index()))
+                index
+                    .base()
+                    .is_some_and(|held| Arc::ptr_eq(held.index(), base.index()))
             })
             .map(|index| {
                 let near = index.paths_near(touched);
@@ -1684,6 +1745,7 @@ impl IndexContents {
             files,
             text_files,
             framework_sources,
+            python_imports: Arc::clone(&self.python_imports),
             build_path_requests: self.build_path_requests.clone(),
             build_paths: self.build_paths.clone(),
             raw_syntax: self.raw_syntax.clone(),
@@ -1718,7 +1780,9 @@ impl IndexContents {
             frameworks: None,
             framework_warnings: Vec::new(),
             base: Some(Arc::clone(base)),
-            differs: !changed.is_empty() || self.build_paths != base.build_paths,
+            differs: !changed.is_empty()
+                || self.build_paths != base.build_paths
+                || self.python_imports != base.python_imports,
             files: LayeredMap::over(BTreeMap::new(), base, &sources, |base| &base.files),
             texts,
         };
@@ -2042,6 +2106,8 @@ pub(super) struct DeclarationsUnder {
     /// The object of every symbol the base's directory alone cannot answer for: one the
     /// overlay holds a record of, and one with a declaration in a shadowed path.
     selected: BTreeMap<SymbolAddress, Selected>,
+    /// Names on the base records affected by this layer.
+    previous_names: RecordNames,
     /// Failed assemblies have no declaration name to look up.
     failures: Vec<SymbolAddress>,
 }
@@ -2105,10 +2171,15 @@ struct RecordNames {
 }
 
 impl RecordNames {
-    fn of(graph: &rift_provider::NormalizedGraph, rows: &[RecordObject]) -> Self {
+    fn of(
+        graph: &rift_provider::NormalizedGraph,
+        rows: &[RecordObject],
+        positions: impl Iterator<Item = usize>,
+    ) -> Self {
         let mut names = Self::default();
-        let mut first = Vec::with_capacity(graph.record_count());
-        for (pos, row) in rows.iter().enumerate() {
+        let mut first = Vec::with_capacity(positions.size_hint().0);
+        for pos in positions {
+            let row = &rows[pos];
             let Some((_, id)) = graph.record_state(pos) else {
                 continue;
             };
@@ -2151,6 +2222,8 @@ impl RecordNames {
         mut add: impl FnMut(&usize),
     ) {
         let first = |pos: usize| {
+            #[cfg(any(test, feature = "fixtures"))]
+            super::symbol_view::count_name_entry();
             graph
                 .record_member_facts(pos)
                 .find_map(|(_, facts)| facts.map(rift_core::PortableSymbolFacts::name))
@@ -2193,7 +2266,7 @@ impl RecordObjects {
         for position in groups.filter_map(|(_, position)| position) {
             rows[position].unique = true;
         }
-        let names = RecordNames::of(graph, &rows);
+        let names = RecordNames::of(graph, &rows, 0..rows.len());
         Self {
             semantics: Arc::clone(semantics),
             sources: OnceLock::new(),
@@ -2272,6 +2345,27 @@ impl<'held> Object<'held> {
         }
     }
 
+    /// One readable declaration needs neither grouping nor a cached presentation.
+    pub(super) fn sole_source(
+        self,
+    ) -> Option<(
+        Option<&'held rift_core::DeclarationBinding>,
+        &'held rift_core::ContributionOrigin,
+    )> {
+        let Self::Record {
+            records,
+            row,
+            position,
+        } = self
+        else {
+            return None;
+        };
+        if !row.readable {
+            return None;
+        }
+        records.semantics.graph().sole_record_source(position)
+    }
+
     /// Whether a declaration of the object can have facts `select` accepts, decided without
     /// assembling it. An object that cannot be read is accepted, for its failure, and so is
     /// one that is assembled from declarations of both layers.
@@ -2345,9 +2439,9 @@ impl SymbolDeclarations {
         read: impl FnOnce(&'held Self) -> Box<dyn Iterator<Item = &'held Binding> + 'held>,
     ) -> Box<dyn Iterator<Item = &'held Binding> + 'held> {
         match &self.under {
-            Some(under) => {
-                Box::new(read(&under.base).filter(|(path, _)| !under.shadowed.contains(path)))
-            }
+            Some(under) => Box::new(
+                read(&under.base).filter(|(path, _)| !under.shadowed.contains(path.as_ref())),
+            ),
             None => Box::new(std::iter::empty()),
         }
     }
@@ -2386,7 +2480,7 @@ impl SymbolDeclarations {
     fn own_from<'a>(
         &'a self,
         first: Bound<&SymbolAddress>,
-    ) -> impl Iterator<Item = (&'a SymbolAddress, Option<usize>)> + use<'a> {
+    ) -> impl DoubleEndedIterator<Item = (&'a SymbolAddress, Option<usize>)> + use<'a> {
         Self::positions_from(
             &self.objects,
             |i| {
@@ -2450,7 +2544,33 @@ impl SymbolDeclarations {
 
     /// Whether independent records share `identity`, so no one object answers for it.
     pub(super) fn ambiguous(&self, identity: &SymbolAddress) -> bool {
-        matches!(self.held(identity), Held::Ambiguous)
+        matches!(self.held(identity), Held::Ambiguous) || self.rust_namespace_ambiguous(identity)
+    }
+
+    pub(super) fn rust_namespace_ambiguous(&self, identity: &SymbolAddress) -> bool {
+        if identity.as_str().starts_with("rift://symbol/rust/")
+            && matches!(self.held(identity), Held::Absent)
+        {
+            let path = identity.path();
+            let mut members = path.declarations().to_vec();
+            let Some(last) = members.last_mut() else {
+                return false;
+            };
+            last.push('@');
+            let Ok(prefix) = identity.with_path(&path.with_declarations(members)) else {
+                return false;
+            };
+            self.held_objects_from(Bound::Included(&prefix))
+                .map_while(|(candidate, _)| candidate.as_str().strip_prefix(prefix.as_str()))
+                .filter(|suffix| {
+                    matches!(*suffix, "field" | "value" | "type" | "variant" | "macro")
+                        || (suffix.starts_with("trait(") && suffix.ends_with(')'))
+                })
+                .nth(1)
+                .is_some()
+        } else {
+            false
+        }
     }
 
     /// The object of `identity` with the key the directory holds it under.
@@ -2500,6 +2620,26 @@ impl SymbolDeclarations {
                 })
             }
         }
+    }
+
+    /// Addresses that this overlay can add to or remove from a name page.
+    pub(super) fn changed_named<'a>(&'a self, name: &str, out: &mut BTreeSet<&'a SymbolAddress>) {
+        let Some(under) = &self.under else { return };
+        let mut include = |records: &'a RecordObjects, names: &RecordNames| {
+            let graph = records.semantics.graph();
+            names.visit(graph, &[name], |&pos| {
+                if let Some((_, Some(id))) = graph.record_state(pos) {
+                    out.insert(id);
+                }
+            });
+        };
+        if let Some(records) = &self.records {
+            include(records, &records.names);
+        }
+        if let Some(records) = &under.base.records {
+            include(records, &under.previous_names);
+        }
+        out.extend(&under.failures);
     }
 
     pub(super) fn named<'a>(
@@ -2574,29 +2714,57 @@ impl SymbolDeclarations {
         &'held self,
         first: Bound<&SymbolAddress>,
     ) -> Box<dyn Iterator<Item = HeldObject<'held>> + 'held> {
+        self.ordered_objects(first, false)
+    }
+
+    pub(super) fn ordered_objects<'held>(
+        &'held self,
+        first: Bound<&SymbolAddress>,
+        descending: bool,
+    ) -> Box<dyn Iterator<Item = HeldObject<'held>> + 'held> {
+        fn ordered<T>(
+            mut rows: impl DoubleEndedIterator<Item = T>,
+            descending: bool,
+        ) -> impl Iterator<Item = T> {
+            std::iter::from_fn(move || {
+                if descending {
+                    rows.next_back()
+                } else {
+                    rows.next()
+                }
+            })
+        }
         let range = (first, Bound::Unbounded);
         let own = move |(identity, position): (&'held SymbolAddress, Option<usize>)| {
             Some((identity, self.record(position?)?))
         };
         let Some(under) = &self.under else {
-            return Box::new(self.own_from(first).filter_map(own));
+            return Box::new(ordered(self.own_from(first), descending).filter_map(own));
         };
-        let decided = under.selected.range::<SymbolAddress, _>(range).filter_map(
-            move |(identity, selected)| match selected {
+        let decided = ordered(under.selected.range::<SymbolAddress, _>(range), descending)
+            .filter_map(move |(identity, selected)| match selected {
                 Selected::Own => own(self.own_position(identity)?),
                 Selected::Recovered(object) => Some((identity, Object::Recovered(object.as_ref()))),
                 Selected::Hidden | Selected::Ambiguous | Selected::Base => None,
-            },
-        );
-        Box::new(Ascending::new(
-            decided,
-            under.base.held_objects_from(first).filter(|(identity, _)| {
+            });
+        let base = under
+            .base
+            .ordered_objects(first, descending)
+            .filter(|(identity, _)| {
                 under
                     .selected
                     .get(*identity)
                     .is_none_or(|selected| matches!(selected, Selected::Base))
-            }),
-        ))
+            });
+        if descending {
+            let reverse = |(id, object)| (std::cmp::Reverse(id), object);
+            Box::new(
+                Ascending::new(decided.map(reverse), base.map(reverse))
+                    .map(|(id, object)| (id.0, object)),
+            )
+        } else {
+            Box::new(Ascending::new(decided, base))
+        }
     }
 
     #[cfg(test)]
@@ -3131,6 +3299,23 @@ mod tests {
     }
 
     #[test]
+    fn rust_declarations_in_an_untouched_crate_use_its_base_placement() {
+        let (index, whole, _roots) = symbol_layers();
+        let file = "beta/src/lib.rs";
+        assert!(index.takes_from_base(&path(file)));
+        let other = symbol_of(&whole, file, "other").expect("function");
+        assert_eq!(symbol_of(&index, file, "other").as_ref(), Some(&other));
+        assert_eq!(
+            declared_in(&index, &other),
+            [(path(file), "other".to_owned())]
+        );
+        let view = index.symbol_view().expect("view");
+        let (rows, total) = view.symbols_by_identity_page(&other, 0, 1).expect("page");
+        assert_eq!((rows.len(), total), (1, 1));
+        assert_eq!(rows[0].symbol.name, "other");
+    }
+
+    #[test]
     fn a_symbol_in_a_shared_file_is_found_through_the_base() {
         let (index, whole, _roots) = symbol_layers();
         let base = Arc::clone(index.base().expect("an overlay has a base").index());
@@ -3550,8 +3735,8 @@ mod tests {
                 "import { renamed } from './index';\nexport function used() { return renamed(); }\n",
             ),
         ];
-        // The third edit keeps the placements computed by the second one.
-        const EDITS: [(&str, &str, Option<bool>); 3] = [
+        // The third edit and the unrelated addition keep the second edit's placements.
+        const EDITS: [(&str, &str, Option<bool>); 5] = [
             (
                 "src/lib.rs",
                 "pub fn start() -> u8 {\n    added()\n}\npub fn added() -> u8 {\n    2\n}\n",
@@ -3563,6 +3748,8 @@ mod tests {
                 Some(false),
             ),
             ("src/lib.rs", "pub fn start() {}\n", Some(true)),
+            ("another.py", "def another():\n    pass\n", Some(true)),
+            ("pkg/extra.ts", "export const extra = 1;\n", Some(false)),
         ];
         let edges = |index: &WorkspaceIndex| {
             let uses = index.static_uses();
@@ -5838,6 +6025,30 @@ mod tests {
         let invalidated = next.invalidated().expect("an overlay invalidates");
         assert!(invalidated.contains(&path("src/user.rs")));
         assert_eq!(Some(invalidated), first.invalidated());
+    }
+
+    #[test]
+    fn external_names_follow_only_visible_uses() {
+        let main_root = tempfile::tempdir().expect("main");
+        let root = tempfile::tempdir().expect("worktree");
+        let main = Arc::new(indexed(
+            main_root.path(),
+            &[("app.py", "def size(): return len([])\n")],
+        ));
+        let named = |index: &crate::WorkspaceIndex, name: &str| {
+            index
+                .external_named(&BTreeSet::from([name.to_owned()]))
+                .len()
+        };
+        assert_eq!(named(&main, "len"), 1);
+        let delta = indexed(root.path(), &[("app.py", "def size(): return abs(1)\n")]);
+        let edited = delta
+            .over(WorkspaceBase::new(None, Arc::clone(&main)), BTreeSet::new())
+            .resolve_edges()
+            .expect("resolve");
+        assert_eq!(named(&edited, "len"), 0);
+        assert_eq!(named(&edited, "abs"), 1);
+        assert_eq!(named(&main, "abs"), 0);
     }
 
     /// A read by symbol asks each layer for a directory of its uses. That of a prepared base

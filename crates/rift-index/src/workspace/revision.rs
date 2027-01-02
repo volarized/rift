@@ -48,6 +48,15 @@ pub struct WorkspaceRevision {
 }
 
 impl WorkspaceRevision {
+    /// A concurrent publisher can supply the revision a full rewrite actually kept.
+    pub(super) fn stored(value: &str) -> Option<Self> {
+        let (origin, serial) = value.split_once('.')?;
+        Some(Self {
+            origin: u64::from_str_radix(origin, 16).ok()?,
+            serial: serial.parse().ok()?,
+        })
+    }
+
     /// The serial this revision carries.
     #[must_use]
     pub const fn serial(&self) -> u64 {
@@ -562,13 +571,13 @@ impl BuildRead {
     /// path. No byte of the file is read. Every other file answers nothing and is read.
     pub(crate) fn take_from_base(
         &self,
-        path: &ProjectPath,
+        (path, stored): (&ProjectPath, &str),
         file: &fs::File,
         metadata: &fs::Metadata,
         held: Option<FileStat>,
     ) -> Option<TextSourceFile> {
         let base = self.base.as_ref()?;
-        let identity = self.stat_blob(path, file, FileStat::of(metadata), held)?;
+        let identity = self.stat_blob(stored, file, FileStat::of(metadata), held)?;
         let executable = metadata_is_executable(metadata);
         let content = base.index.held_content(
             path,
@@ -600,7 +609,8 @@ impl BuildRead {
         };
         match base.held_text(file.path()) {
             Some(held)
-                if held.executable() == file.executable()
+                if held.path().stored_name() == file.path().stored_name()
+                    && held.executable() == file.executable()
                     && !Arc::ptr_eq(held.shared_content(), file.shared_content())
                     && held.shared_content() == file.shared_content() =>
             {
@@ -617,7 +627,7 @@ impl BuildRead {
     /// stat Rift proved outranks the entry's.
     fn stat_blob(
         &self,
-        path: &ProjectPath,
+        path: &str,
         file: &fs::File,
         stat: FileStat,
         held: Option<FileStat>,
@@ -625,7 +635,7 @@ impl BuildRead {
         if held.is_some_and(|held| held != stat) {
             return None;
         }
-        self.git.as_ref()?.blob(path.as_str(), file)
+        self.git.as_ref()?.blob(path, file)
     }
 
     /// The proof these reads give a capture.
@@ -642,7 +652,7 @@ impl BuildRead {
     /// it. Every other file is keyed by the stat captured from its open handle.
     pub(crate) fn record(
         &self,
-        path: &ProjectPath,
+        path: &str,
         file: &fs::File,
         before: FileStat,
         after: FileStat,

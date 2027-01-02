@@ -173,6 +173,20 @@ impl EngineReferences {
         &self.package_callees
     }
 
+    /// Name only positions that must be read from the installation. Keep the others
+    /// for the batch of published positions.
+    pub fn name_installed_positions(
+        &mut self,
+        named: impl FnMut(&PackageCallee) -> Option<CalleeDeclaration>,
+    ) {
+        let (installed, published) = std::mem::take(&mut self.package_callees)
+            .into_iter()
+            .partition(PackageCallee::needs_installed_position);
+        self.package_callees = installed;
+        self.name_package_callees(named);
+        self.package_callees = published;
+    }
+
     /// Ends each waiting callee's edge at the declaration `named` answers for it, with its
     /// kind and the exact package that holds it, and counts the callees `named` answers
     /// nothing for as dropped.
@@ -793,9 +807,10 @@ impl EngineFile {
     /// percent-encoded `@` or `(`, or a drive letter in lower case. The decoded project paths
     /// are compared, so an address outside both roots names no file.
     fn is_named_by(&self, uri: &Uri) -> bool {
-        self.roots
-            .iter()
-            .any(|root| root.project_path(uri).is_ok_and(|named| named == self.path))
+        self.roots.iter().any(|root| {
+            root.project_path(uri)
+                .is_ok_and(|named| named.stored_name() == self.path.stored_name())
+        })
     }
 
     /// Whether `uri` names no file of the project.
@@ -1020,6 +1035,7 @@ fn map_callees(
 
 /// Location evidence from one prepared caller, independent of traversal reachability.
 struct WalkCallSites<'source> {
+    file: &'source IndexedFile,
     text: &'source str,
     index: Option<LineIndex<'source>>,
     unit: SourceAddress,
@@ -1031,6 +1047,7 @@ struct WalkCallSites<'source> {
 impl<'source> WalkCallSites<'source> {
     fn new(file: &'source IndexedFile, encoding: PositionEncoding) -> Self {
         Self {
+            file,
             text: file.source(),
             index: None,
             unit: crate::read::file_id(file.path()),
@@ -1096,7 +1113,7 @@ impl<'source> WalkCallSites<'source> {
                     SymbolAddress::parse(edge.to().as_str()).expect("canonical symbol FQDN"),
                     SourceUnitSpan {
                         unit: self.unit.clone(),
-                        range: TextRange { start, end },
+                        range: self.file.original_range(TextRange { start, end }),
                     },
                 );
             }
@@ -1127,7 +1144,65 @@ pub struct GraphCalls {
     pub edge_warnings: Vec<ReadWarning>,
 }
 
+fn original_span(reads: &ReadService, span: &mut SourceUnitSpan) {
+    if let Some(path) = span
+        .unit
+        .local_path()
+        .and_then(|path| ProjectPath::new(path).ok())
+        && let Some(file) = reads.index().file(&path)
+    {
+        span.range = file.original_range(span.range.clone());
+    }
+}
+
+fn original_edges(reads: &ReadService, edges: &mut [StoredEdge]) {
+    for edge in edges {
+        for span in [&mut edge.occurrence, &mut edge.target_source]
+            .into_iter()
+            .flatten()
+        {
+            original_span(reads, span);
+        }
+    }
+}
+
+impl GraphReferences {
+    fn original_ranges(&mut self, reads: &ReadService) {
+        original_edges(reads, &mut self.edges);
+        for row in &mut self.occurrences {
+            original_span(reads, &mut row.source);
+            if let Some(span) = &mut row.target_source {
+                original_span(reads, span);
+            }
+        }
+    }
+}
+
 impl GraphCalls {
+    fn original_ranges(&mut self, reads: &ReadService) {
+        original_edges(reads, &mut self.edges);
+        for spans in self
+            .local
+            .iter_mut()
+            .map(|(_, sites)| sites)
+            .chain(self.packages.iter_mut().map(|(_, sites)| sites))
+        {
+            for span in spans {
+                original_span(reads, span);
+            }
+        }
+        for row in &mut self.corroboration {
+            let mut token = SourceUnitSpan {
+                unit: row.authored.unit.clone(),
+                range: row.callee.clone(),
+            };
+            original_span(reads, &mut token);
+            row.callee = token.range;
+            original_span(reads, &mut row.authored);
+            original_span(reads, &mut row.observed);
+        }
+    }
+
     /// Number of retained call targets, occurrences, and observations.
     #[must_use]
     pub fn record_count(&self) -> usize {
@@ -1343,8 +1418,8 @@ pub async fn graph_calls(
     } else {
         static_calls.answer().ok_or_else(unavailable)?
     };
-    if direction == TraversalDirection::Out {
-        Ok(Box::pin(call_evidence::confirm_reference_sites(
+    let mut answer = if direction == TraversalDirection::Out {
+        Box::pin(call_evidence::confirm_reference_sites(
             reads,
             engines,
             seed,
@@ -1352,10 +1427,12 @@ pub async fn graph_calls(
             &mut call_evidence::TargetReferences::default(),
             deadline,
         ))
-        .await)
+        .await
     } else {
-        Ok(answer)
-    }
+        answer
+    };
+    answer.original_ranges(reads);
+    Ok(answer)
 }
 
 async fn graph_calls_for_declaration(
@@ -1433,9 +1510,11 @@ pub fn captured_graph_calls(
     direction: TraversalDirection,
 ) -> Result<GraphCalls, RiftError> {
     let identity = SymbolAddress::parse(seed.as_str()).map_err(|_| graph_call_coverage())?;
-    Ok(CapturedCalls::read(reads, &identity, direction)?
+    let mut answer = CapturedCalls::read(reads, &identity, direction)?
         .answer()
-        .unwrap_or_default())
+        .unwrap_or_default();
+    answer.original_ranges(reads);
+    Ok(answer)
 }
 
 struct CallGraphSource<'source> {
@@ -1484,7 +1563,7 @@ fn map_graph_calls(
         let (source, unit, incoming_file) = match (&neighbor, held.direction) {
             (_, TraversalDirection::Out) => (held.source, held.unit.clone(), None),
             (CalleeFile::Project(path), TraversalDirection::In) => {
-                let Some(file) = reads.index().file(path) else {
+                let Some(file) = engine_file(reads, path) else {
                     result.complete = false;
                     continue;
                 };
@@ -1763,7 +1842,7 @@ pub async fn installed_graph_calls(
         return Err(graph_call_coverage());
     };
     let identity = SymbolAddress::parse(seed.as_str()).map_err(|_| graph_call_coverage())?;
-    map_graph_calls(
+    let mut answer = map_graph_calls(
         reads,
         roots,
         &identity,
@@ -1776,7 +1855,31 @@ pub async fn installed_graph_calls(
             unit: unit.clone(),
             direction: TraversalDirection::Out,
         },
-    )
+    )?;
+    answer.original_ranges(reads);
+    if let Some(map) =
+        rift_core::source_text::byte_map(std::path::Path::new(callee.path().as_str()), text)?
+    {
+        for span in answer
+            .local
+            .iter_mut()
+            .flat_map(|(_, sites)| sites)
+            .chain(answer.packages.iter_mut().flat_map(|(_, sites)| sites))
+            .chain(
+                answer
+                    .edges
+                    .iter_mut()
+                    .filter_map(|edge| edge.occurrence.as_mut()),
+            )
+        {
+            if &span.unit == unit {
+                span.range = map
+                    .original_range(&span.range)
+                    .ok_or_else(graph_call_coverage)?;
+            }
+        }
+    }
+    Ok(answer)
 }
 
 async fn resolve_symbol_references(
@@ -2012,7 +2115,10 @@ impl DocumentSources {
     }
 
     fn file(&self, path: &ProjectPath) -> Option<&IndexedFile> {
-        self.0.get(path).map(AsRef::as_ref)
+        self.0
+            .get(path)
+            .map(AsRef::as_ref)
+            .filter(|file| file.path().stored_name() == path.stored_name())
     }
 }
 
@@ -2209,12 +2315,15 @@ pub async fn graph_references(
     ))
     .await
     {
-        Ok(engine) => Ok(GraphReferences {
-            occurrences: merge_reference_occurrences(captured.occurrences, engine.occurrences),
-            edges: captured.edges.into_iter().chain(engine.edges).collect(),
-            complete: captured.complete && engine.complete,
-            edge_warnings: engine.edge_warnings,
-        }),
+        Ok(mut engine) => {
+            engine.original_ranges(reads);
+            Ok(GraphReferences {
+                occurrences: merge_reference_occurrences(captured.occurrences, engine.occurrences),
+                edges: captured.edges.into_iter().chain(engine.edges).collect(),
+                complete: captured.complete && engine.complete,
+                edge_warnings: engine.edge_warnings,
+            })
+        }
         Err(error)
             if error.slug() == errors::server::search_coverage_unavailable::SLUG
                 && !captured.occurrences.is_empty() =>
@@ -2280,6 +2389,12 @@ pub fn captured_graph_references(
             },
             kind: EdgeKind::References,
         });
+    }
+    for row in &mut occurrences {
+        original_span(reads, &mut row.source);
+        if let Some(span) = &mut row.target_source {
+            original_span(reads, span);
+        }
     }
     Ok(GraphReferences {
         edges: reference_edges(&occurrences, EdgeProvider::Static),
@@ -2438,7 +2553,7 @@ fn map_inventory_references_with_mapping(
             Err(error) if error.slug() == errors::lsp::uri_outside_root::SLUG => continue,
             Err(error) => return Err(error),
         };
-        let Some(file) = reads.index().file(&path) else {
+        let Some(file) = engine_file(reads, &path) else {
             continue;
         };
         let (start, end) = mapping.range(file, location.range)?;
@@ -2600,7 +2715,7 @@ impl<'a> ReferenceMapping<'a> {
             .or_else(|_| self.roots[1].project_path(&location.uri));
         let mut symbol = None;
         if let Ok(path) = path
-            && let Some(file) = self.reads.index().file(&path)
+            && let Some(file) = engine_file(self.reads, &path)
         {
             let (start, end) = self.range(file, location.range)?;
             symbol = project_definition_at(self.reads, file, (start as u64, end as u64), false)?;
@@ -2681,9 +2796,10 @@ fn map_references(
             range: location.range,
             encoding: report.encoding,
         };
-        if let Some((caller, occurrence)) = reference_caller(reads, &root, at)?
+        if let Some((caller, mut occurrence)) = reference_caller(reads, &root, at)?
             && caller.as_str() != target.as_str()
         {
+            original_span(reads, &mut occurrence);
             let key = (
                 occurrence.unit.as_str().to_owned(),
                 occurrence.range.start,
@@ -2760,6 +2876,15 @@ fn project_declaration(
     Ok(project_declaration_at(reads, path, selection, operation)?.map(|(symbol, _)| symbol))
 }
 
+/// A URI names the directory entry the engine read. A second spelling can
+/// contain unrelated declarations even though it has the same project address.
+fn engine_file<'a>(reads: &'a ReadService, path: &ProjectPath) -> Option<&'a IndexedFile> {
+    reads
+        .index()
+        .file(path)
+        .filter(|file| file.path().stored_name() == path.stored_name())
+}
+
 /// [`project_declaration`] with the byte range `range` spans in that file.
 fn project_declaration_at(
     reads: &ReadService,
@@ -2767,7 +2892,7 @@ fn project_declaration_at(
     (range, encoding): (Range, PositionEncoding),
     operation: &'static str,
 ) -> Result<Option<(SymbolAddress, TextRange)>, RiftError> {
-    let Some(file) = reads.index().file(path) else {
+    let Some(file) = engine_file(reads, path) else {
         return Ok(None);
     };
     let index = LineIndex::new(file.source());
@@ -2812,7 +2937,7 @@ fn project_definition_target(
     (range, encoding): (Range, PositionEncoding),
     require_type: bool,
 ) -> Result<Option<(SymbolAddress, SourceUnitSpan)>, RiftError> {
-    let Some(file) = reads.index().file(path) else {
+    let Some(file) = engine_file(reads, path) else {
         return Ok(None);
     };
     let lines = LineIndex::new(file.source());
@@ -3683,6 +3808,26 @@ pub fn unlocated() {}
                 );
             }
         }
+    }
+
+    #[test]
+    fn engine_uris_select_only_the_indexed_spelling() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn kept() {}")?;
+        fs::write(root.join("cafe\u{301}.ts"), "export function beacon() {}")?;
+        let reads = reads(root)?;
+        let served = ProjectPath::new("café.ts")?;
+        let file = reads.index().file(&served).ok_or("indexed file")?;
+        let tree = TreeRoot::new(root)?;
+        let uri = tree.document_uri(file.path())?;
+        assert!(uri.as_str().ends_with("/cafe%CC%81.ts"));
+        let named = tree.project_path(&uri)?;
+        assert_eq!(named, served);
+        assert!(super::engine_file(&reads, &named).is_some());
+        let other = tree.project_path(&tree.document_uri(&served)?)?;
+        assert!(super::engine_file(&reads, &other).is_none());
+        Ok(())
     }
 
     fn reads(root: &std::path::Path) -> Result<ReadService, crate::RiftError> {

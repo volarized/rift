@@ -13,6 +13,14 @@ use super::{
 use crate::repository_content::{open_connection_with_wait, storage_error};
 use crate::repository_lexical::{FormerProjection, KEPT_SOURCE_BYTES_MIN, LargeFile};
 
+const INSERT_COMMIT: &str = "INSERT INTO repo_commits(scope,selection,oid,generation,position)
+    VALUES(?1,?2,?3,?4,?5)";
+
+// An inherited version belongs to the first retained commit for the caller,
+// but its projection stays on the original write as the window advances.
+const ORIGIN: &str = "coalesce((SELECT b.generation FROM repo_roots r
+    JOIN repo_root_files b ON b.root=r.id WHERE r.generation=?1 AND b.path=?2),?1)";
+
 /// Whether another connection held the lock `error` names.
 fn busy(error: &rusqlite::Error) -> bool {
     matches!(
@@ -118,7 +126,7 @@ impl<'a> Delta<'a> {
         scope: &[u8],
         wait: Option<&BusyWait<'_>>,
     ) -> rusqlite::Result<i64> {
-        let mut change = tx.prepare_cached("INSERT INTO repo_paths(generation,path,source,executable,lexical,semantic) VALUES(?1,?2,?3,?4,?5,?6)")?;
+        let mut change = tx.prepare_cached("INSERT INTO repo_paths(generation,path,source,executable,lexical,semantic,angular) VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
         let mut lexical_context = tx.prepare_cached(
             "INSERT INTO repo_lexical_contexts(generation,path,context) VALUES(?1,?2,?3)",
         )?;
@@ -201,7 +209,8 @@ impl<'a> Delta<'a> {
                 file.source.as_ref().map(super::stored_key).transpose()?,
                 file.payload.as_ref().is_some_and(|file| file.executable),
                 lexical,
-                semantic
+                semantic,
+                file.payload.as_ref().is_some_and(|file| file.angular)
             ])?;
             if let Some(context) = file
                 .payload
@@ -461,23 +470,13 @@ impl RepositoryView {
         position: i64,
         changes: &[GenerationChange<'_>],
     ) -> Result<GenerationHead, RiftError> {
-        self.publish_commit_at_with_wait(oid, parent, position, changes, &BusyWait::new(&|| false))
-    }
-
-    pub(crate) fn publish_commit_at_with_wait(
-        &self,
-        oid: &str,
-        parent: Option<i64>,
-        position: i64,
-        changes: &[GenerationChange<'_>],
-        wait: &BusyWait<'_>,
-    ) -> Result<GenerationHead, RiftError> {
         if let Some(head) = self.commit(oid)? {
             return Ok(head);
         }
         let delta = Delta::new(self, changes)?;
-        let published = self.transaction("publish commit generation", wait, |tx| {
-            if let Some(head) = self.committed(tx, oid)? {
+        let wait = BusyWait::new(&|| false);
+        let published = self.transaction("publish commit generation", &wait, |tx| {
+            if let Some((head, _)) = self.committed(tx, oid)? {
                 return Ok(head);
             }
             if let Some(parent) = parent {
@@ -485,38 +484,42 @@ impl RepositoryView {
             }
             let new = self.add(tx, parent, oid, Some(oid), &delta)?;
             tx.execute(
-                "INSERT INTO repo_commits(scope,selection,oid,generation,position)
-                 VALUES(?1,?2,?3,?4,?5)",
+                INSERT_COMMIT,
                 params![self.scope.as_ref(), self.selection, oid, new.id, position],
             )?;
+            self.advance_baseline(tx)?;
             Ok(new)
         });
         delta.settled();
         published
     }
 
-    /// The path and source key of every version `served` serves.
+    /// The path, source key and template interpretation of every version `served` serves.
     ///
     /// # Errors
     /// Returns a database error if the generation cannot be read.
     pub fn served_keys(
         &self,
         served: i64,
-    ) -> Result<std::collections::HashSet<(String, FileKey)>, RiftError> {
+    ) -> Result<std::collections::HashSet<(String, FileKey, bool)>, RiftError> {
         self.read("read served source keys", |db| {
-            let mut query = db.prepare(
+            let tx = db.transaction()?;
+            self.require_scope(&tx, served)?;
+            let mut query = tx.prepare(
                 "WITH RECURSIVE ancestors(id,depth) AS (
                     VALUES(?1,0) UNION ALL SELECT g.parent,a.depth+1 FROM ancestors a
                     JOIN repo_generations g ON g.id=a.id WHERE g.parent IS NOT NULL
                 ), ranked AS (
-                    SELECT p.path,p.source,
+                    SELECT p.path,p.source,p.angular,
                         row_number() OVER (PARTITION BY p.path ORDER BY a.depth) AS ordinal
                     FROM ancestors a JOIN repo_paths p ON p.generation=a.id
                 )
-                SELECT path,source FROM ranked WHERE ordinal=1 AND source IS NOT NULL",
+                SELECT path,source,angular FROM ranked WHERE ordinal=1 AND source IS NOT NULL",
             )?;
             query
-                .query_map([served], |row| Ok((row.get(0)?, super::read_key(row, 1)?)))?
+                .query_map([served], |row| {
+                    Ok((row.get(0)?, super::read_key(row, 1)?, row.get(2)?))
+                })?
                 .collect()
         })
     }
@@ -532,13 +535,23 @@ impl RepositoryView {
     pub fn unfilled_versions(&self) -> Result<Vec<UnfilledVersion>, RiftError> {
         self.read("read unfilled versions", |db| {
             let mut query = db.prepare(
-                "SELECT c.generation,p.path,p.source,length(s.bytes) FROM repo_commits c
-                 JOIN repo_paths p ON p.generation=c.generation
-                 JOIN repo_payloads s ON s.source_key=p.source
-                 WHERE c.scope=?1 AND c.selection=?2
-                 AND NOT EXISTS(SELECT 1 FROM repo_history_versions v
-                     WHERE v.generation=p.generation AND v.path=p.path)
-                 ORDER BY c.position,p.path",
+                "WITH versions(generation,path,position,origin,source,angular) AS (
+                     SELECT c.generation,p.path,c.position,c.generation,p.source,p.angular FROM repo_commits c
+                     JOIN repo_paths p ON p.generation=c.generation
+                     WHERE c.scope=?1 AND c.selection=?2
+                     AND NOT EXISTS(SELECT 1 FROM repo_roots WHERE generation=c.generation)
+                     UNION ALL
+                     SELECT c.generation,b.path,c.position,b.generation,p.source,p.angular FROM repo_roots r
+                     JOIN repo_commits c ON c.generation=r.generation
+                     JOIN repo_root_files b ON b.root=r.id
+                     JOIN repo_paths p ON p.generation=b.generation AND p.path=b.path
+                     WHERE r.scope=?1 AND r.selection=?2
+                 )
+                 SELECT c.generation,c.path,c.source,length(s.bytes),c.angular FROM versions c
+                 JOIN repo_payloads s ON s.source_key=c.source
+                 WHERE NOT EXISTS(SELECT 1 FROM repo_history_versions v
+                     WHERE v.generation=c.origin AND v.path=c.path)
+                 ORDER BY c.position,c.path",
             )?;
             query
                 .query_map(params![self.scope, self.selection], |row| {
@@ -546,6 +559,7 @@ impl RepositoryView {
                         generation: row.get(0)?,
                         path: row.get(1)?,
                         source: super::read_key(row, 2)?,
+                        angular: row.get(4)?,
                         bytes: usize::try_from(row.get::<_, i64>(3)?).unwrap_or(usize::MAX),
                     })
                 })?
@@ -563,15 +577,22 @@ impl RepositoryView {
         paths: &[String],
     ) -> Result<Vec<HistoryGap>, RiftError> {
         self.read("read history gaps", |db| {
-            let mut query = db.prepare_cached(
-                "SELECT CAST(s.bytes AS TEXT),p.source,p.executable FROM repo_paths p
-                 JOIN repo_payloads s ON s.source_key=p.source WHERE p.generation=?1 AND p.path=?2",
-            )?;
+            let tx = db.transaction()?;
+            self.require_scope(&tx, generation)?;
+            let mut query = tx.prepare_cached(&format!(
+                "SELECT CAST(s.bytes AS TEXT),p.source,p.executable,p.angular FROM repo_paths p
+                 JOIN repo_payloads s ON s.source_key=p.source WHERE p.generation={ORIGIN} AND p.path=?2",
+            ))?;
             let mut gaps = Vec::with_capacity(paths.len());
             for path in paths {
-                let Some((source, file_key, executable)) = query
+                let Some((source, file_key, executable, angular)) = query
                     .query_row(params![generation, path], |row| {
-                        Ok((row.get(0)?, super::read_key(row, 1)?, row.get(2)?))
+                        Ok((
+                            row.get(0)?,
+                            super::read_key(row, 1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                        ))
                     })
                     .optional()?
                 else {
@@ -588,6 +609,7 @@ impl RepositoryView {
                     source,
                     source_key: file_key,
                     executable,
+                    angular,
                 });
             }
             Ok(gaps)
@@ -617,14 +639,16 @@ impl RepositoryView {
         let result = self.transaction("fill history rows", wait, |tx| {
             self.require_scope(tx, generation)?;
             let mut writer = crate::repository_lexical::HistoryWriter::new(tx)?;
-            let mut held = tx.prepare_cached(
-                "SELECT 1 FROM repo_paths
-                 WHERE generation=?1 AND path=?2 AND source IS NOT NULL",
-            )?;
+            let mut held = tx.prepare_cached(&format!(
+                "SELECT generation FROM repo_paths
+                 WHERE generation={ORIGIN} AND path=?2 AND source IS NOT NULL",
+            ))?;
             let mut filled = 0;
             for (path, payload) in rows {
-                if held.exists(params![generation, path.as_str()])?
-                    && writer.stage(generation, path.as_str(), payload)?
+                if let Some(origin) = held
+                    .query_row(params![generation, path.as_str()], |row| row.get(0))
+                    .optional()?
+                    && writer.stage(origin, path.as_str(), payload)?
                 {
                     filled += 1;
                 }
@@ -642,36 +666,58 @@ impl RepositoryView {
     /// # Errors
     /// Returns a database error if retention cannot be updated atomically.
     pub fn retain_commits(&self, keep: &BTreeSet<String>) -> Result<usize, RiftError> {
-        self.retain_commits_with_wait(keep, &BusyWait::new(&|| false))
+        let mut between = || Ok(false);
+        let _seed = super::complete(self.claim_seed(|| false, &mut between))?;
+        let tip = self.read("read retained tip", |db| {
+            let mut retained = db.prepare(
+                "SELECT oid,generation FROM repo_commits WHERE scope=?1 AND selection=?2
+                 ORDER BY position DESC",
+            )?;
+            let mut rows = retained.query(params![self.scope, self.selection])?;
+            while let Some(row) = rows.next()? {
+                if keep.contains(&row.get::<_, String>(0)?) {
+                    return row.get(1).map(Some);
+                }
+            }
+            Ok(None)
+        })?;
+        if let Some(tip) = tip {
+            super::complete(CommitWindow::new(self).position_links(tip, &|| false, &mut between))?;
+        }
+        self.transaction(
+            "retain commit generations",
+            &BusyWait::new(&|| false),
+            |tx| {
+                self.accept_links(tx)?;
+                let count = self.remove_commits(tx, |oid, _, _| keep.contains(oid))?;
+                self.advance_baseline(tx)?;
+                Ok(count)
+            },
+        )
     }
 
-    pub(crate) fn retain_commits_with_wait(
+    fn remove_commits(
         &self,
-        keep: &BTreeSet<String>,
-        wait: &BusyWait<'_>,
-    ) -> Result<usize, RiftError> {
-        self.transaction("retain commit generations", wait, |tx| {
-            let removed = {
-                let mut stmt =
-                    tx.prepare("SELECT oid FROM repo_commits WHERE scope=?1 AND selection=?2")?;
-                let mut removed = Vec::new();
-                for oid in stmt.query_map(params![self.scope, self.selection], |r| {
-                    r.get::<_, String>(0)
-                })? {
-                    let oid = oid?;
-                    if !keep.contains(&oid) {
-                        removed.push(oid);
-                    }
-                }
-                removed
-            };
-            let mut delete =
-                tx.prepare("DELETE FROM repo_commits WHERE scope=?1 AND selection=?2 AND oid=?3")?;
-            for oid in &removed {
-                delete.execute(params![self.scope.as_ref(), self.selection, oid])?;
+        tx: &Transaction<'_>,
+        mut keep: impl FnMut(&str, i64, i64) -> bool,
+    ) -> rusqlite::Result<usize> {
+        let mut query = tx.prepare(
+            "SELECT oid,generation,position FROM repo_commits WHERE scope=?1 AND selection=?2",
+        )?;
+        let mut rows = query.query(params![self.scope, self.selection])?;
+        let mut removed = Vec::new();
+        while let Some(row) = rows.next()? {
+            let oid = row.get::<_, String>(0)?;
+            if !keep(&oid, row.get(1)?, row.get(2)?) {
+                removed.push(oid);
             }
-            Ok(removed.len())
-        })
+        }
+        let mut delete =
+            tx.prepare("DELETE FROM repo_commits WHERE scope=?1 AND selection=?2 AND oid=?3")?;
+        for oid in &removed {
+            delete.execute(params![self.scope, self.selection, oid])?;
+        }
+        Ok(removed.len())
     }
 
     /// Retries a busy transaction start after giving back the write turn.
@@ -813,7 +859,8 @@ impl RepositoryView {
         use rusqlite::OptionalExtension as _;
         let in_scope = db
             .query_row(
-                "SELECT scope=?1 FROM repo_generations WHERE id=?2",
+                "SELECT scope=?1 FROM repo_generations WHERE id=?2
+                 AND NOT EXISTS(SELECT 1 FROM repo_stages WHERE generation=?2)",
                 params![self.scope.as_ref(), id],
                 |row| row.get::<_, bool>(0),
             )
@@ -833,5 +880,191 @@ impl RepositoryView {
         } else {
             Err(rusqlite::Error::QueryReturnedNoRows)
         }
+    }
+}
+
+/// Keep each complete commit private until one transaction can replace the
+/// retained window. Only this writer can use one of its unpublished parents.
+pub(crate) struct CommitWindow<'a> {
+    pub(super) view: &'a RepositoryView,
+    pending: BTreeMap<i64, Option<super::stage::StageClaim>>,
+    // The preceding commit's id in the published window, even if we rebuilt it.
+    previous: Option<i64>,
+    relink: Vec<(i64, i64)>,
+    pub(super) links_at: Option<i64>,
+}
+
+impl<'a> CommitWindow<'a> {
+    pub(crate) fn new(view: &'a RepositoryView) -> Self {
+        Self {
+            view,
+            pending: BTreeMap::new(),
+            previous: None,
+            relink: Vec::new(),
+            links_at: None,
+        }
+    }
+
+    /// Visit each commit oldest first. A former root has no rows for
+    /// deletions, so it needs a fresh delta when its parent joins the window.
+    pub(crate) fn reuse(
+        &mut self,
+        oid: &str,
+        parent: Option<i64>,
+    ) -> Result<Option<GenerationHead>, RiftError> {
+        let stored = self
+            .view
+            .read("read commit generation", |db| self.view.committed(db, oid))?;
+        let previous = self.previous;
+        self.previous = stored.as_ref().map(|(head, _)| head.id);
+        let Some((head, base)) = stored else {
+            return Ok(None);
+        };
+        if let Some(parent) = parent {
+            if base.is_none() || base != previous {
+                return Ok(None);
+            }
+            // The child's delta still applies to the rebuilt parent's tree.
+            // Keep the link so compaction cannot fold the old root into it.
+            if base != Some(parent) {
+                self.relink.push((head.id, parent));
+            }
+        }
+        Ok(Some(head))
+    }
+
+    pub(crate) fn file(
+        &self,
+        parent: i64,
+        path: &rift_core::ProjectPath,
+    ) -> Result<Option<super::StoredFile>, RiftError> {
+        if self.pending.contains_key(&parent) {
+            self.view.read("read pending commit file", |db| {
+                super::read::stored_file(db, parent, path)
+            })
+        } else {
+            self.view.file(parent, path)
+        }
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        oid: &str,
+        parent: Option<i64>,
+        changes: &[GenerationChange<'_>],
+        templates: &super::CommitTemplates,
+        size: (usize, usize),
+        wait: &BusyWait<'_>,
+    ) -> Result<GenerationHead, RiftError> {
+        let view = self.view;
+        let delta = Delta::new(view, changes)?;
+        let result = view.transaction("prepare commit generation", wait, |tx| {
+            let inherited = parent.is_some_and(|id| self.pending.contains_key(&id));
+            if let Some(id) = parent
+                && !inherited
+            {
+                view.require_scope(tx, id)?;
+            }
+            let head = view.add(tx, parent, oid, Some(oid), &delta)?;
+            templates.write(view, tx, head.id, parent, wait)?;
+            tx.execute(
+                "UPDATE repo_generations SET commit_files=?2,commit_bytes=?3 WHERE id=?1",
+                params![
+                    head.id,
+                    i64::try_from(size.0).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    i64::try_from(size.1).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                ],
+            )?;
+            view.mark_stage(tx, head.id)?;
+            let claim = (!inherited)
+                .then(|| view.claim_stage(head.id))
+                .transpose()?;
+            Ok((head, claim))
+        });
+        delta.settled();
+        let (head, claim) = result?;
+        self.pending.insert(head.id, claim);
+        self.links_at = Some(head.id);
+        Ok(head)
+    }
+
+    /// The first transaction already claimed this generation. The stage
+    /// protects all later batches from readers and compaction until publish.
+    pub(crate) fn append(
+        &self,
+        id: i64,
+        parent: Option<i64>,
+        changes: &[GenerationChange<'_>],
+        templates: &super::CommitTemplates,
+        wait: &BusyWait<'_>,
+    ) -> Result<(), RiftError> {
+        let view = self.view;
+        let delta = Delta::new(view, changes)?;
+        let result = view.transaction("extend private commit generation", wait, |tx| {
+            if !tx
+                .prepare_cached("SELECT 1 FROM repo_stages WHERE generation=?1")?
+                .exists([id])?
+            {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            if !changes.is_empty() {
+                delta.cover();
+                let change = rift_tracing::traced!(
+                    component = "index",
+                    operation = "index.repository_delta_write",
+                    paths = changes.len(),
+                    { delta.write(tx, id, parent, &view.scope, Some(wait)) }
+                )?;
+                if change != 0 {
+                    tx.execute(
+                        "UPDATE repo_generations SET documents=max(0,documents+?2) WHERE id=?1",
+                        params![id, change],
+                    )?;
+                }
+            }
+            templates.write(view, tx, id, parent, wait)
+        });
+        delta.settled();
+        result
+    }
+
+    pub(crate) fn publish(
+        self,
+        mut wanted: BTreeMap<String, (i64, i64)>,
+        wait: &BusyWait<'_>,
+    ) -> Result<(), RiftError> {
+        let view = self.view;
+        view.transaction("publish retained commits", wait, |tx| {
+            view.accept_links(tx)?;
+            // Leave unchanged entries in place. A moved commit takes its new
+            // position in the same transaction that removes its old one.
+            view.remove_commits(tx, |oid, id, position| {
+                if wanted.get(oid) == Some(&(id, position)) {
+                    wanted.remove(oid);
+                    true
+                } else {
+                    false
+                }
+            })?;
+            let mut insert = tx.prepare(INSERT_COMMIT)?;
+            let mut release = tx.prepare("DELETE FROM repo_stages WHERE generation=?1")?;
+            for (oid, (id, position)) in wanted {
+                if self.pending.contains_key(&id) {
+                    if release.execute([id])? != 1 {
+                        return Err(rusqlite::Error::QueryReturnedNoRows);
+                    }
+                } else {
+                    view.require_scope(tx, id)?;
+                }
+                insert.execute(params![view.scope, view.selection, oid, id, position])?;
+            }
+            for (child, parent) in self.relink {
+                tx.execute(
+                    "UPDATE repo_generations SET parent=?1 WHERE id=?2",
+                    [parent, child],
+                )?;
+            }
+            view.advance_baseline(tx)
+        })
     }
 }

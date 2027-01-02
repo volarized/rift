@@ -17,6 +17,7 @@ use crate::resolver::StaticInputs;
 mod pnpm;
 mod registry;
 pub use pnpm::{PNPM_WORKSPACE_FILE_NAME, PnpmWorkspace, pnpm_workspace};
+pub use registry::NpmRegistries;
 pub(crate) use registry::{
     BUNFIG, NPMRC, REGISTRY_SETTING_FILES, RegistryConfig, RegistryDegradations, npm_registry,
 };

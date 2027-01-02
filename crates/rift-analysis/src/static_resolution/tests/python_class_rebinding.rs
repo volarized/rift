@@ -147,12 +147,144 @@ fn test_python_module_attribute_writes_name_the_written_declaration() {
         [fact("Write", "pkg/patch#inject", "pkg/connection#Base")],
         "{observed:#?}"
     );
-    // A class replaced at runtime from another module keeps its uses unresolved.
-    let found = sources_from(&observed, "pkg/socks#Plain");
+    // Import defines inject without calling it. Its write leaves the original base in place.
     assert!(
-        found
-            .iter()
-            .all(|(_, _, target)| !target.contains("/connection#Base")),
-        "{found:#?}"
+        observed.contains(&fact("Extends", "pkg/socks#Plain", "pkg/connection#Base")),
+        "{observed:#?}"
+    );
+    assert!(
+        observed.contains(&fact(
+            "call",
+            "pkg/socks#Plain/connect",
+            "pkg/connection#Base/connect"
+        )),
+        "{observed:#?}"
+    );
+}
+
+#[test]
+fn python_import_time_writers_invalidate_the_base() {
+    let patch = "import pkg.connection\nclass Replacement: pass\ndef inject(): pkg.connection.Base = Replacement\ndef relay(): inject()\n";
+    for run in [
+        "inject()",
+        "class Run:\n    inject()",
+        "relay()",
+        "callback = inject\ncallback()",
+        "run_callback(inject)",
+        "class Runner:\n    def __init__(self): pkg.connection.Base = Replacement\nRunner()",
+        "@inject\ndef named(): pass",
+        "pkg.connection.Base = Replacement",
+        "class Run:\n    pkg.connection.Base = Replacement",
+    ] {
+        let found = resolution(
+            "python",
+            &[
+                ("pkg/__init__.py", ""),
+                ("pkg/connection.py", BASES),
+                (
+                    "pkg/socks.py",
+                    "from .connection import Base\nclass Plain(Base): pass\n",
+                ),
+                ("pkg/patch.py", &format!("{patch}{run}\n")),
+            ],
+            &[],
+        );
+        assert!(
+            !labelled(&found).contains(&fact("Extends", "pkg/socks#Plain", "pkg/connection#Base")),
+            "{run}"
+        );
+        assert!(
+            found
+                .omitted
+                .get(&rift_protocol::read::EdgeKind::Extends)
+                .copied()
+                .unwrap_or_default()
+                > 0,
+            "{run}"
+        );
+    }
+}
+
+#[test]
+fn python_writer_reached_through_another_module_runs_at_import() {
+    let found = facts(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/connection.py", BASES),
+        (
+            "pkg/socks.py",
+            "from .connection import Base\nclass Plain(Base): pass\n",
+        ),
+        (
+            "pkg/patch.py",
+            "import pkg.connection\ndef inject(): pkg.connection.Base = None\n",
+        ),
+        (
+            "run.py",
+            "from pkg.patch import inject as install\ninstall()\n",
+        ),
+    ]);
+    assert!(!found.contains(&fact("Extends", "pkg/socks#Plain", "pkg/connection#Base")));
+}
+
+#[test]
+fn a_deferred_patch_affects_function_reads_but_keeps_the_module_read() {
+    let source = "import connection\nsaved = connection.Base\ncreated = connection.Base()\ndef later(): return connection.Base, connection.Base()\n";
+    let resolved = resolution(
+        "python",
+        &[
+            ("connection.py", BASES),
+            (
+                "patch.py",
+                "import connection\ndef inject(): connection.Base = None\n",
+            ),
+            ("user.py", source),
+        ],
+        &[],
+    );
+    let constructors = super::calls(&resolved, "user.py")
+        .filter(|edge| super::target(edge).ends_with("#Base"))
+        .map(|edge| edge.callee_range.start)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        constructors,
+        [source.find("connection.Base()").expect("constructor") as u64]
+    );
+    let reads = resolved
+        .occurrences
+        .iter()
+        .filter(|edge| {
+            edge.binding.unit().to_string() == "rift://source?namespace=local&path=user.py"
+                && edge.role == rift_core::ReferenceRole::Read
+                && super::target(edge).ends_with("#Base")
+        })
+        .map(|edge| edge.callee_range.start)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reads,
+        [source.find("connection.Base").expect("read") as u64]
+    );
+}
+
+#[test]
+fn storing_a_patch_function_does_not_run_it() {
+    let found = facts(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/connection.py", BASES),
+        (
+            "pkg/socks.py",
+            "from .connection import Base\nclass Plain(Base): pass\n",
+        ),
+        (
+            "pkg/patch.py",
+            "import pkg.connection\ndef inject(): pkg.connection.Base = None\ncallback = inject\n",
+        ),
+    ]);
+    assert!(
+        found.contains(&fact("Extends", "pkg/socks#Plain", "pkg/connection#Base")),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&fact("Write", "pkg/patch#inject", "pkg/connection#Base")),
+        "{found:?}"
     );
 }

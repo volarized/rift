@@ -20,6 +20,14 @@ use crate::read::{
 };
 use crate::revision::Revision;
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde passes the field by reference to skip_serializing_if"
+)]
+fn first_declaration(ordinal: &u32) -> bool {
+    *ordinal == 0
+}
+
 /// One stored package publication: the [`PackageRecordHeader`], then the
 /// [`PackageRecordLists`].
 ///
@@ -40,6 +48,12 @@ pub struct PackageRecordFile {
 pub struct PackageRecordHeader {
     /// The origin and serial of the analyzer build that produced the publication.
     pub analyzer_revision: DerivationRevision,
+    /// The target triple selected for conditional Rust items. Absent without a selected target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The Cargo library name used in Rust paths, when the package declares a library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
     /// The package or runtime the publication belongs to.
     pub namespace: SymbolNamespace,
     /// The one release the publication analyzed, a release revision of `namespace`.
@@ -55,7 +69,7 @@ pub struct PackageRecordHeader {
     pub warnings: Vec<PackageAnalysisWarning>,
     /// The number of logical records of each kind the artifact restores.
     pub counts: PackageRecordCounts,
-    /// The bytes of every unit's retained source together.
+    /// The retained source bytes and the storage charged for byte maps.
     pub source_bytes: u64,
 }
 
@@ -102,6 +116,9 @@ pub struct PackageRecordLists {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageUnitRecord {
+    /// Map from published UTF-8 ranges to original bytes, absent for identity offsets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utf8_to_original: Option<super::SourceByteMap>,
     /// The unit's identity. Absent when the publication namespace and `path` spell it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<SourceAddress>,
@@ -190,6 +207,9 @@ pub struct PackageObjectRecord {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageDeclarationRecord {
+    /// Zero-based position among the declarations of this symbol.
+    #[serde(default, skip_serializing_if = "first_declaration")]
+    pub ordinal: u32,
     /// The declaration's identity.
     pub symbol: UnitRecordSymbol,
     /// Where the declaration came from. Absent when it is the unit's origin.
@@ -208,6 +228,9 @@ pub struct PackageDeclarationRecord {
     pub type_indices: Vec<u64>,
     /// Entries in the logical object's documentation array supplied by this binding.
     pub documentation_indices: Vec<u64>,
+    /// Comments on a Rust implementation that belong only to this declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation_documentation: Option<Box<[crate::read::Documentation]>>,
     /// The declaration's own source. Absent when the complete unit holds it at `range`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 67_108_864))]

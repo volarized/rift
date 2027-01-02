@@ -82,6 +82,7 @@ pub(super) fn sync(
 /// The linked checkouts and repositories already visited by one prune across profiles.
 #[derive(Default)]
 pub struct PruneRun {
+    memory: super::OfflineMemory,
     configurations: BTreeMap<PathBuf, LinkedConfiguration>,
     skipped: BTreeMap<PathBuf, String>,
     cleaned: BTreeSet<PathBuf>,
@@ -152,6 +153,7 @@ impl PruneRun {
     ) -> Result<super::Pruned, RiftError> {
         self.prune_with(
             root,
+            None,
             progress,
             action,
             &CancellationToken::new(),
@@ -167,6 +169,7 @@ impl PruneRun {
     pub(super) fn prune_with(
         &mut self,
         root: &Path,
+        server_memory: Option<u64>,
         progress: &dyn Fn(usize, usize),
         action: &dyn Fn(&'static str, Option<(usize, usize)>),
         stop: &CancellationToken,
@@ -192,12 +195,14 @@ impl PruneRun {
         if let Err(error) = &current.accepted {
             return Err((**error).clone());
         }
+        let memory =
+            server_memory.unwrap_or_else(|| self.memory.for_repository(&repository, &current));
         let mut stores = BTreeMap::<String, ConfigurationState>::new();
         let total = roots.len();
         for (visited, checkout) in roots.into_iter().enumerate() {
             progress(visited + 1, total);
             let worktree = checkout.join(relative);
-            let configuration = if checkout == repository.worktree_root() {
+            let mut configuration = if checkout == repository.worktree_root() {
                 inputs.settings.insert(checkout, current.file_state.clone());
                 current.clone()
             } else {
@@ -208,6 +213,7 @@ impl PruneRun {
                 };
                 configuration
             };
+            configuration.startup_memory = Some(memory);
             // One scope has one strategy and release list. Its widest window includes
             // every narrower window, and the plan already visits all live heads.
             let revision = scoped_revision(&worktree, &configuration)?;
@@ -336,6 +342,7 @@ impl PruneRun {
             configuration.for_profile(name)?
         };
         Some(ConfigurationState {
+            startup_memory: None,
             path_rules: std::sync::Arc::default(),
             accepted: Ok(selected),
             file_state: state,

@@ -379,6 +379,16 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<SymbolAddress> {
+        self.javascript_site_from(file, range, work, false)
+    }
+
+    pub(super) fn javascript_site_from(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+        dynamic: bool,
+    ) -> Option<SymbolAddress> {
         let scopes = self.javascript.scopes_of(file)?;
         let callable = scopes.callable(file, range.start, range.end);
         let value = scopes.function_values.resolve(range.start, range.end);
@@ -408,12 +418,14 @@ impl<'source> Index<'source> {
                         if EcmaScriptNodeKind::VariableDeclarator.matches(kind)
                             || EcmaScriptNodeKind::Pair.matches(kind) =>
                     {
-                        matches!(
-                            file.document.placement.origin().location(),
-                            Some(SourceLocation::Dependency { .. })
-                        ) && symbol
-                            .name_range
-                            .is_some_and(|name| name.end <= range.start)
+                        (dynamic
+                            || matches!(
+                                file.document.placement.origin().location(),
+                                Some(SourceLocation::Dependency { .. })
+                            ))
+                            && symbol
+                                .name_range
+                                .is_some_and(|name| name.end <= range.start)
                     }
                     _ => false,
                 }),
@@ -445,63 +457,24 @@ impl<'source> Index<'source> {
         self.javascript_references(file, work, result, parameter_reads);
         for &module in file.facts.javascript_dynamic_imports() {
             work.charge();
-            result.record(self.javascript_module_specifier(
+            let literal = ByteRange {
+                start: module.start.saturating_sub(1),
+                end: module.end.saturating_add(1),
+            };
+            let imported =
+                self.javascript_module_specifier(file, module, ImportKind::Dynamic, work);
+            self.record_module_import(
                 file,
-                module,
-                ImportKind::Dynamic,
+                (literal, module, ImportKind::Dynamic),
+                imported,
                 work,
-            ));
+                result,
+            );
         }
 
         // A relative TypeScript import can load a module without binding any name.
         // Leave named imports to the bindings that own their occurrences.
-        let mut unbound = BTreeMap::new();
-        if self.javascript.owner.is_local() {
-            for &literal in file.facts.typescript_module_imports() {
-                work.charge();
-                let module = ByteRange {
-                    start: literal.start + 1,
-                    end: literal.end.saturating_sub(1),
-                };
-                if module.start < module.end {
-                    unbound.insert(module, literal);
-                }
-            }
-        }
-        for binding in file.facts.bindings() {
-            work.charge();
-            if let StaticBindingKind::JavaScriptImport { module, .. }
-            | StaticBindingKind::JavaScriptEdgeNamespace { module } = binding.kind
-            {
-                unbound.remove(&module);
-            }
-            if let StaticBindingKind::JavaScriptEdgeNamespace { module } = binding.kind {
-                let imported = self.javascript_namespace_import(file, binding.name, module, work);
-                let site = (binding.name, module);
-                self.record_module_import(file, site, imported, work, result);
-            }
-            if let StaticBindingKind::JavaScriptImport { module, .. } = binding.kind
-                && let Some(written) = self.javascript_written_import(file, binding, module, work)
-            {
-                // An import without a separate written module is no unresolved site.
-                result.record(Some(written));
-            }
-            if let StaticBindingKind::JavaScriptRequire {
-                module,
-                export: None,
-                require,
-            } = binding.kind
-                && self.builtin_require(file, require.start, work)
-            {
-                let imported = self.javascript_require_import(file, binding.name, module, work);
-                let site = (binding.name, module);
-                self.record_module_import(file, site, imported, work, result);
-            }
-        }
-        for (module, literal) in unbound {
-            let imported = self.javascript_namespace_import(file, literal, module, work);
-            self.record_module_import(file, (literal, module), imported, work, result);
-        }
+        self.javascript_import_edges(file, work, result);
         let mut ambient = None;
         for export in file.document.facts.export_bindings().unwrap_or_default() {
             work.charge();
@@ -536,6 +509,101 @@ impl<'source> Index<'source> {
         self.javascript_contains(file, work, result);
     }
 
+    fn javascript_import_edges(
+        &self,
+        file: &File<'source>,
+        work: &mut Work,
+        result: &mut StaticResolution,
+    ) {
+        let mut unbound = BTreeMap::new();
+        if self.javascript.owner.is_local() {
+            for &literal in file.facts.typescript_module_imports() {
+                work.charge();
+                let module = ByteRange {
+                    start: literal.start + 1,
+                    end: literal.end.saturating_sub(1),
+                };
+                if module.start < module.end {
+                    unbound.insert(module, literal);
+                }
+            }
+        }
+        for binding in file.facts.bindings() {
+            work.charge();
+            if let StaticBindingKind::JavaScriptImport { module, .. }
+            | StaticBindingKind::JavaScriptEdgeNamespace { module } = binding.kind
+            {
+                unbound.remove(&module);
+            }
+            if let StaticBindingKind::JavaScriptEdgeNamespace { module } = binding.kind {
+                let imported = self.javascript_namespace_import(file, binding.name, module, work);
+                let site = (binding.name, module, ImportKind::Static);
+                self.record_module_import(file, site, imported, work, result);
+            }
+            if let StaticBindingKind::JavaScriptImport { module, .. } = binding.kind
+                && let Some(written) = self.javascript_written_import(file, binding, module, work)
+            {
+                // An import without a separate written module is no unresolved site.
+                result.record(Some(written));
+            }
+            if let StaticBindingKind::JavaScriptRequire {
+                module,
+                export: None,
+                require,
+            } = binding.kind
+                && self.builtin_require(file, require.start, work)
+            {
+                let imported = self.javascript_require_import(file, binding.name, module, work);
+                let site = (binding.name, module, ImportKind::Require);
+                self.record_module_import(file, site, imported, work, result);
+            }
+        }
+        for &(site, module, require) in file.facts.unbound_imports() {
+            work.charge();
+            if require && !self.builtin_require(file, site.start, work) {
+                continue;
+            }
+            let Some(module) = module else {
+                result.record_kind(None, EdgeKind::Imports);
+                continue;
+            };
+            if require {
+                let literal = ByteRange {
+                    start: module.start.saturating_sub(1),
+                    end: module.end.saturating_add(1),
+                };
+                let imported =
+                    self.javascript_module_specifier(file, module, ImportKind::Require, work);
+                self.record_module_import(
+                    file,
+                    (literal, module, ImportKind::Require),
+                    imported,
+                    work,
+                    result,
+                );
+            } else {
+                unbound.insert(module, site);
+            }
+        }
+        for (module, literal) in unbound {
+            let imported = self
+                .javascript_module_specifier(file, module, ImportKind::Static, work)
+                .or_else(|| {
+                    (self.javascript.owner.is_local()
+                        && file.language.is_some_and(ShippedLanguage::is_typescript))
+                    .then(|| self.javascript_namespace_import(file, literal, module, work))
+                    .flatten()
+                });
+            self.record_module_import(
+                file,
+                (literal, module, ImportKind::Static),
+                imported,
+                work,
+                result,
+            );
+        }
+    }
+
     fn javascript_references(
         &self,
         file: &File<'source>,
@@ -545,9 +613,23 @@ impl<'source> Index<'source> {
     ) {
         let references = file.facts.references();
         let found = each_site(file, references.len(), work, |at, work| {
-            self.javascript_reference_site(file, &references[at], work)
+            let attempt = crate::resolution_budget::Lookup::start();
+            let site = self.javascript_reference_site(file, &references[at], work);
+            (
+                (!attempt.refused()).then_some(site),
+                attempt.out_of_memory(),
+            )
         });
-        for (reference, site) in references.iter().zip(found) {
+        for (reference, (site, retry)) in references.iter().zip(found) {
+            result.limited |= retry;
+            let Some(site) = site else {
+                result.record_unit_kind(
+                    file.document.placement.unit(),
+                    None,
+                    super::role_kind(reference.role),
+                );
+                continue;
+            };
             let ReferenceSite {
                 occurrence,
                 declared,
@@ -855,6 +937,20 @@ impl<'source> Index<'source> {
         }
         let scopes = self.javascript.scopes_of(file)?;
         let symbol = scopes.definition(file, range.start, range.end)?;
+        // A nested default is evaluated by the callable binding the
+        // parameter. A function value in the default executes separately.
+        if file.facts.is_javascript_default_property(symbol.item_range) {
+            return self.javascript_call_from(file, range, work);
+        }
+        // The shorthand reads in the enclosing function. A property with
+        // an explicit value owns the read, even after qualification.
+        if symbol.syntax_element_kind
+            == Some(EcmaScriptNodeKind::ShorthandPropertyIdentifier.as_str())
+            && symbol.ecmascript_literal_scope().is_some()
+            && let Some(parent) = symbol.container.as_deref()
+        {
+            return self.javascript_identity(file.qualified_target(parent)?);
+        }
         let assignment =
             symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str());
         // The write of `this.name = value` belongs to the code that runs it, also when the
@@ -955,9 +1051,13 @@ impl<'source> Index<'source> {
         self.javascript_alias_edges(file, module.as_ref(), work, result);
         let symbols = file.document.facts.symbols();
         let found = each_site(file, symbols.len(), work, |at, work| {
-            self.javascript_declaration_edges(file, &symbols[at], module.as_ref(), work)
+            let attempt = crate::resolution_budget::Lookup::start();
+            let edges =
+                self.javascript_declaration_edges(file, &symbols[at], module.as_ref(), work);
+            (edges, attempt.out_of_memory())
         });
-        for (symbol, edges) in symbols.iter().zip(found) {
+        for (symbol, (edges, retry)) in symbols.iter().zip(found) {
+            result.limited |= retry;
             let target = Target {
                 file: file.document,
                 symbol,
@@ -1112,7 +1212,7 @@ impl<'source> Index<'source> {
             StaticBindingKind::JavaScriptImport { module, export } => {
                 let name = export
                     .and_then(|range| file.text(range))
-                    .unwrap_or("default");
+                    .unwrap_or(EcmaScriptKeyword::Default.as_str());
                 let super::javascript_exports::ResolvedExport::Module(imported) = resolver
                     .resolve(
                         file,
@@ -1162,7 +1262,9 @@ impl<'source> Index<'source> {
             let Ok(range) = SourceRange::new(alias.range.start, alias.range.end) else {
                 continue;
             };
-            if let Some(module) = module {
+            if let Some(module) =
+                module.filter(|_| !alias.identity.path().declarations().is_empty())
+            {
                 result.record(Some(StaticOccurrence {
                     binding: rift_core::DeclarationBinding::new(
                         file.document.placement.unit().clone(),
@@ -1516,11 +1618,14 @@ impl<'source> Index<'source> {
             if Some(edge.from) != class.symbol.name_range || edge.kind != EdgeKind::Extends {
                 continue;
             }
+            let attempt = crate::resolution_budget::Lookup::start();
             let base = self.javascript_heritage_target(file, edge, work);
             let target = base.and_then(|base| {
                 self.javascript_class_member(base, &symbol.name, mode, ReferenceRole::Type, work)
             });
-            if let Some(target) = target {
+            if attempt.refused() {
+                edges.push(None);
+            } else if let Some(target) = target {
                 let range = symbol.name_range.unwrap_or(symbol.item_range);
                 let mut occurrence =
                     self.occurrence(file, range, range, ReferenceRole::Unknown, target);
@@ -1949,4 +2054,53 @@ pub(crate) fn commonjs_literal_require(source: &str, call: &StaticCall) -> Optio
         start,
         end: start.checked_add(u64::try_from(bytes.len()).ok()?)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EdgeKind, Work};
+    use crate::static_resolution::{resolve_by, tests::resolution_by};
+
+    #[test]
+    fn parallel_override_shortage_reaches_the_file_pass() {
+        use std::fmt::Write as _;
+        let mut source =
+            String::from("export class A { go() {} } export class B extends A { go() {} }\n");
+        for i in 0..=crate::static_resolution::WHOLE_SITES_MAX {
+            writeln!(source, "export function f{i}() {{}}").expect("fixture");
+        }
+        let read = |bytes| {
+            resolution_by(
+                "typescript",
+                &[("src/index.ts", &source)],
+                &[],
+                &|graph, files, input| {
+                    resolve_by(graph, (files, &[]), input, |index, _, result| {
+                        let file = index.files.get("src/index.ts").expect("declarations");
+                        // Run only containment. The ordinary heritage pass would also
+                        // read the base, masking the refusal on a parallel worker.
+                        crate::ResolutionBudget::new(bytes, || false).enter(|| {
+                            index.javascript_contains(file, &mut Work::new(), result);
+                        });
+                    })
+                },
+            )
+        };
+        let count = |pass: &super::StaticResolution, kind| {
+            pass.occurrences
+                .iter()
+                .filter(|edge| edge.edge_kind == Some(kind))
+                .count()
+        };
+        let complete = read(8 << 20);
+        assert_eq!(count(&complete, EdgeKind::Overrides), 1);
+        assert!(!complete.limited);
+        let short = read(1);
+        assert!(short.limited);
+        assert_eq!(count(&short, EdgeKind::Overrides), 0);
+        assert_eq!(
+            count(&short, EdgeKind::Contains),
+            count(&complete, EdgeKind::Contains)
+        );
+    }
 }

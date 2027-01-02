@@ -98,6 +98,18 @@ impl CalleeRoots {
             .chain(linked_import_roots(context.install_folders()))
             .collect();
         packages.extend(engine_typescript_roots(engines, &packages));
+        let node = context
+            .select_release(
+                &StandardLibrary::Node.symbol_namespace().address_namespace(),
+                None,
+            )
+            .ok()
+            .flatten();
+        if let Some(revision) = node
+            && let rift_protocol::revision::RevisionPoint::Release(_, version) = revision.point()
+        {
+            place_node_types(&mut packages, version);
+        }
         packages.sort_by(|left, right| root_order(left).cmp(&root_order(right)));
         packages.dedup();
         Self {
@@ -386,7 +398,9 @@ fn capture_admitted_text(root: &Path, relative: &str, bytes_max: u64) -> Result<
     if read.map_err(|_| unavailable())? != path {
         return Err(unavailable());
     }
-    String::from_utf8(bytes).map_err(|_| unavailable())
+    rift_core::source_text::decode(&path, &bytes)
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|_| unavailable())
 }
 
 /// The order source roots keep: root, then defining origin.
@@ -411,6 +425,29 @@ impl RootSpellings<'_> {
             spelled.extend(self.engine_roots.iter().map(|root| root.join(below)));
         }
         spelled
+    }
+}
+
+fn node_types(package: &PackageIdentity) -> bool {
+    package.manager == NPM_MANAGER && package.name == "@types/node"
+}
+
+/// Only the context's exact Node release can own these ambient declarations.
+/// The npm version identifies the type package, not the runtime.
+fn place_node_types(roots: &mut [PackageRoot], version: &str) {
+    for root in roots {
+        if matches!(root.origin(), rift_core::SourceLocation::Dependency { package } if node_types(package))
+        {
+            *root = PackageRoot::with_origin(
+                root.root().clone(),
+                rift_core::SourceLocation::Stdlib {
+                    runtime: Some(rift_protocol::read::RuntimeIdentity {
+                        runtime: StandardLibrary::Node.runtime().to_owned(),
+                        version: version.to_owned(),
+                    }),
+                },
+            );
+        }
     }
 }
 
@@ -780,6 +817,16 @@ impl PackageCallee {
         self.document.as_deref()
     }
 
+    /// A Node release identifies the runtime, but cannot establish the bytes of its
+    /// independently installed declaration package.
+    #[must_use]
+    pub fn needs_installed_position(&self) -> bool {
+        matches!(self.package(), CalleePackage::Runtime(runtime) if runtime.runtime == StandardLibrary::Node.runtime())
+            && [".d.ts", ".d.mts", ".d.cts"]
+                .iter()
+                .any(|suffix| self.path().as_str().ends_with(suffix))
+    }
+
     /// Complete embedded stub bytes held with the observed runtime owner.
     #[must_use]
     pub fn captured_source(&self) -> Option<&str> {
@@ -1016,9 +1063,18 @@ pub(crate) fn callee_file(
         return Ok(CalleeFile::Unaddressed);
     }
     Ok(match roots.address(trees, call.uri)? {
+        Some(EngineAddress::Project(path))
+            if path.as_str().starts_with("node_modules/@types/node/")
+                || path.as_str().contains("/node_modules/@types/node/") =>
+        {
+            CalleeFile::Unaddressed
+        }
         Some(EngineAddress::Project(path)) => CalleeFile::Project(path),
         Some(EngineAddress::Package(file)) => held(
             match file.origin() {
+                rift_core::SourceLocation::Dependency { package } if node_types(package) => {
+                    return Ok(CalleeFile::Unaddressed);
+                }
                 rift_core::SourceLocation::Dependency { package } => {
                     CalleePackage::Installed(package.clone())
                 }
@@ -1512,6 +1568,22 @@ mod tests {
                 stats[0].1,
                 rift_core::FileStat::of(&std::fs::metadata(path)?)
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn installed_capture_decodes_the_declared_python_codec_only() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        for file in ["mod.py", "mod.rs"] {
+            std::fs::write(root.join(file), b"# coding: latin-1\n# \xe9\n")?;
+            let result = super::capture_admitted_text(&root, file, 64);
+            if file == "mod.py" {
+                assert_eq!(result?, "# coding: latin-1\n# é\n");
+            } else {
+                assert!(result.is_err());
+            }
         }
         Ok(())
     }
@@ -2087,6 +2159,53 @@ mod tests {
             },
             encoding: PositionEncoding::Utf8,
         }
+    }
+
+    #[test]
+    fn node_types_need_an_exact_runtime_and_never_become_project_callees() -> TestResult {
+        let caller = SymbolAddress::parse("rift://symbol/typescript/app#load")?;
+        let tree = Path::new("/work/example-project");
+        let uri: Uri = "file:///work/example-project/node_modules/@types/node/fs.d.ts".parse()?;
+        let mut packages = vec![PackageRoot::new(
+            TreeRoot::new(&tree.join("node_modules/@types/node"))?,
+            identity("npm", "@types/node", "22.13.10"),
+        )];
+        for roots in [
+            CalleeRoots::default(),
+            CalleeRoots::from_packages(packages.clone()),
+        ] {
+            assert!(matches!(
+                callee_file(&roots, &[tree], &caller, call(&uri))?,
+                CalleeFile::Unaddressed
+            ));
+        }
+        super::place_node_types(&mut packages, "22.14.0");
+        let roots = CalleeRoots::from_packages(packages);
+        let CalleeFile::Package(target) = callee_file(&roots, &[tree], &caller, call(&uri))? else {
+            return Err("runtime callee".into());
+        };
+        assert!(
+            matches!(target.package(), CalleePackage::Runtime(runtime) if runtime.runtime == "node" && runtime.version == "22.14.0")
+        );
+        assert_eq!(target.path().as_str(), "fs.d.ts");
+        assert!(target.needs_installed_position());
+        assert!(!callee(target.package().clone(), "fs.js").needs_installed_position());
+        assert!(
+            !callee(
+                CalleePackage::Installed(identity("npm", "other", "1.0.0")),
+                "fs.d.ts"
+            )
+            .needs_installed_position()
+        );
+        assert_eq!(
+            target.package().namespace(),
+            Some(StandardLibrary::Node.symbol_namespace())
+        );
+        let local: Uri = "file:///work/example-project/src/fs.d.ts".parse()?;
+        assert!(
+            matches!(callee_file(&roots, &[tree], &caller, call(&local))?, CalleeFile::Project(path) if path.as_str() == "src/fs.d.ts")
+        );
+        Ok(())
     }
 
     #[test]

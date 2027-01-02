@@ -510,3 +510,54 @@ fn package_records_refuse_a_file_that_is_not_the_current_shape() {
     let bytes = rift_protocol::canonical::canonical_json(&frame).expect("encode extra field");
     assert!(decode_package_publication(bytes.as_bytes()).is_err());
 }
+
+#[test]
+fn decoded_unit_map_survives_a_source_cut_and_checks_character_boundaries() {
+    let mut expected = publication();
+    let unit = &mut expected.units[0];
+    let text = "# coding=cp1252\n# €\ndef leaf(): pass\n";
+    unit.utf8_to_original =
+        crate::source_text::byte_map(std::path::Path::new(&unit.path.0), text).expect("map");
+    unit.source = "# coding=cp1252\n".to_owned();
+    unit.source_complete = false;
+    let bytes = encode_package_publication(&expected).expect("records");
+    let restored = decode_package_publication(bytes.as_bytes()).expect("restored");
+    let at = text.find("def").expect("declaration") as u64;
+    let unit = &restored.units[0];
+    let range = |start| rift_protocol::read::TextRange { start, end: at + 3 };
+    assert_eq!(
+        unit.original_range(&range(at)).expect("declaration").start,
+        at - 2
+    );
+    assert!(unit.original_range(&range(at - 2)).is_none());
+    let mut damaged = compact(&bytes);
+    damaged["records"]["units"][0]["utf8_to_original"]["continuations"] = json!([1, 1]);
+    let invalid = rift_protocol::canonical::canonical_json(&damaged).expect("canonical record");
+    assert!(decode_package_publication(invalid.as_bytes()).is_err());
+}
+
+#[test]
+fn declaration_ordinals_survive_grouping_by_unit() {
+    let mut expected = publication();
+    with_other_unit(&mut expected);
+    let mut definition = expected.declarations[1].clone();
+    definition.unit = expected.units[1].unit.clone();
+    definition.source = OTHER_SOURCE.to_owned();
+    definition.range.end = super::count(OTHER_SOURCE.len());
+    expected.declarations.insert(1, definition);
+    let bytes = encode_package_publication(&expected).expect("two declarations");
+    assert_eq!(
+        decode_package_publication(bytes.as_bytes()).expect("restore order"),
+        expected
+    );
+    let mut frame = compact(&bytes);
+    let first = &frame["records"]["units"][0]["declarations"][0];
+    assert!(first.get("ordinal").is_none());
+    assert!(first.get("implementation_documentation").is_none());
+    assert_eq!(
+        frame["records"]["units"][0]["declarations"][1]["ordinal"],
+        json!(1)
+    );
+    frame["records"]["units"][0]["declarations"][1]["ordinal"] = json!(0);
+    assert!(refusal(&frame).contains("ordinal"));
+}

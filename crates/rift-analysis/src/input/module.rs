@@ -67,6 +67,7 @@ pub struct ModulePlacementInput<'input> {
     shared_sources: usize,
     shared_bytes: u64,
     shared_tree: Option<&'input crate::WorkspaceSemantics>,
+    pub(crate) package_cancellation: Option<&'input std::sync::atomic::AtomicBool>,
     namespace: &'input SymbolNamespace,
     release_version: Option<&'input str>,
     rust_configuration: Option<(&'input ProjectPath, &'input [&'input str])>,
@@ -81,6 +82,7 @@ pub struct ModulePlacementInput<'input> {
     library: Option<(PackageSource<'input>, PackageSource<'input>)>,
     modules: &'input [ModuleObservation<'input>],
     dependencies: &'input [super::PackageDependency<'input>],
+    pub(crate) python_imports: &'input [(String, Vec<(String, String)>)],
     build_paths:
         Option<&'input BTreeMap<rift_protocol::read::ProjectPath, Option<ArchiveMemberKind>>>,
     resolution_paths: Option<&'input BTreeSet<ProjectPath>>,
@@ -105,6 +107,20 @@ impl<'input> ModulePlacementInput<'input> {
 
     pub(crate) fn cancelled(&self) -> bool {
         self.cancellation.is_some_and(|check| (check.0)())
+            || self
+                .package_cancellation
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Adds each project directory and its import names and distribution owners.
+    /// An empty import name marks a declared distribution with unknown roots.
+    #[must_use]
+    pub const fn with_python_imports(
+        mut self,
+        imports: &'input [(String, Vec<(String, String)>)],
+    ) -> Self {
+        self.python_imports = imports;
+        self
     }
 
     /// The identity key one of this input's sources stands under.
@@ -127,7 +143,9 @@ impl<'input> ModulePlacementInput<'input> {
             syntax: input.limits.syntax(),
             library: input.library,
             modules: input.modules,
+            package_cancellation: input.cancellation,
             dependencies: input.dependencies,
+            python_imports: &[],
             build_paths: input.build_paths,
             cancellation: None,
             resolution_paths: None,
@@ -232,7 +250,9 @@ impl<'input> ModulePlacementInput<'input> {
             syntax,
             library: None,
             modules: &[],
+            package_cancellation: None,
             dependencies: &[],
+            python_imports: &[],
             build_paths: None,
             cancellation: None,
             resolution_paths: None,
@@ -252,10 +272,10 @@ impl<'input> ModulePlacementInput<'input> {
     /// Resolves the static uses of `paths` and leaves the other files to the publication this
     /// input is built after, retaining every source as lookup context.
     ///
-    /// A file outside `paths` is left out only when the rows of every pass over it are known
-    /// to be those of that publication: it holds the same record of the pass, or the record
-    /// had no room and nothing the pass asked has changed. When neither is known, or a pass
-    /// ran again since, the file is resolved here too.
+    /// A file outside `paths` can stay with that publication when every pass has
+    /// the same record or, if there was no room for one, still gets the same answers.
+    /// An overlay can also leave all Rust references, including those in conditional
+    /// declarations, with its base when every Rust input still agrees.
     #[must_use]
     pub const fn with_resolution_paths(
         mut self,

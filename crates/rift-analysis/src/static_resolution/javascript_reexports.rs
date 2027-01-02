@@ -2,6 +2,7 @@
 
 use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptWellKnownName;
+use rift_syntax::{EcmaScriptKeyword, EcmaScriptSymbolKind};
 pub(super) mod directory;
 
 use directory::{Directory, Row};
@@ -22,7 +23,7 @@ use crate::analyzer::module::typescript::{binding_name_from_token, commonjs, sco
 use crate::analyzer::module::{ExportBinding, PreparedModule, SelectedFile, TypeScriptModuleCache};
 
 /// The name an ECMAScript module gives its default export and a `CommonJS` module value.
-const DEFAULT_NAME: &str = "default";
+const DEFAULT_NAME: &str = EcmaScriptKeyword::Default.as_str();
 
 pub(super) fn prepare(
     input: &ModulePlacementInput<'_>,
@@ -441,7 +442,12 @@ fn commonjs_value<'source>(
         return None;
     }
     let target = file.target_at(binding.name)?;
-    let kind = if synchronized { "function" } else { "variable" };
+    let kind = if synchronized {
+        EcmaScriptSymbolKind::Function
+    } else {
+        EcmaScriptSymbolKind::Variable
+    }
+    .as_str();
     if target.symbol.kind != kind
         || target.symbol.container.is_some()
         || (synchronized && target.symbol.body_range.is_none())
@@ -943,6 +949,7 @@ fn placed_target(
         identity,
         target,
         target_path: target_file.path.as_str().to_owned(),
+        target_ordinal: 0,
         target_qualified_name,
         target_range,
         name: name.to_owned(),

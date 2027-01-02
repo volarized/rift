@@ -6,15 +6,12 @@
 //!
 //! Decisions this module fixes:
 //! - A symbol's `name` is the key's bytes between its quotes, escapes kept
-//!   as authored (`a\"b` stays `a\"b`). A pair whose key spells no
-//!   characters (`""`) or is missing a quote names nothing and emits no
-//!   symbol.
+//!   as authored (`a\"b` stays `a\"b`). An empty key keeps its two quotes.
+//!   A key missing a quote emits no symbol.
 //! - Qualified names join nested member keys with ` > ` (`server > port`),
-//!   the markdown spelling and for the markdown reason: a key is an
-//!   arbitrary string, so the language reserves no separator - `.` and `/`
-//!   both occur in real keys (`@types/node` in a package manifest) - and
-//!   every byte of ` > ` escapes in the minted address, so the spelling
-//!   cannot be mistaken for path structure.
+//!   as in Markdown. When the separator occurs in a key, the key keeps
+//!   its surrounding quotes in the qualified name. Dots and slashes stay
+//!   inside the key.
 //! - Array elements have no keys and mint no symbols - no index is
 //!   invented as a name. Pairs inside an object element still emit,
 //!   qualified through the holding member's key path: both `host` members
@@ -118,7 +115,7 @@ struct JsonRules {
 impl JsonRules {
     /// The pair's key spelling: the bytes between the key string's quotes,
     /// escapes kept as authored. `None` for a pair whose key is missing,
-    /// not a string, missing a quote, or spelling no characters.
+    /// not a string, or missing a quote.
     fn member_name(&self, pair: Node<'_>, text: &str) -> Option<String> {
         let key = pair.child_by_field_id(self.kinds.key.get())?;
         if key.kind_id() != self.kinds.string {
@@ -126,7 +123,7 @@ impl JsonRules {
         }
         let spelling = text.get(key.byte_range())?;
         let name = spelling.strip_prefix(KEY_QUOTE)?.strip_suffix(KEY_QUOTE)?;
-        (!name.is_empty()).then(|| name.to_owned())
+        Some(if name.is_empty() { spelling } else { name }.to_owned())
     }
 }
 
@@ -168,6 +165,20 @@ impl GrammarRules for JsonRules {
     /// A declaration starts at its own syntax element: nothing attaches in front.
     fn declaration_start(&self, visited: Visited<'_, '_>, _text: &str) -> usize {
         visited.syntax_element().start_byte()
+    }
+
+    // A literal separator inside a key must never spell the path of a nested key.
+    // Unescaped quotes cannot occur inside a JSON key, so keep its own outer quotes.
+    fn qualified_name(&self, parent: &str, name: &str) -> String {
+        if name.contains(MEMBER_QUALIFICATION_SEPARATOR) {
+            extract::qualify(
+                MEMBER_QUALIFICATION_SEPARATOR,
+                parent,
+                &format!("\"{name}\""),
+            )
+        } else {
+            extract::qualify(MEMBER_QUALIFICATION_SEPARATOR, parent, name)
+        }
     }
 
     fn qualification_separator(&self) -> &'static str {
@@ -450,7 +461,7 @@ mod tests {
 
     /// The name is the key's source spelling between the quotes: escapes
     /// stay as authored, ` > `, `.`, and `/` stay literal, and an empty key
-    /// names nothing.
+    /// keeps its quotes.
     #[test]
     fn test_member_names_keep_the_authored_key_spelling() {
         let text = "{\"a\\\"b\": 1, \"x > y\": 2, \"@types/node\": 3, \"a.b\": 4, \"\": 5}";
@@ -460,7 +471,7 @@ mod tests {
             .iter()
             .map(|symbol| symbol.name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["a\\\"b", "x > y", "@types/node", "a.b"]);
+        assert_eq!(names, ["a\\\"b", "x > y", "@types/node", "a.b", r#""""#]);
         assert!(!document.has_errors());
     }
 

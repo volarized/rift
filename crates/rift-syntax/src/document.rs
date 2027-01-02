@@ -25,7 +25,7 @@ mod written_names;
 pub use edit_shift::{DeclarationEdit, EcmaScriptBodyEdit, EditShift, Mapped};
 pub use module_edit::ModuleEdit;
 pub use python_edit::PythonBodyEdit;
-pub use syntax_element_places::{SyntaxHolder, SyntaxPlace};
+pub use syntax_element_places::{SyntaxHolder, SyntaxPlace, SyntaxPlaces};
 pub(crate) mod rust_macros;
 
 /// Half-open UTF-8 byte range.
@@ -117,17 +117,6 @@ pub struct SyntaxSymbol {
     /// The containing symbol's qualified name; `None` for a declaration at
     /// the top level of the file.
     pub container: Option<String>,
-    /// The provider's kind word, such as `function`, carried on the wire
-    /// unchanged.
-    pub kind: &'static str,
-    /// Grammar syntax element kind for the exact declaration range, when one matches.
-    pub syntax_element_kind: Option<&'static str>,
-    /// Portable categories this declaration falls into, in the provider's
-    /// declared order.
-    pub kinds: Vec<SymbolKind>,
-    /// Authored visibility spelling, such as `pub(crate)`; `None` when the
-    /// language states no visibility.
-    pub visibility: Option<String>,
     /// Complete declaration byte range, extended over attached outer
     /// attributes and outer doc comments.
     pub range: ByteRange,
@@ -139,6 +128,39 @@ pub struct SyntaxSymbol {
     /// The implementation part: the grammar's body or value field; `None`
     /// for a declaration without one.
     pub body_range: Option<ByteRange>,
+    /// Fields that declarations of the same kind often have in common.
+    #[serde(flatten)]
+    pub attributes: Arc<SyntaxAttributes>,
+}
+
+impl std::ops::Deref for SyntaxSymbol {
+    type Target = SyntaxAttributes;
+
+    fn deref(&self) -> &Self::Target {
+        &self.attributes
+    }
+}
+
+impl std::ops::DerefMut for SyntaxSymbol {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.attributes)
+    }
+}
+
+/// Declaration details shared within a file when every field agrees.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SyntaxAttributes {
+    /// The provider's kind word, such as `function`, carried on the wire
+    /// unchanged.
+    pub kind: &'static str,
+    /// Grammar syntax element kind for the exact declaration range, when one matches.
+    pub syntax_element_kind: Option<&'static str>,
+    /// Portable categories this declaration falls into, in the provider's
+    /// declared order.
+    pub kinds: Vec<SymbolKind>,
+    /// Authored visibility spelling, such as `pub(crate)`; `None` when the
+    /// language states no visibility.
+    pub visibility: Option<String>,
     /// Callable forms this declaration renders as: its header before the
     /// implementation, or its whole text when it has none. Empty for a
     /// declaration the grammar does not mark callable.
@@ -157,6 +179,46 @@ pub struct SyntaxSymbol {
     /// Whether an ECMAScript declaration stands in an ambient file, module or namespace body
     /// that exports each declaration implicitly: one with no export list or assignment.
     pub ecmascript_implicit_export: bool,
+}
+
+/// Keep one example of each kind. Compare the entire value before sharing,
+/// including language-specific facts. No table outlives the file walk.
+fn share_attributes(symbols: &mut [SyntaxSymbol]) {
+    let mut examples = HashMap::new();
+    let mut signatures = None;
+    let mut documentation = None;
+    for symbol in symbols {
+        let plain = symbol.signatures.is_empty() && symbol.documentation.is_empty();
+        let key = (symbol.kind, symbol.syntax_element_kind);
+        if plain
+            && let Some(sample) = examples.get(&key)
+            && *sample == symbol.attributes
+        {
+            Arc::clone_from(&mut symbol.attributes, sample);
+            continue;
+        }
+        // Distinct declarations can still share their empty slices. Avoid
+        // copying an earlier publication's attributes to do so.
+        if let Some(attributes) = Arc::get_mut(&mut symbol.attributes) {
+            share_empty(&mut attributes.signatures, &mut signatures);
+            share_empty(&mut attributes.documentation, &mut documentation);
+        }
+        if plain {
+            examples
+                .entry(key)
+                .or_insert_with(|| Arc::clone(&symbol.attributes));
+        }
+    }
+}
+
+fn share_empty<T>(slice: &mut Arc<[T]>, sample: &mut Option<Arc<[T]>>) {
+    if slice.is_empty() {
+        if let Some(held) = sample {
+            Arc::clone_from(slice, held);
+        } else {
+            *sample = Some(Arc::clone(slice));
+        }
+    }
 }
 
 impl SyntaxSymbol {
@@ -265,7 +327,7 @@ impl SyntaxSymbol {
         self.kind == crate::EcmaScriptSyntheticKind::OverloadParameter.as_str()
     }
 
-    /// Whether this is a selected Cargo library's physical source root.
+    /// Whether this is a selected Cargo crate's physical source root.
     #[must_use]
     pub fn is_rust_library_root(&self) -> bool {
         RustSymbolKind::Module.matches(self.kind)
@@ -610,6 +672,8 @@ pub struct SyntaxFacts {
     shipped_language: Option<crate::ShippedLanguage>,
     #[serde(skip)]
     syntax_elements: Option<Arc<[SyntaxElement]>>,
+    #[serde(skip_serializing_if = "SyntaxPlaces::is_empty")]
+    places: SyntaxPlaces,
     symbols: Vec<SyntaxSymbol>,
     left_out_symbols: Vec<SyntaxSymbol>,
     export_bindings: Option<Vec<SyntaxExportBinding>>,
@@ -785,6 +849,7 @@ impl PartialEq for SyntaxFacts {
             language,
             shipped_language: _,
             syntax_elements: _,
+            places,
             symbols,
             left_out_symbols,
             export_bindings,
@@ -804,6 +869,7 @@ impl PartialEq for SyntaxFacts {
         } = self;
         *origin == other.origin
             && *language == other.language
+            && *places == other.places
             && *symbols == other.symbols
             && *left_out_symbols == other.left_out_symbols
             && *export_bindings == other.export_bindings
@@ -962,7 +1028,6 @@ impl SyntaxDocument {
         facts.scope = rust_macros::capture_scope(
             source.text,
             facts.syntax_elements.as_deref().unwrap_or_default(),
-            has_errors,
         );
         facts.syntax_limits = Some(limits);
         document
@@ -1017,6 +1082,7 @@ impl SyntaxDocument {
             }
         }
         let macro_invocations = captured.or_else(|| Self::invocations(&language, &syntax_elements));
+        share_attributes(&mut symbols);
         let (left_out_symbols, left_out_declarations) = leave_out_refused_names(&mut symbols);
         Self {
             path,
@@ -1024,6 +1090,7 @@ impl SyntaxDocument {
                 origin: SyntaxOrigin::Provider,
                 shipped_language: crate::ShippedLanguage::of(&language),
                 language,
+                places: SyntaxPlaces::default(),
                 syntax_elements: Some(Arc::from(syntax_elements)),
                 symbols,
                 left_out_symbols,
@@ -1190,7 +1257,7 @@ impl SyntaxDocument {
         let source = source.text;
         let syntax_elements = facts.syntax_elements.clone().unwrap_or_default();
         if ShippedLanguage::of(&facts.language) == Some(ShippedLanguage::Rust) {
-            facts.scope = rust_macros::capture_scope(source, &syntax_elements, facts.has_errors);
+            facts.scope = rust_macros::capture_scope(source, &syntax_elements);
         }
         if let Some(invocations) = &mut facts.macro_invocations {
             rust_macros::capture(source, &syntax_elements, invocations, None);
@@ -1264,14 +1331,36 @@ impl SyntaxDocument {
         Arc::clone(&self.facts)
     }
 
+    /// Captures the package declaration positions before releasing syntax elements.
+    #[must_use]
+    pub fn into_package_facts(self) -> Arc<SyntaxFacts> {
+        self.facts.into_package_facts()
+    }
+
     /// Returns shared path-independent facts with the complete syntax element table released.
     ///
     /// An owner that keeps facts for long, such as an index, holds no syntax element rows: a read that
     /// needs them parses the captured bytes again under the same bounds.
     #[must_use]
-    pub fn into_facts(mut self) -> Arc<SyntaxFacts> {
-        if self.facts.syntax_elements.is_some() {
-            let facts = Arc::make_mut(&mut self.facts);
+    pub fn into_facts(self) -> Arc<SyntaxFacts> {
+        self.facts.release_elements()
+    }
+}
+
+impl SyntaxFacts {
+    /// Retains positions when a supplier passes a live parse to package analysis.
+    #[must_use]
+    pub fn into_package_facts(mut self: Arc<Self>) -> Arc<Self> {
+        if let Some(elements) = self.syntax_elements() {
+            let places = SyntaxPlaces::capture(elements, self.symbols());
+            Arc::make_mut(&mut self).places = places;
+        }
+        self.release_elements()
+    }
+
+    fn release_elements(mut self: Arc<Self>) -> Arc<Self> {
+        if self.syntax_elements.is_some() {
+            let facts = Arc::make_mut(&mut self);
             facts.syntax_elements = None;
             fit_rows(&mut facts.symbols);
             fit_rows(&mut facts.left_out_symbols);
@@ -1279,11 +1368,61 @@ impl SyntaxDocument {
                 static_facts.fit_rows();
             }
         }
-        self.facts
+        self
     }
-}
 
-impl SyntaxFacts {
+    /// Binds the whole component to its indexed path, including when a content
+    /// cache supplies the same parse under a different file name.
+    #[must_use]
+    pub fn at_component_path(mut self: Arc<Self>, path: &ProjectPath, text: &str) -> Arc<Self> {
+        if !matches!(
+            self.shipped_language,
+            Some(ShippedLanguage::Vue | ShippedLanguage::Svelte)
+        ) {
+            return self;
+        }
+        let name = path.as_str();
+        if let Some(first) = self.symbols.first()
+            && first.kinds.contains(&SymbolKind::Module)
+        {
+            if first.name != name {
+                let component = &mut Arc::make_mut(&mut self).symbols[0];
+                name.clone_into(&mut component.name);
+                name.clone_into(&mut component.qualified_name);
+            }
+            return self;
+        }
+        let range = ByteRange {
+            start: 0,
+            end: text.len() as u64,
+        };
+        let component = SyntaxSymbol {
+            name: name.to_owned(),
+            qualified_name: name.to_owned(),
+            declaration_ordinal: 0,
+            container: None,
+            range,
+            item_range: range,
+            name_range: None,
+            body_range: Some(range),
+            attributes: Arc::new(SyntaxAttributes {
+                kind: crate::web_component::MODULE,
+                syntax_element_kind: None,
+                kinds: vec![SymbolKind::Module],
+                visibility: None,
+                signatures: Arc::from([]),
+                documentation: Arc::from([]),
+                documentation_ranges: Vec::new(),
+                module_path: None,
+                python_overload: None,
+                rust_structural_impl: false,
+                ecmascript_implicit_export: false,
+            }),
+        };
+        Arc::make_mut(&mut self).symbols.insert(0, component);
+        self
+    }
+
     /// Adds the source-file declaration of a library established by its Cargo manifest.
     ///
     /// The caller supplies the selected crate name. The retained Rust facts must carry the
@@ -1296,6 +1435,32 @@ impl SyntaxFacts {
         source: crate::SyntaxSource<'_>,
     ) -> Option<Self> {
         let root = self.rust_source_module(name, source, crate::RustSourceModule::LibraryRoot)?;
+        let mut root = root;
+        let mut offset = 0_u64;
+        let mut lines = Vec::new();
+        for line in source.text.split_inclusive('\n') {
+            let text = line.trim_end_matches(['\r', '\n']);
+            let trimmed = text.trim_start();
+            if let Some(comment) = trimmed.strip_prefix("//!") {
+                lines.push(comment.strip_prefix(' ').unwrap_or(comment));
+                root.documentation_ranges.push(ByteRange {
+                    start: offset + u64::try_from(text.len() - trimmed.len()).ok()?,
+                    end: offset + u64::try_from(text.len()).ok()?,
+                });
+            } else if !trimmed.is_empty()
+                && !trimmed.starts_with("//")
+                && !trimmed.starts_with("#![")
+            {
+                break;
+            }
+            offset += u64::try_from(line.len()).ok()?;
+        }
+        if !lines.is_empty() {
+            root.documentation = Arc::from([Documentation {
+                format: rift_protocol::read::DocumentationFormat::Markdown,
+                text: lines.join("\n"),
+            }]);
+        }
         self.symbols.insert(0, root);
         Some(self)
     }
@@ -1334,7 +1499,6 @@ impl SyntaxFacts {
         qualified: crate::RustSourceModule,
     ) -> Option<SyntaxSymbol> {
         if ShippedLanguage::of(&self.language) != Some(ShippedLanguage::Rust)
-            || (self.has_errors && qualified == crate::RustSourceModule::ModuleSource)
             || self.left_out_declaration_count() != 0
             || !self.parsed_from(source)
             || !is_portable_name(name)
@@ -1351,21 +1515,23 @@ impl SyntaxFacts {
             qualified_name: qualified.as_str().to_owned(),
             container: None,
             name: name.to_owned(),
-            kind: RustSymbolKind::Module.as_str(),
-            syntax_element_kind: Some(RustGrammarSyntaxKind::SourceFile.as_str()),
-            kinds: vec![SymbolKind::Module],
-            visibility: None,
             range,
             item_range: range,
             name_range: None,
             body_range: Some(range),
-            signatures: Arc::from([]),
-            documentation: Arc::from([]),
-            documentation_ranges: Vec::new(),
-            module_path: None,
-            python_overload: None,
-            rust_structural_impl: false,
-            ecmascript_implicit_export: false,
+            attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+                kind: RustSymbolKind::Module.as_str(),
+                syntax_element_kind: Some(RustGrammarSyntaxKind::SourceFile.as_str()),
+                kinds: vec![SymbolKind::Module],
+                visibility: None,
+                signatures: Arc::from([]),
+                documentation: Arc::from([]),
+                documentation_ranges: Vec::new(),
+                module_path: None,
+                python_overload: None,
+                rust_structural_impl: false,
+                ecmascript_implicit_export: false,
+            }),
         })
     }
 
@@ -1641,12 +1807,18 @@ impl SyntaxFacts {
         self.syntax_limits
     }
 
-    pub(crate) fn restored(parts: crate::SyntaxFactsParts, limits: crate::SyntaxLimits) -> Self {
+    pub(crate) fn restored(
+        mut parts: crate::SyntaxFactsParts,
+        limits: crate::SyntaxLimits,
+    ) -> Self {
+        share_attributes(&mut parts.symbols);
+        share_attributes(&mut parts.left_out_symbols);
         Self {
             origin: parts.origin,
             shipped_language: crate::ShippedLanguage::of(&parts.language),
             language: parts.language,
             syntax_elements: None,
+            places: parts.places,
             symbols: parts.symbols,
             left_out_symbols: parts.left_out_symbols,
             export_bindings: parts.export_bindings,
@@ -1687,6 +1859,14 @@ mod tests {
     }
 
     fn rust_document(path: &ProjectPath, source: &str) -> SyntaxDocument {
+        rust_document_with_limits(path, source, SyntaxLimits::default())
+    }
+
+    fn rust_document_with_limits(
+        path: &ProjectPath,
+        source: &str,
+        limits: SyntaxLimits,
+    ) -> SyntaxDocument {
         let fixture_file_key_1 = rift_core::FileKey::released(
             concat!(module_path!(), "::rust_document").to_owned(),
             "1".to_owned(),
@@ -1701,7 +1881,7 @@ mod tests {
                     text: source,
                     identity: Some(&fixture_file_key_1),
                 },
-                SyntaxLimits::default(),
+                limits,
             )
             .expect("the Rust fixture parses")
     }
@@ -1718,21 +1898,23 @@ mod tests {
             qualified_name: qualified_name.to_owned(),
             declaration_ordinal: 0,
             container: None,
-            kind: "mapping_entry",
-            syntax_element_kind: None,
-            kinds: Vec::new(),
-            visibility: None,
             range,
             item_range: range,
             name_range: None,
             body_range: None,
-            signatures: Arc::from([]),
-            documentation: Arc::from([]),
-            documentation_ranges: Vec::new(),
-            module_path: None,
-            python_overload: None,
-            rust_structural_impl: false,
-            ecmascript_implicit_export: false,
+            attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+                kind: "mapping_entry",
+                syntax_element_kind: None,
+                kinds: Vec::new(),
+                visibility: None,
+                signatures: Arc::from([]),
+                documentation: Arc::from([]),
+                documentation_ranges: Vec::new(),
+                module_path: None,
+                python_overload: None,
+                rust_structural_impl: false,
+                ecmascript_implicit_export: false,
+            }),
         }
     }
 
@@ -2107,6 +2289,33 @@ mod tests {
     }
 
     #[test]
+    fn custom_limits_keep_the_ranges_of_a_trait_with_empty_bounds() {
+        const SOURCE: &str = "#![allow(dead_code)]\npub trait T: where Self: Sized { fn open(&self); }\nfn run() { open!(); }\n";
+        let path = ProjectPath::new("src/lib.rs").expect("valid path");
+        let limits = SyntaxLimits::new(SOURCE.len(), 256, 64).expect("positive limits");
+        let document = rust_document_with_limits(&path, SOURCE, limits);
+        assert!(!document.has_errors());
+        let facts = document.facts();
+        assert!(facts.macro_invocation_ranges.0.get().is_some());
+        assert!(facts.inner_attribute_ranges.0.get().is_some());
+
+        let copy = facts.clone();
+        let calls = facts
+            .rust_macro_invocation_ranges(SOURCE, 1)
+            .expect("macro");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            copy.rust_macro_invocation_ranges(SOURCE, 1).as_deref(),
+            Some(calls.as_ref())
+        );
+        let attributes = facts
+            .rust_inner_attribute_ranges(SOURCE)
+            .expect("attribute");
+        assert_eq!(attributes.len(), 1);
+        assert_eq!(copy.rust_inner_attribute_ranges(SOURCE), Some(attributes));
+    }
+
+    #[test]
     fn parsed_rust_facts_hold_the_inner_attributes_of_their_module() {
         const SOURCE: &str = "#![allow(dead_code)]\n//! Text.\n#![cfg(test)]\n\
             mod nested { #![deny(warnings)] }\n#[inline]\nfn run() { #![allow(unused)] }\n";
@@ -2155,6 +2364,58 @@ mod tests {
     fn test_an_empty_symbol_list_stays_empty() {
         let document = document(&[]);
         assert!(document.symbols().is_empty());
+    }
+
+    #[test]
+    fn declaration_slices_charge_their_reference_counts_once() {
+        use get_size2::{GetSize, StandardTracker};
+        let item = symbol("key", 0);
+        let strings = item.name.capacity() + item.qualified_name.capacity();
+        let pointers = 2 * size_of::<usize>();
+        // One allocation for the attributes and one for each empty slice.
+        let (bytes, seen) = item.get_heap_size_with_tracker(StandardTracker::new());
+        assert_eq!(
+            bytes,
+            strings + size_of::<super::SyntaxAttributes>() + 3 * pointers
+        );
+        assert_eq!(item.get_heap_size_with_tracker(seen).0, strings);
+    }
+
+    #[test]
+    fn different_declarations_share_empty_slices_in_one_file() {
+        let mut rows = [symbol("one", 0), symbol("two", 1)];
+        rows[1].visibility = Some("public".to_owned());
+        super::share_attributes(&mut rows);
+        assert_ne!(rows[0].visibility, rows[1].visibility);
+        assert!(Arc::ptr_eq(&rows[0].signatures, &rows[1].signatures));
+        assert!(Arc::ptr_eq(&rows[0].documentation, &rows[1].documentation));
+    }
+
+    #[test]
+    fn declarations_share_repeated_attributes_but_keep_their_own_ranges() {
+        let facts = document(&["key"; 1024]).into_facts();
+        let symbols = facts.symbols();
+        let bytes = rift_protocol::retained_vector_material(
+            &facts.symbols,
+            get_size2::StandardTracker::new(),
+        )
+        .0;
+        assert!(
+            bytes < 224 * symbols.len(),
+            "{bytes} bytes for {} declarations",
+            symbols.len()
+        );
+        let mut changed = symbols[0].clone();
+        changed.visibility = Some("public".to_owned());
+        assert_ne!(changed.visibility, symbols[0].visibility);
+        for (ordinal, row) in symbols.iter().enumerate() {
+            assert_eq!(row.declaration_ordinal, ordinal);
+            assert_eq!(
+                row.range.start,
+                u64::try_from(ordinal).expect("ordinal fits")
+            );
+            assert!(row.visibility.is_none());
+        }
     }
 
     #[test]

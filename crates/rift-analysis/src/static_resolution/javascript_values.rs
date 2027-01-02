@@ -10,7 +10,7 @@ use super::{File, Index, Target, Work};
 impl<'source> Index<'source> {
     /// The class of the value at `range`, of which `member` is read when it is given. A
     /// member that is written through a variable on the way is another one than its class
-    /// declares. Follows value ranges under the existing lookup depth and work bounds.
+    /// declares. Follows the indexed value ranges until a binding repeats.
     pub(super) fn javascript_value_class(
         &self,
         file: &File<'source>,
@@ -30,8 +30,23 @@ impl<'source> Index<'source> {
         member: Option<&str>,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        work.javascript_lookup(|work| {
+        let mut check = false;
+        work.javascript_chain(file, range, |work, range, next| {
+            if check && let Some(target) = self.javascript_checked_class(file, range, member, work)
+            {
+                return Some(target);
+            }
+            check = true;
             if let Some(&value) = file.javascript_values().get(&range) {
+                if matches!(
+                    value.kind,
+                    StaticValueKind::Parenthesized
+                        | StaticValueKind::NonNull
+                        | StaticValueKind::Satisfies
+                ) {
+                    *next = Some(value.value);
+                    return None;
+                }
                 return self.javascript_selected_class(file, value, member, work);
             }
             if file.callbacks.is_call(range) {
@@ -72,7 +87,10 @@ impl<'source> Index<'source> {
                 _ if !file.javascript_keeps_value(binding, member) => None,
                 _ => self
                     .javascript_destructured_name(file, binding, work)
-                    .or_else(|| self.javascript_value_class(file, initializer()?, member, work)),
+                    .or_else(|| {
+                        *next = initializer();
+                        None
+                    }),
             }
         })
     }
@@ -157,14 +175,15 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         use rift_syntax::EcmaScriptWellKnownName as Name;
-        let class = work.javascript_lookup(|work| {
+        let class = work.javascript_chain(file, range, |work, range, next| {
             if let Some(value) = file.javascript_values().get(&range)
                 && matches!(
                     value.kind,
                     StaticValueKind::Parenthesized | StaticValueKind::NonNull
                 )
             {
-                return self.javascript_awaited_class(file, value.value, work);
+                *next = Some(value.value);
+                return None;
             }
             if let Some(call) = file.callbacks.calls.get(&range) {
                 let callee = self.javascript_call(file, call, work)?;

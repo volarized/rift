@@ -102,6 +102,7 @@ corpus-sync *args:
 integration-archive:
     {{ rift_dev }} test archive -p rift --all-features --locked --cargo-profile corpus --profile corpus --archive-file target/integration.tar.zst --test corpus_bun --test corpus_fastapi --test corpus_nextjs
 
+# Use `corpus-test index` to run the pinned rift-index floor tests.
 corpus-test *args:
     {{ rift_dev }} test corpus {{ args }}
 

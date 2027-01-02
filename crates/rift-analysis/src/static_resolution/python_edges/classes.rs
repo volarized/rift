@@ -1,6 +1,6 @@
 //! Captured Python class order and member lookup.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use rift_protocol::read::SymbolKind;
@@ -132,7 +132,7 @@ fn typing_name(qualified: &str, expected: PythonKeyword) -> bool {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ClassKey<'source> {
     Declaration(&'source str, &'source str),
     Object,
@@ -184,6 +184,7 @@ impl ClassOrders {
 
 /// The order of one class.
 struct HeldOrder {
+    steps: usize,
     /// The classes of the order, the class itself first.
     classes: Vec<HeldClass>,
     complete: bool,
@@ -222,7 +223,7 @@ impl From<ClassKey<'_>> for HeldClass {
     }
 }
 
-type Orders<'source> = BTreeMap<ClassKey<'source>, ClassOrder<'source>>;
+type Orders<'source> = HashMap<ClassKey<'source>, ClassOrder<'source>>;
 
 struct ClassOrder<'source> {
     classes: OrderedClasses<'source>,
@@ -235,6 +236,13 @@ enum OrderedClasses<'source> {
     Invalid,
     /// The class, then the order of its only base.
     Inherited(ClassKey<'source>),
+    /// Insert the mixin before the first shared ancestor, or before the
+    /// other base when it occurs first in the list of direct bases.
+    Mixin {
+        base: ClassKey<'source>,
+        mixin: ClassKey<'source>,
+        before: ClassKey<'source>,
+    },
     Merged(Vec<ClassKey<'source>>),
 }
 
@@ -296,33 +304,44 @@ fn ordered<'orders, 'source: 'orders>(
     class: ClassKey<'source>,
 ) -> impl Iterator<Item = ClassKey<'source>> {
     let mut inherited = Some(class);
+    let mut before = HashMap::<_, Vec<_>>::new();
+    let mut postponed = Vec::new();
     let mut merged: &[ClassKey<'source>] = &[];
     std::iter::from_fn(move || {
-        if let Some((class, rest)) = merged.split_first() {
+        let mut class = if let Some(next) = postponed.pop() {
+            next
+        } else if let Some((head, rest)) = merged.split_first() {
             merged = rest;
-            return Some(*class);
-        }
-        let class = inherited.take()?;
-        let (path, name) = match class {
-            ClassKey::Declaration(path, name) => (path, name),
-            ClassKey::Object => return Some(class),
-            ClassKey::Generic | ClassKey::External(..) => {
-                inherited = Some(ClassKey::Object);
-                return Some(class);
+            *head
+        } else {
+            let class = inherited.take()?;
+            match class {
+                ClassKey::Declaration(path, name) => match &order_of(path, name)?.classes {
+                    OrderedClasses::Invalid => {}
+                    OrderedClasses::Inherited(base) => inherited = Some(*base),
+                    OrderedClasses::Mixin {
+                        base,
+                        mixin,
+                        before: at,
+                    } => {
+                        inherited = Some(*base);
+                        before.entry(*at).or_default().push(*mixin);
+                    }
+                    OrderedClasses::Merged(classes) => {
+                        let (_, rest) = classes.split_first()?;
+                        merged = rest;
+                    }
+                },
+                ClassKey::Generic | ClassKey::External(..) => inherited = Some(ClassKey::Object),
+                ClassKey::Object => {}
             }
+            class
         };
-        match &order_of(path, name)?.classes {
-            OrderedClasses::Invalid => Some(class),
-            OrderedClasses::Inherited(base) => {
-                inherited = Some(*base);
-                Some(class)
-            }
-            OrderedClasses::Merged(classes) => {
-                let (class, rest) = classes.split_first()?;
-                merged = rest;
-                Some(*class)
-            }
+        while let Some(mixin) = before.get_mut(&class).and_then(Vec::pop) {
+            postponed.push(class);
+            class = mixin;
         }
+        Some(class)
     })
 }
 
@@ -357,26 +376,55 @@ enum ExternalBinding<'index, 'source> {
 impl<'source> Index<'source> {
     /// The order of `class`, derived from the bases that the class and its ancestors name.
     /// Every step asks for those bases, whether or not another one derived the order before.
-    fn python_class_order(&self, class: Target<'source>) -> Option<Arc<HeldOrder>> {
+    fn python_class_order(
+        &self,
+        class: Target<'source>,
+        work: &mut Work,
+    ) -> Option<Arc<HeldOrder>> {
+        let start = work.python_reads.order_steps;
+        let before = work.python_reads.refusals;
+        let order = self.build_order(class, work);
+        if work.python_reads.refusals.cuts != before.cuts {
+            work.scratch.refuse(
+                class.file.path.as_str(),
+                &class.symbol.name,
+                ORDER_STEPS_MAX,
+                "steps",
+            );
+        }
+        if work.python_depth == 0 {
+            work.python_reads.order_steps = start;
+            work.python_reads.refusals = before;
+        }
+        order
+    }
+
+    fn build_order(&self, class: Target<'source>, work: &mut Work) -> Option<Arc<HeldOrder>> {
+        let start = work.used;
         let path = class.file.path.as_str();
         let name = class.symbol.qualified_name.as_str();
         let address = std::ptr::from_ref(self.python.class_bases(path, name)?).addr();
         if let Some(held) = self.python_orders.get(address) {
+            order_steps(work, held.steps)?;
             for (path, name) in &held.ancestry {
                 self.python.class_bases(path, name);
             }
             return Some(held);
         }
         let mut pending = Bases::new();
-        let mut ancestry = BTreeSet::new();
+        let mut visited = HashSet::new();
+        let mut ancestry = Vec::new();
         let mut reached = vec![(path, name)];
         while let Some((path, name)) = reached.pop() {
-            if !ancestry.insert((path, name)) {
+            order_steps(work, 1)?;
+            if !visited.insert((path, name)) {
                 continue;
             }
+            ancestry.push((path, name));
             let Some(row) = self.python.class_bases(path, name) else {
                 continue;
             };
+            order_steps(work, row.bases.len())?;
             let bases = row.bases.iter().map(|base| Some(base.as_ref()?.key(path)));
             let bases = bases.collect::<Vec<_>>();
             for base in bases.iter().flatten() {
@@ -386,7 +434,7 @@ impl<'source> Index<'source> {
             }
             pending.insert(ClassKey::Declaration(path, name), bases);
         }
-        let mut orders = BTreeMap::from([
+        let mut orders = HashMap::from([
             (
                 ClassKey::Object,
                 ClassOrder::merged(vec![ClassKey::Object], true),
@@ -396,20 +444,26 @@ impl<'source> Index<'source> {
                 ClassOrder::inherited(ClassKey::Object, true),
             ),
         ]);
-        // Which step derives a shared order depends on the workers, so none is charged.
-        order_classes(pending, &mut orders, &mut Work::new());
+        // A cache hit pays the same cost, regardless of which worker built the order.
+        order_classes(pending, &mut orders, work)?;
         let order_of = |path, name| orders.get(&ClassKey::Declaration(path, name));
+        let mut classes = Vec::new();
+        for entry in ordered(order_of, ClassKey::Declaration(path, name)) {
+            order_steps(work, 1)?;
+            classes.push(HeldClass::from(entry));
+        }
         let held = Arc::new(HeldOrder {
-            classes: ordered(order_of, ClassKey::Declaration(path, name))
-                .map(HeldClass::from)
-                .collect(),
+            steps: work.used.saturating_sub(start),
+            classes,
             complete: order_of(path, name)?.complete,
             ancestry: ancestry
                 .into_iter()
                 .map(|(path, name)| (path.into(), name.into()))
                 .collect(),
         });
-        self.python_orders.insert(address, &held);
+        if !self.python.limited || held.complete {
+            self.python_orders.insert(address, &held);
+        }
         Some(held)
     }
 
@@ -418,10 +472,11 @@ impl<'source> Index<'source> {
         &self,
         class: Target<'source>,
         ancestor: Target<'source>,
+        work: &mut Work,
     ) -> bool {
         key(class) == key(ancestor)
             || self
-                .python_class_order(class)
+                .python_class_order(class, work)
                 .is_some_and(|order| order.classes().any(|class| class == key(ancestor)))
     }
 
@@ -469,6 +524,7 @@ impl<'source> Index<'source> {
         let mut bases = Vec::new();
         for &range in written.into_iter().flatten() {
             work.charge();
+            let attempt = crate::resolution_budget::Lookup::start();
             let library = self.python_library_name(file, range, work);
             let base = if library
                 .as_deref()
@@ -480,7 +536,7 @@ impl<'source> Index<'source> {
             } else {
                 self.python_external_base(file, range, library.as_deref(), work)
             };
-            bases.push(base);
+            bases.push(if attempt.refused() { None } else { base });
         }
         bases
     }
@@ -691,9 +747,10 @@ impl<'source> Index<'source> {
             let file = self.files.declaring(class)?;
             return self.export_value(file, name, work);
         }
-        let member = self
-            .python_own_member(class, name, work)
-            .or_else(|| self.python_base_member(class, name, work));
+        let member = match self.python_own_slot(class, name, work).ok()? {
+            Some(target) => Some(target),
+            None => self.python_base_member(class, name, work),
+        };
         let assigned = member.is_some_and(|target| self.python_assigned_member(target));
         if member.is_some() && !assigned {
             if !self.python_member_slot_available(class, instance, name, member?, work) {
@@ -760,7 +817,7 @@ impl<'source> Index<'source> {
         instance: bool,
         work: &mut Work,
     ) -> Option<bool> {
-        let order = self.python_class_order(class)?;
+        let order = self.python_class_order(class, work)?;
         let owner = declaration.symbol.container.as_deref()?;
         for ancestor in order.classes() {
             work.charge();
@@ -784,7 +841,7 @@ impl<'source> Index<'source> {
         declaration: Target<'source>,
         work: &mut Work,
     ) -> bool {
-        let order = self.python_class_order(class);
+        let order = self.python_class_order(class, work);
         let order = order.filter(|order| order.complete && declaration.symbol.container.is_some());
         let Some(order) = order else {
             return !self.python.names_instance_write(name);
@@ -807,6 +864,8 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         self.python_member_behind(class, class, name, work)
+            .ok()
+            .flatten()
     }
 
     /// The member that the class body of the nearest class behind `behind` declares, in the
@@ -817,36 +876,59 @@ impl<'source> Index<'source> {
         behind: Target<'source>,
         name: &str,
         work: &mut Work,
-    ) -> Option<Target<'source>> {
-        if !self.python.names_member(name) {
-            return None;
+    ) -> Result<Option<Target<'source>>, ()> {
+        if !self.python.names_member(name) && !self.python.names_member("*") {
+            return Ok(None);
         }
-        let order = self.python_class_order(class)?;
+        let Some(order) = self.python_class_order(class, work) else {
+            return Ok(None);
+        };
         let mut ancestors = order.classes();
-        ancestors.find(|ancestor| *ancestor == key(behind))?;
+        if !ancestors.any(|ancestor| ancestor == key(behind)) {
+            return Ok(None);
+        }
         for ancestor in ancestors {
             work.charge();
             if ancestor.blocks_member(name) {
-                return None;
+                return Ok(None);
             }
             let ClassKey::Declaration(path, qualified) = ancestor else {
                 continue;
             };
-            if !self.python.declares(path, qualified, name) {
+            // super starts after the named class. Only replacements in the
+            // remaining search, up to and including the owner, can hide this slot.
+            if self.python.writes(name).any(|(writer, range)| {
+                work.charge();
+                matches!(self.python_written_receiver(writer, range, work), Some(Value::Symbol(written)) if key(written) == ancestor)
+            }) { return Err(()); }
+            if !self.python.declares(path, qualified, name)
+                && !self.python.declares(path, qualified, "*")
+            {
                 continue;
             }
-            let base = self.files.names(path)?.qualified_target(qualified)?;
-            let Some(target) = self.python_own_member(base, name, work) else {
+            let base = self
+                .files
+                .names(path)
+                .and_then(|file| file.qualified_target(qualified))
+                .ok_or(())?;
+            let Some(target) = self.python_own_slot(base, name, work)? else {
                 continue;
             };
             if !self.python_assigned_member(target) {
-                return Some(target);
+                return Ok(Some(target));
             }
             if let Some(method) = self.python_method_slot(base, name, work) {
-                return Some(method);
+                return Ok(Some(method));
+            }
+            if self
+                .files
+                .declaring(base)
+                .is_some_and(|file| python_slot_bindings(file, base, name).next().is_some())
+            {
+                return Err(());
             }
         }
-        None
+        Ok(None)
     }
 
     /// The callable a class body declares under a name its methods assign too.
@@ -1347,6 +1429,45 @@ impl<'source> Index<'source> {
         }
     }
 
+    /// Ok(None) alone permits lookup to proceed to another class.
+    fn python_own_slot(
+        &self,
+        class: Target<'source>,
+        name: &str,
+        work: &mut Work,
+    ) -> Result<Option<Target<'source>>, ()> {
+        let file = self.files.declaring(class).ok_or(())?;
+        if file.python_class_unread(class.symbol) {
+            return Err(());
+        }
+        if let Some(deletions) = file.python_deletions.get(&(name, class.symbol.item_range))
+            && let Some(last) = deletions.iter().max_by_key(|row| row.name.start)
+            && !python_slot_bindings(file, class, name)
+                .any(|binding| binding.name.start > last.name.end)
+        {
+            return if Some(last.block) == class.symbol.body_range {
+                Ok(None)
+            } else {
+                Err(())
+            };
+        }
+        if let Some(target) = self.python_own_member(class, name, work) {
+            // A plain function outside the direct class suite can be skipped.
+            if matches!(
+                target.symbol.python_overload.as_deref(),
+                Some(rift_syntax::PythonOverload::Unknown)
+            ) && target.symbol.range.start == target.symbol.item_range.start
+            {
+                return Err(());
+            }
+            return Ok(Some(target));
+        }
+        if python_slot_bindings(file, class, name).next().is_some() {
+            return Err(());
+        }
+        Ok(None)
+    }
+
     pub(super) fn python_own_member(
         &self,
         class: Target<'source>,
@@ -1367,9 +1488,17 @@ impl<'source> Index<'source> {
         file.by_name.get(name)?;
         // Getter, setter and deleter contributions of one property are one member slot.
         let mut property = true;
+        let mut ordinary = true;
         for binding in bindings.clone() {
             work.charge();
-            property &= file.target_at(binding.name).is_some_and(|contribution| {
+            let contribution = file.target_at(binding.name);
+            ordinary &= contribution.is_some_and(|method| {
+                matches!(
+                    method.symbol.python_overload.as_deref(),
+                    Some(rift_syntax::PythonOverload::Ordinary)
+                )
+            });
+            property &= contribution.is_some_and(|contribution| {
                 contribution.symbol.kinds.contains(&SymbolKind::Property)
                     && contribution.symbol.qualified_name == target.symbol.qualified_name
             });
@@ -1377,7 +1506,18 @@ impl<'source> Index<'source> {
         if property {
             return Some(target);
         }
-        let binding = self.python_binding_group(file, bindings, work)?;
+        let binding = self
+            .python_binding_group(file, bindings.clone(), work)
+            .or_else(|| {
+                // Only plain redefinitions use the last method. An overload group
+                // whose decorator could not be verified remains unresolved.
+                if !ordinary {
+                    return None;
+                }
+                let last = bindings.max_by_key(|binding| binding.name.start)?;
+                let method = file.target_at(last.name)?;
+                (method.symbol.qualified_name == target.symbol.qualified_name).then_some(last)
+            })?;
         file.target_at(binding.name)
     }
 
@@ -1390,7 +1530,7 @@ impl<'source> Index<'source> {
         if !self.python.names_member(name) {
             return None;
         }
-        let order = self.python_class_order(class)?;
+        let order = self.python_class_order(class, work)?;
         for ancestor in order.classes().skip(1) {
             work.charge();
             if ancestor.blocks_member(name) {
@@ -1399,11 +1539,13 @@ impl<'source> Index<'source> {
             let ClassKey::Declaration(path, qualified) = ancestor else {
                 continue;
             };
-            if !self.python.declares(path, qualified, name) {
+            if !self.python.declares(path, qualified, name)
+                && !self.python.declares(path, qualified, "*")
+            {
                 continue;
             }
             let base = self.files.names(path)?.qualified_target(qualified)?;
-            if let Some(target) = self.python_own_member(base, name, work) {
+            if let Some(target) = self.python_own_slot(base, name, work).ok()? {
                 return Some(target);
             }
         }
@@ -1422,6 +1564,7 @@ fn python_slot_bindings<'index, 'source>(
         .filter(move |binding| {
             binding.scope == class.symbol.item_range
                 && !file.python_module_binding(binding)
+                && !matches!(binding.kind, StaticBindingKind::PythonMemberWrite { .. })
                 && match binding.kind {
                     StaticBindingKind::PythonAnnotation { annotation } => {
                         usize::try_from(annotation.end)
@@ -1486,6 +1629,22 @@ fn python_property_slot<'source>(
 }
 
 type Bases<'source> = BTreeMap<ClassKey<'source>, Vec<Option<ClassKey<'source>>>>;
+/// Bound the class linearizations used by one lookup, including cache hits.
+const ORDER_STEPS_MAX: usize = 1 << 18;
+
+fn order_steps(work: &mut Work, steps: usize) -> Option<()> {
+    work.scratch.ready()?;
+    let reads = &mut work.python_reads;
+    let remaining = ORDER_STEPS_MAX.saturating_sub(reads.order_steps);
+    let charged = steps.min(remaining);
+    work.used = work.used.saturating_add(charged);
+    reads.order_steps += charged;
+    if steps >= remaining {
+        reads.refusals.cuts += 1;
+        return None;
+    }
+    Some(())
+}
 
 /// Orders every class after its bases, each class and base read once. A class whose bases
 /// never get an order has a partial one.
@@ -1493,15 +1652,16 @@ fn order_classes<'source>(
     mut pending: Bases<'source>,
     orders: &mut Orders<'source>,
     work: &mut Work,
-) {
-    let mut waiting = BTreeMap::<ClassKey<'source>, usize>::new();
-    let mut derived = BTreeMap::<ClassKey<'source>, Vec<ClassKey<'source>>>::new();
+) -> Option<()> {
+    let mut waiting = HashMap::<ClassKey<'source>, usize>::new();
+    let mut derived = HashMap::<ClassKey<'source>, Vec<ClassKey<'source>>>::new();
     let mut ready = VecDeque::new();
     for (class, bases) in &pending {
+        order_steps(work, bases.len())?;
         let known = bases.iter().flatten().collect::<BTreeSet<_>>();
         let mut missing = 0;
         for base in known {
-            work.charge();
+            order_steps(work, 1)?;
             if let ClassKey::External(..) = base {
                 orders.insert(*base, ClassOrder::inherited(ClassKey::Object, true));
             } else if !orders.contains_key(base) {
@@ -1515,15 +1675,21 @@ fn order_classes<'source>(
             waiting.insert(*class, missing);
         }
     }
+    // A linear chain moves this set to its next link. A second child of a
+    // fork can reconstruct it from the shared order, without copying it here.
+    let mut members = HashMap::new();
     while let Some(class) = ready.pop_front() {
         let Some(bases) = pending.remove(&class) else {
             continue;
         };
-        let order = merge_order(class, &bases, orders, work);
+        let order = merge_order(class, &bases, orders, &mut members, work);
 
+        if work.python_reads.order_steps >= ORDER_STEPS_MAX {
+            return None;
+        }
         orders.insert(class, order.unwrap_or_else(ClassOrder::invalid));
         for derived in derived.remove(&class).into_iter().flatten() {
-            work.charge();
+            order_steps(work, 1)?;
             if let Some(missing) = waiting.get_mut(&derived) {
                 *missing -= 1;
                 if *missing == 0 {
@@ -1533,18 +1699,20 @@ fn order_classes<'source>(
         }
     }
     for class in pending.into_keys() {
-        work.charge();
+        order_steps(work, 1)?;
         orders.insert(class, ClassOrder::partial(class));
     }
+    Some(())
 }
 
 fn merge_order<'source>(
     class: ClassKey<'source>,
     bases: &[Option<ClassKey<'source>>],
     orders: &Orders<'source>,
+    members: &mut HashMap<ClassKey<'source>, HashSet<ClassKey<'source>>>,
     work: &mut Work,
 ) -> Option<ClassOrder<'source>> {
-    work.charge();
+    order_steps(work, 1)?;
     if bases.is_empty() {
         return Some(ClassOrder::inherited(ClassKey::Object, true));
     }
@@ -1553,6 +1721,10 @@ fn merge_order<'source>(
             return Some(ClassOrder::partial(class));
         };
         let order = orders.get(base)?;
+        if let Some(mut set) = members.remove(base) {
+            set.insert(class);
+            members.insert(class, set);
+        }
         return Some(match order.classes {
             OrderedClasses::Invalid => ClassOrder::invalid(),
             _ => ClassOrder::inherited(*base, order.complete),
@@ -1561,7 +1733,7 @@ fn merge_order<'source>(
     let mut known = BTreeSet::new();
     let mut complete = true;
     for base in bases {
-        work.charge();
+        order_steps(work, 1)?;
         match base {
             Some(base) => {
                 if !known.insert(*base) {
@@ -1583,19 +1755,90 @@ fn merge_order<'source>(
         let classes = std::iter::once(class).chain(first).collect();
         return Some(ClassOrder::merged(classes, false));
     }
+    merge_complete_order(class, bases, orders, members, work)
+}
+
+fn merge_complete_order<'source>(
+    class: ClassKey<'source>,
+    bases: &[Option<ClassKey<'source>>],
+    orders: &Orders<'source>,
+    members: &mut HashMap<ClassKey<'source>, HashSet<ClassKey<'source>>>,
+    work: &mut Work,
+) -> Option<ClassOrder<'source>> {
+    if let [Some(left), Some(right)] = bases {
+        // A repeated right base adds no constraint when it already
+        // belongs to the left order, even if it has bases of its own.
+        if members.get(left).is_some_and(|set| set.contains(right)) {
+            let mut set = members.remove(left)?;
+            set.insert(class);
+            members.insert(class, set);
+            return Some(ClassOrder::inherited(*left, true));
+        }
+        for (base, mixin, first) in [(*left, *right, false), (*right, *left, true)] {
+            let OrderedClasses::Inherited(tail) = orders.get(&mixin)?.classes else {
+                continue;
+            };
+            if base == ClassKey::Object {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(slot) = members.entry(base) {
+                let order_of = |path, name| orders.get(&ClassKey::Declaration(path, name));
+                let mut set = HashSet::new();
+                for item in ordered(order_of, base) {
+                    order_steps(work, 1)?;
+                    set.insert(item);
+                }
+                slot.insert(set);
+            }
+            let set = members.get(&base)?;
+            if !set.contains(&tail) {
+                continue;
+            }
+            // C3 can take all of the left order until the shared tail.
+            // A left mixin must instead precede the entire right order.
+            let classes = if set.contains(&mixin) {
+                if first {
+                    return None;
+                }
+                OrderedClasses::Inherited(base)
+            } else {
+                if !first && tail == base {
+                    return None;
+                }
+                OrderedClasses::Mixin {
+                    base,
+                    mixin,
+                    before: if first { base } else { tail },
+                }
+            };
+            let mut set = members.remove(&base)?;
+            set.insert(mixin);
+            set.insert(class);
+            members.insert(class, set);
+            return Some(ClassOrder {
+                classes,
+                complete: true,
+            });
+        }
+    }
     let direct = bases.iter().copied().collect::<Option<Vec<_>>>()?;
     let mut sequences = Vec::with_capacity(direct.len() + 1);
     for base in &direct {
         let mut sequence = VecDeque::new();
         let order_of = |path, name| orders.get(&ClassKey::Declaration(path, name));
         for class in ordered(order_of, *base) {
-            work.charge();
+            order_steps(work, 1)?;
             sequence.push_back(class);
         }
         sequences.push(sequence);
     }
     sequences.push(direct.into());
-    merge_sequences(class, sequences, work)
+    let order = merge_sequences(class, sequences, work)?;
+    if let OrderedClasses::Merged(classes) = &order.classes {
+        order_steps(work, classes.len())?;
+        members.insert(class, classes.iter().copied().collect());
+    }
+    Some(order)
 }
 
 /// Merges the orders of the bases of `class`, with its bases as the last sequence, by the C3
@@ -1608,6 +1851,9 @@ fn merge_sequences<'source>(
     sequences: Vec<VecDeque<ClassKey<'source>>>,
     work: &mut Work,
 ) -> Option<ClassOrder<'source>> {
+    for sequence in &sequences {
+        order_steps(work, sequence.len())?;
+    }
     let mut merge = Merge::new(sequences);
     let mut order = vec![class];
     while !merge.heads.is_empty() {
@@ -1658,7 +1904,7 @@ impl<'source> Merge<'source> {
         let first = *self.ready.first()?;
         let selected = *self.sequences.get(first)?.front()?;
         for index in self.heads.remove(&selected)? {
-            work.charge();
+            order_steps(work, 1)?;
             self.ready.remove(&index);
             let sequence = self.sequences.get_mut(index)?;
             sequence.pop_front();
@@ -1720,6 +1966,85 @@ mod tests {
                     sequence.pop_front();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mixin_links_share_their_orders_and_charge_linear_work() {
+        let names = (0..4096).map(|i| i.to_string()).collect::<Vec<_>>();
+        let link = |index: usize| ClassKey::Declaration(&names[index], "Link");
+        let mixin = |index: usize| ClassKey::Declaration(&names[index], "Mixin");
+        for (first, shared) in [(false, false), (true, false), (false, true)] {
+            let mut pending = Bases::from([(link(0), vec![])]);
+            for i in 1..names.len() {
+                let leaf = mixin(if shared { 0 } else { i });
+                pending.insert(leaf, vec![]);
+                let mut bases = vec![Some(link(i - 1)), Some(leaf)];
+                if first {
+                    bases.reverse();
+                }
+                pending.insert(link(i), bases);
+            }
+            let mut work = Work::new();
+            let mut orders = Orders::new();
+            order_classes(pending, &mut orders, &mut work).expect("within budget");
+            assert!(work.used < 16 * names.len(), "{}", work.used);
+            let actual = ordered(
+                |path, name| orders.get(&ClassKey::Declaration(path, name)),
+                link(names.len() - 1),
+            )
+            .collect::<Vec<_>>();
+            let mut expected = Vec::new();
+            for i in (0..names.len()).rev() {
+                expected.push(link(i));
+                if first && i > 0 {
+                    expected.push(mixin(i));
+                }
+            }
+            if shared {
+                expected.push(mixin(0));
+            } else if !first {
+                expected.extend((1..names.len()).map(mixin));
+            }
+            expected.push(ClassKey::Object);
+            assert!(actual == expected);
+        }
+    }
+
+    #[test]
+    fn common_root_mixins_and_order_exhaustion() {
+        let names = (0..2048).map(|i| i.to_string()).collect::<Vec<_>>();
+        let link = |i: usize| ClassKey::Declaration(&names[i], "Link");
+        let root = ClassKey::Declaration("root", "Root");
+        for shared in [true, false] {
+            let mut pending = Bases::from([(root, vec![]), (link(0), vec![Some(root)])]);
+            for (i, name) in names.iter().enumerate().skip(1) {
+                let mixin = ClassKey::Declaration(if shared { "same" } else { name }, "M");
+                pending.insert(mixin, vec![Some(root)]);
+                pending.insert(link(i), vec![Some(link(i - 1)), Some(mixin)]);
+            }
+            let mut work = Work::new();
+            work.python_reads.order_steps = super::ORDER_STEPS_MAX - 8;
+            assert!(order_classes(pending.clone(), &mut Orders::new(), &mut work).is_none());
+            assert_eq!(work.python_reads.refusals.cuts, 1);
+            let mut work = Work::new();
+            let mut orders = Orders::new();
+            order_classes(pending, &mut orders, &mut work).expect("linear");
+            assert!(work.used < 16 * names.len());
+            let actual = ordered(
+                |path, name| orders.get(&ClassKey::Declaration(path, name)),
+                link(names.len() - 1),
+            )
+            .collect::<Vec<_>>();
+            assert_eq!(
+                actual.len(),
+                names.len() + 2 + if shared { 1 } else { names.len() - 1 }
+            );
+            assert!(actual[actual.len() - 2] == root);
+            assert!(
+                actual[names.len()]
+                    == ClassKey::Declaration(if shared { "same" } else { "1" }, "M")
+            );
         }
     }
 

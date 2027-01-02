@@ -136,6 +136,7 @@ pub(super) struct Folder {
 thread_local! {
     /// How often the manifests and the compiler configurations of a selection were read.
     pub(crate) static MANIFEST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SCOPE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Captured manifest decisions used by the static resolver.
@@ -181,6 +182,7 @@ impl ModuleContext {
         let mut packages = PackageManifests::new(namespace);
         let is_local = namespace.namespace().is_local();
         let mut imports = BTreeMap::new();
+        let own = !is_local && crate::analyzer::module::typescript::has_self_reference(namespace);
         for source in sources() {
             let Some(directory) = manifest_directory(source.path().as_str()) else {
                 continue;
@@ -189,13 +191,17 @@ impl ModuleContext {
                 <= namespace.syntax().source_bytes_max())
             .then(|| serde_json::from_str(source.text()).ok())
             .flatten();
-            if let Some(manifest) = manifest.as_ref().filter(|_| is_local) {
+            if let Some(manifest) = manifest
+                .as_ref()
+                .filter(|_| is_local || (own && directory.is_empty()))
+            {
                 packages.record(directory, source.text(), manifest, &mut work);
-                if manifest.get("imports").is_some()
-                    && let Some(routes) = PackageRoutes::stated_imports(source.text())
-                {
-                    imports.entry(directory.to_owned()).or_insert(routes);
-                }
+            }
+            if let Some(manifest) = manifest.as_ref().filter(|_| is_local)
+                && manifest.get("imports").is_some()
+                && let Some(routes) = PackageRoutes::stated_imports(source.text())
+            {
+                imports.entry(directory.to_owned()).or_insert(routes);
             }
             modes
                 .entry(directory.to_owned())
@@ -326,7 +332,11 @@ impl ModuleContext {
     }
 
     /// The conditions the configuration of `directory` adds for `reader`.
-    fn added_conditions(&self, from: &str, reader: ModuleReader) -> ConfiguredConditions<'_> {
+    pub(super) fn added_conditions(
+        &self,
+        from: &str,
+        reader: ModuleReader,
+    ) -> ConfiguredConditions<'_> {
         if !reader.language().is_typescript() {
             return ConfiguredConditions::Known(&[]);
         }
@@ -370,11 +380,12 @@ impl ModuleContext {
     }
 
     /// The folder of the nearest manifest, which is the package scope of `directory`.
-    fn scope(&self, directory: &str, work: &mut Work) -> Option<&str> {
-        directories(directory).find_map(|directory| {
+    fn scope<'a>(&self, directory: &'a str, work: &mut Work) -> Option<&'a str> {
+        #[cfg(test)]
+        SCOPE_READS.set(SCOPE_READS.get() + 1);
+        directories(directory).find(|&directory| {
             work.charge();
-            let (scope, _) = self.folders.get_key_value(directory)?;
-            Some(scope.as_str())
+            self.folders.contains_key(directory)
         })
     }
 
@@ -387,6 +398,17 @@ impl ModuleContext {
         work: &mut Work,
     ) -> Option<PackagePlace<'_>> {
         let owner = self.scope(directory_of(from), work)?;
+        self.place_in(owner, from, specifier, reader, work)
+    }
+
+    fn place_in(
+        &self,
+        owner: &str,
+        from: &str,
+        specifier: &str,
+        reader: ModuleReader,
+        work: &mut Work,
+    ) -> Option<PackagePlace<'_>> {
         let added = self.added_conditions(from, reader);
         self.workspace.place(owner, specifier, reader, added, work)
     }
@@ -634,7 +656,7 @@ impl<'source> PackageModes<'source> {
     /// Where a package specifier leads by the manifests of the project itself.
     pub(super) fn package_place(
         &self,
-        from: &str,
+        file: &File<'source>,
         specifier: &str,
         reader: ModuleReader,
         work: &mut Work,
@@ -643,13 +665,17 @@ impl<'source> PackageModes<'source> {
         if specifier.starts_with(['.', '/', '#']) {
             return None;
         }
+        let from = file.document.path.as_str();
         record_configuration(from);
         record_package(|| PackageQuestion::PackagePlace {
             directory: from.into(),
             specifier: specifier.into(),
             reader,
         });
-        self.context.package_place(from, specifier, reader, work)
+        let owner = (*file
+            .javascript_package
+            .get_or_init(|| self.context.scope(directory_of(from), work)))?;
+        self.context.place_in(owner, from, specifier, reader, work)
     }
 
     /// The imports map of a manifest applies only to the files of its own scope.
@@ -971,7 +997,7 @@ impl<'source> Index<'source> {
         self.javascript_object_member(owner, &rest.join("."), role, work)
     }
 
-    fn javascript_named_member(
+    pub(super) fn javascript_named_member(
         &self,
         file: &File<'source>,
         receiver: &str,
@@ -1135,14 +1161,14 @@ impl<'source> Index<'source> {
         Some(found)
     }
 
-    /// Follows direct identifiers only, using the existing nesting and work limits.
+    /// Follows direct identifiers, stopping at a repeated binding.
     fn javascript_lexical_callable(
         &self,
         file: &File<'source>,
         value: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        work.javascript_lookup(|work| {
+        work.javascript_chain(file, value, |work, value, next| {
             let target = self.javascript_unchanged_local(file, value, work)?;
             if target.symbol.syntax_element_kind
                 == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
@@ -1150,11 +1176,8 @@ impl<'source> Index<'source> {
                 target.symbol.body_range?;
                 return target.callable();
             }
-            self.javascript_lexical_callable(
-                file,
-                Self::javascript_alias_initializer(target)?,
-                work,
-            )
+            *next = Self::javascript_alias_initializer(target);
+            None
         })
     }
 
@@ -1359,7 +1382,7 @@ impl<'source> Index<'source> {
             return None;
         }
         let (file, name) = self.files.of(target).zip(target.symbol.name_range)?;
-        work.javascript_lookup(|work| {
+        work.javascript_lookup(file, name, |work| {
             let binding = js_binding(
                 file,
                 &self.javascript,
@@ -1565,7 +1588,7 @@ impl<'source> Index<'source> {
             StaticBindingKind::JavaScriptImport { module, export } => {
                 let name = match export {
                     Some(range) => file.text(range)?,
-                    None => "default",
+                    None => EcmaScriptKeyword::Default.as_str(),
                 };
                 if self.javascript.mode(file.document.path.as_str(), work) == ModuleMode::CommonJs {
                     return None;
@@ -1934,7 +1957,7 @@ impl<'source> Index<'source> {
         }
         record_file(supplied.document.path.as_str());
         let literal = supplied.facts.commonjs_export()?.literal?;
-        let owner = supplied.qualified_target("default")?;
+        let owner = supplied.qualified_target(EcmaScriptKeyword::Default.as_str())?;
         if !EcmaScriptSymbolKind::Object.matches(owner.symbol.kind)
             || owner.symbol.syntax_element_kind != Some(EcmaScriptNodeKind::Object.as_str())
             || owner.symbol.body_range != Some(literal)
@@ -1961,7 +1984,7 @@ impl<'source> Index<'source> {
     }
 
     /// A whole-module binding can mutate the selected literal. Every such alias in the
-    /// caller must stay inside direct named calls of the property being resolved.
+    /// caller must stay inside direct named calls of known properties.
     fn javascript_direct_require_calls(
         &self,
         file: &File<'source>,
@@ -2016,7 +2039,24 @@ impl<'source> Index<'source> {
             &receiver_names,
             &receiver_ranges,
             &requires,
-            property,
+            |name| {
+                if name == property {
+                    return true;
+                }
+                // A different function may replace a member through its receiver.
+                // Both calls must still refer to the checked literal.
+                let receiver = EcmaScriptKeyword::This.as_str();
+                !supplied.javascript_reassigned(receiver, Some(property))
+                    && !supplied.javascript_reassigned(receiver, Some(name))
+                    && supplied
+                        .qualified_target(&rift_syntax::ecmascript_qualified_name(
+                            EcmaScriptKeyword::Default.as_str(),
+                            name,
+                        ))
+                        .is_some_and(|pair| {
+                            pair.callable().is_some() && supplied.exported_pair_is_settled(pair)
+                        })
+            },
             work,
         )
     }
@@ -2034,7 +2074,7 @@ impl<'source> Index<'source> {
         };
         let name = export
             .and_then(|range| file.text(range))
-            .unwrap_or("default");
+            .unwrap_or(EcmaScriptKeyword::Default.as_str());
         let resolver = super::javascript_exports::Exports {
             files: &self.files,
             modes: &self.javascript,
@@ -2227,7 +2267,7 @@ impl File<'_> {
         names: &BTreeSet<&str>,
         receivers: &BTreeSet<ByteRange>,
         requires: &BTreeSet<ByteRange>,
-        property: &str,
+        accepts: impl Fn(&str) -> bool,
         work: &mut Work,
     ) -> bool {
         for reference in self.facts.references() {
@@ -2250,7 +2290,7 @@ impl File<'_> {
             }
             if !self
                 .callbacks
-                .has_named_member_call(range, |member| self.text(member) == Some(property))
+                .has_named_member_call(range, |member| self.text(member).is_some_and(&accepts))
             {
                 return false;
             }

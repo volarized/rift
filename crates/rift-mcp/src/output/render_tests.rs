@@ -2677,6 +2677,7 @@ fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::Symbols
                 sources,
             }],
             pagination: fixture.pagination.clone(),
+            undeclared: false,
             library: None,
             unreadable: None,
             closest: Vec::new(),
@@ -3500,6 +3501,7 @@ fn a_missing_symbol_names_the_closest_symbols_in_text() {
             fqdn: address("rift://symbol/rust/docs_example#beacn"),
             candidates: Vec::new(),
             pagination: Pagination::new(1, 10, 0),
+            undeclared: false,
             library: None,
             unreadable: None,
             closest: vec![
@@ -3650,6 +3652,38 @@ fn a_library_symbol_in_edges_names_its_library_or_its_uses_in_text() {
             "    calls | rift://symbol/python/app#load | app.py:4 | at app.py:5",
         ],
     );
+    golden(
+        &answer(json!({
+            "symbol": "rift://symbol/rust/anyhow#Result",
+            "edges": {
+                "in": {"total": 1, "items": [{
+                    "kind": "has_type",
+                    "symbol": "rift://symbol/rust/app#load",
+                    "path": "src/lib.rs",
+                    "line": 4,
+                    "at": [{
+                        "source": "rift://source?namespace=local&path=src/lib.rs#45-61",
+                        "line": 4,
+                        "derivation": "syntax",
+                    }],
+                }]},
+            },
+            "library": {"name": "anyhow", "version": "1.0.105"},
+            "undeclared": true,
+            "page": 1,
+            "pages": 1,
+        })),
+        &[
+            "rift://symbol/rust/anyhow#Result belongs to anyhow 1.0.105.",
+            "context: worktree=. (main worktree)",
+            "",
+            "Rift cannot read its declaration now. Only uses that Rift's own analysis finds, or \
+             that a language engine found before, are listed, and no edge that leaves it.",
+            "edges:",
+            "  in 1/1:",
+            "    has_type | rift://symbol/rust/app#load | src/lib.rs:4 | at src/lib.rs:4",
+        ],
+    );
 }
 
 #[test]
@@ -3672,6 +3706,7 @@ fn a_long_missing_address_is_shown_in_part_and_the_closest_one_whole() {
             fqdn: address(&missing),
             candidates: Vec::new(),
             pagination: Pagination::new(1, 10, 0),
+            undeclared: false,
             library: None,
             unreadable: None,
             closest: vec![address(&closest)],
@@ -3704,6 +3739,7 @@ fn a_standard_library_symbol_names_its_library_in_text() {
             fqdn,
             candidates: Vec::new(),
             pagination: Pagination::new(1, 10, 0),
+            undeclared: false,
             library: Some(rift_protocol::symbol_read::SymbolLibrary {
                 name: "rust".to_owned(),
                 version: Some("1.98.0".to_owned()),

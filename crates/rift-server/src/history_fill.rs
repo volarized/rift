@@ -366,7 +366,7 @@ impl HistoryAnalysis {
             inclusion: text_inclusion.clone(),
             languages: languages.clone(),
             limits,
-            cache: rift_index::WorkspaceContentCache::default(),
+            cache: rift_index::WorkspaceContentCache::for_history(limits),
             visible: rift_index::RevisionPaths::build(repository.root(), visibility)?,
             language: rift_index::WorkspaceLanguagePolicy::build(
                 repository.root(),
@@ -539,7 +539,12 @@ impl HistoryAnalysis {
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
         started();
-        self.analyze_on_turn(&mut AnalysisTurn { _permit: permit }, pending, cancelled)
+        self.analyze_on_turn(
+            &mut AnalysisTurn { _permit: permit },
+            pending,
+            &|_, _| Ok(()),
+            cancelled,
+        )
     }
 
     /// Analyzes one commit after the caller has reserved the analyzer.
@@ -551,6 +556,7 @@ impl HistoryAnalysis {
         &self,
         _turn: &mut AnalysisTurn,
         pending: &PendingCommit,
+        charge: &(dyn Fn(usize, usize) -> Result<(), RiftError> + Sync),
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<AnalyzedCommit>, RiftError> {
         if cancelled() {
@@ -583,6 +589,7 @@ impl HistoryAnalysis {
             self.limits,
             (&self.visibility, &self.inclusion, &self.languages),
             &self.cache,
+            charge,
             cancelled,
         );
         let (contributions, complete, parsed_bytes) = match compared {

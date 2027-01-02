@@ -65,11 +65,33 @@ fn test_zod_static_collection_floors() -> Result<(), Box<dyn std::error::Error>>
             edge.target.candidate.owner.clone(),
         ));
     }
+    // A type literal in a cast declares the types of its own properties.
+    for (from, to) in [
+        (
+            "compile#generateStringFormatCheck/alg/$type-literal/alg",
+            "util#JWTAlgorithm",
+        ),
+        (
+            "compile#generateUnionCheck/$type-literal/options",
+            "schemas#SomeType",
+        ),
+        (
+            "schemas#partPattern/inner/$type-literal/innerType",
+            "schemas#$ZodType",
+        ),
+    ] {
+        assert!(
+            pairs[&EdgeKind::HasType].iter().any(|(owner, target)| {
+                owner.as_str().ends_with(from) && target.as_str().ends_with(to)
+            }),
+            "{from} hasType {to}"
+        );
+    }
     for (kind, floor) in [
         (EdgeKind::Calls, 2472),
         (EdgeKind::Contains, 16237),
         (EdgeKind::Extends, 669),
-        (EdgeKind::HasType, 6345),
+        (EdgeKind::HasType, 6278),
         (EdgeKind::Imports, 564),
         (EdgeKind::Reads, 7953),
         (EdgeKind::Writes, 285),

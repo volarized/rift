@@ -115,7 +115,6 @@ impl GetSize for PortableSymbolFacts {
     }
 
     fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
-        let mut bytes = 4 * std::mem::size_of::<usize>();
         let (container, next) = self.container.get_heap_size_with_tracker(tracker);
         let (class, next) =
             rift_protocol::retained_arc_material(&self.class, next, |class, tracker| {
@@ -132,7 +131,7 @@ impl GetSize for PortableSymbolFacts {
                     tracker,
                 )
             });
-        bytes = bytes.saturating_add(container).saturating_add(class);
+        let mut bytes = container.saturating_add(class);
         tracker = next;
         let (field, next) =
             rift_protocol::retained_arc_material(&self.material, tracker, |material, tracker| {
@@ -147,13 +146,18 @@ impl GetSize for PortableSymbolFacts {
             });
         bytes = bytes.saturating_add(field);
         tracker = next;
-        let (field, next) = rift_protocol::retained_arc_slice_material(&self.signatures, tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) =
-            rift_protocol::retained_arc_slice_material(&self.documentation, tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
+        if let Some(text) = &self.text {
+            let (field, next) =
+                rift_protocol::retained_arc_material(text, tracker, |text, tracker| {
+                    let (signatures, tracker) =
+                        rift_protocol::retained_arc_slice_material(&text.signatures, tracker);
+                    let (documentation, tracker) =
+                        rift_protocol::retained_arc_slice_material(&text.documentation, tracker);
+                    (signatures.saturating_add(documentation), tracker)
+                });
+            bytes = bytes.saturating_add(field);
+            tracker = next;
+        }
         (bytes, tracker)
     }
 }

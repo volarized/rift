@@ -2272,7 +2272,10 @@ fn package_typescript_type_literal_1613_function() {
     ecmascript_shadow_publication(
         0,
         "export function choose(options: { value: number }) { const value = options.value; return value; }\n",
-        &[("value = options.value", 0, "choose/value")],
+        &[
+            ("value = options.value", 0, "choose/value"),
+            ("value: number", 0, "choose/$type-literal/value"),
+        ],
         &[
             ("choose", "options", 1, "choose/options"),
             ("choose", "value", 3, "choose/value"),
@@ -2285,7 +2288,10 @@ fn package_typescript_type_literal_1613_arrow() {
     ecmascript_shadow_publication(
         0,
         "export const choose = (options: { value: number }) => { const value = options.value; return value; };\n",
-        &[("value = options.value", 0, "choose/value")],
+        &[
+            ("value = options.value", 0, "choose/value"),
+            ("value: number", 0, "choose/$type-literal/value"),
+        ],
         &[
             ("choose", "options", 1, "choose/options"),
             ("choose", "value", 3, "choose/value"),
@@ -2298,7 +2304,10 @@ fn package_typescript_type_literal_1613_method() {
     ecmascript_shadow_publication(
         0,
         "export class Box { choose(options: { value: number }) { const value = options.value; return value; } }\n",
-        &[("value = options.value", 0, "Box/choose/value")],
+        &[
+            ("value = options.value", 0, "Box/choose/value"),
+            ("value: number", 0, "Box/choose/$type-literal/value"),
+        ],
         &[
             ("Box/choose", "options", 1, "Box/choose/options"),
             ("Box/choose", "value", 3, "Box/choose/value"),
@@ -2311,7 +2320,10 @@ fn package_typescript_type_literal_1613_variable() {
     ecmascript_shadow_publication(
         0,
         "export function choose(options) { const { value }: { value: number } = options; return value; }\n",
-        &[("value", 0, "choose/value")],
+        &[
+            ("value", 0, "choose/value"),
+            ("value: number", 0, "choose/$type-literal/value"),
+        ],
         &[
             ("choose", "options", 1, "choose/options"),
             ("choose", "value", 2, "choose/value"),
@@ -2324,7 +2336,18 @@ fn package_typescript_type_literal_1613_nested() {
     ecmascript_shadow_publication(
         0,
         "export function choose(options: { value: { valueDeep: number } }) { return options; }\n",
-        &[],
+        &[
+            (
+                "value: { valueDeep: number }",
+                0,
+                "choose/$type-literal/value",
+            ),
+            (
+                "valueDeep: number",
+                0,
+                "choose/$type-literal/value/$type-literal/valueDeep",
+            ),
+        ],
         &[("choose", "options", 1, "choose/options")],
     );
 }
@@ -2334,7 +2357,10 @@ fn package_tsx_type_literal_1613_function() {
     ecmascript_shadow_publication(
         1,
         "export function choose(options: { value: number }) { const value = options.value; return value; }\n",
-        &[("value = options.value", 0, "choose/value")],
+        &[
+            ("value = options.value", 0, "choose/value"),
+            ("value: number", 0, "choose/$type-literal/value"),
+        ],
         &[
             ("choose", "options", 1, "choose/options"),
             ("choose", "value", 3, "choose/value"),
@@ -2347,7 +2373,10 @@ fn package_tsx_type_literal_1613_arrow() {
     ecmascript_shadow_publication(
         1,
         "export const choose = (options: { value: number }) => { const value = options.value; return value; };\n",
-        &[("value = options.value", 0, "choose/value")],
+        &[
+            ("value = options.value", 0, "choose/value"),
+            ("value: number", 0, "choose/$type-literal/value"),
+        ],
         &[
             ("choose", "options", 1, "choose/options"),
             ("choose", "value", 3, "choose/value"),
@@ -2360,7 +2389,10 @@ fn package_tsx_type_literal_1613_method() {
     ecmascript_shadow_publication(
         1,
         "export class Box { choose(options: { value: number }) { const value = options.value; return value; } }\n",
-        &[("value = options.value", 0, "Box/choose/value")],
+        &[
+            ("value = options.value", 0, "Box/choose/value"),
+            ("value: number", 0, "Box/choose/$type-literal/value"),
+        ],
         &[
             ("Box/choose", "options", 1, "Box/choose/options"),
             ("Box/choose", "value", 3, "Box/choose/value"),
@@ -2373,7 +2405,10 @@ fn package_tsx_type_literal_1613_variable() {
     ecmascript_shadow_publication(
         1,
         "export function choose(options) { const { value }: { value: number } = options; return value; }\n",
-        &[("value", 0, "choose/value")],
+        &[
+            ("value", 0, "choose/value"),
+            ("value: number", 0, "choose/$type-literal/value"),
+        ],
         &[
             ("choose", "options", 1, "choose/options"),
             ("choose", "value", 2, "choose/value"),
@@ -2386,7 +2421,18 @@ fn package_tsx_type_literal_1613_nested() {
     ecmascript_shadow_publication(
         1,
         "export function choose(options: { value: { valueDeep: number } }) { return options; }\n",
-        &[],
+        &[
+            (
+                "value: { valueDeep: number }",
+                0,
+                "choose/$type-literal/value",
+            ),
+            (
+                "valueDeep: number",
+                0,
+                "choose/$type-literal/value/$type-literal/valueDeep",
+            ),
+        ],
         &[("choose", "options", 1, "choose/options")],
     );
 }
@@ -2482,7 +2528,10 @@ fn package_typescript_type_literal_1613_constraint() {
     ecmascript_shadow_publication(
         0,
         "export function choose<T extends { value: number }>(options: T) { const value = options.value; return value; }\n",
-        &[("value = options.value", 0, "choose/value")],
+        &[
+            ("value = options.value", 0, "choose/value"),
+            ("value: number", 0, "choose/$type-literal/value"),
+        ],
         &[
             ("choose", "options", 1, "choose/options"),
             ("choose", "value", 3, "choose/value"),
@@ -2495,7 +2544,11 @@ fn package_typescript_type_literal_1613_assertion() {
     ecmascript_shadow_publication(
         0,
         "export function choose(options: unknown) { const { value }: { value: number } = options as { value: number }; return value; }\n",
-        &[("value", 0, "choose/value")],
+        &[
+            ("value", 0, "choose/value"),
+            ("value: number", 0, "choose/$type-literal/value"),
+            ("value: number", 1, "choose/$type-literal/value"),
+        ],
         &[
             ("choose", "options", 1, "choose/options"),
             ("choose", "value", 3, "choose/value"),
@@ -2508,7 +2561,10 @@ fn package_typescript_type_literal_1613_satisfies() {
     ecmascript_shadow_publication(
         0,
         "export function choose() { const options = { value: 1 } satisfies { value: number }; return options; }\n",
-        &[("value: 1", 0, "choose/options/value")],
+        &[
+            ("value: 1", 0, "choose/options/value"),
+            ("value: number", 0, "choose/options/$type-literal/value"),
+        ],
         &[("choose", "options", 1, "choose/options")],
     );
 }
@@ -2518,7 +2574,10 @@ fn package_tsx_type_literal_1613_constraint() {
     ecmascript_shadow_publication(
         1,
         "export function choose<T extends { value: number }>(options: T) { const value = options.value; return value; }\n",
-        &[("value = options.value", 0, "choose/value")],
+        &[
+            ("value = options.value", 0, "choose/value"),
+            ("value: number", 0, "choose/$type-literal/value"),
+        ],
         &[
             ("choose", "options", 1, "choose/options"),
             ("choose", "value", 3, "choose/value"),
@@ -2531,7 +2590,11 @@ fn package_tsx_type_literal_1613_assertion() {
     ecmascript_shadow_publication(
         1,
         "export function choose(options: unknown) { const { value }: { value: number } = options as { value: number }; return value; }\n",
-        &[("value", 0, "choose/value")],
+        &[
+            ("value", 0, "choose/value"),
+            ("value: number", 0, "choose/$type-literal/value"),
+            ("value: number", 1, "choose/$type-literal/value"),
+        ],
         &[
             ("choose", "options", 1, "choose/options"),
             ("choose", "value", 3, "choose/value"),
@@ -2544,7 +2607,10 @@ fn package_tsx_type_literal_1613_satisfies() {
     ecmascript_shadow_publication(
         1,
         "export function choose() { const options = { value: 1 } satisfies { value: number }; return options; }\n",
-        &[("value: 1", 0, "choose/options/value")],
+        &[
+            ("value: 1", 0, "choose/options/value"),
+            ("value: number", 0, "choose/options/$type-literal/value"),
+        ],
         &[("choose", "options", 1, "choose/options")],
     );
 }
@@ -2613,8 +2679,8 @@ fn package_javascript_rest_parameters_1637() {
 }
 
 /// A destructured or plain parameter with a default value declares the names
-/// it binds under every function form; the default value's object literal
-/// declares nothing, and its reads of outer names bind from the function.
+/// it binds under every function form. Members of the default object and its
+/// annotation stay separate from the bindings used in the body.
 fn ecmascript_defaulted_patterns(variant: usize) {
     let annotation = if variant < 2 {
         ": { value?: number }"
@@ -2637,13 +2703,29 @@ fn ecmascript_defaulted_patterns(variant: usize) {
                 (1..source.matches("fallback").count())
                     .map(|occurrence| (*owner, "fallback", occurrence, "fallback")),
             );
-            ecmascript_shadow_publication(variant, &source, &[("value", 0, &value)], &expected);
+            let key = format!("{owner}/$object-literal/value");
+            let other = format!("{owner}/$object-literal/other");
+            let field = format!("{owner}/$type-literal/value");
+            let mut declarations = vec![("value", 0, value.as_str())];
+            if parameter.contains("value?: number") {
+                declarations.push(("value?: number", 0, field.as_str()));
+            }
+            if parameter.contains("value: fallback") {
+                declarations.push(("value: fallback", 0, key.as_str()));
+            }
+            if parameter.contains("other: fallback") {
+                declarations.push(("other: fallback", 0, other.as_str()));
+            }
+            ecmascript_shadow_publication(variant, &source, &declarations, &expected);
         }
     }
     ecmascript_shadow_publication(
         variant,
         "export function choose() {\n  const g = ({ value } = { value: 1 }) => value;\n  return g;\n}\n",
-        &[("value", 0, "choose/g/value")],
+        &[
+            ("value", 0, "choose/g/value"),
+            ("value: 1", 0, "choose/g/$object-literal/value"),
+        ],
         &[
             ("choose/g", "value", 2, "choose/g/value"),
             ("choose", "g", 1, "choose/g"),
@@ -2669,7 +2751,16 @@ fn package_typescript_defaulted_methods_1638() {
     ecmascript_shadow_publication(
         0,
         "export function choose(value = { value() { return 1; } }) { return value; }\nexport class Box { pick(value = { get value() { return 1; } }) { return value; } }\n",
-        &[("value", 0, "choose/value"), ("value", 3, "Box/pick/value")],
+        &[
+            ("value", 0, "choose/value"),
+            ("value", 3, "Box/pick/value"),
+            ("value() { return 1; }", 0, "choose/$object-literal/value"),
+            (
+                "get value() { return 1; }",
+                0,
+                "Box/pick/$object-literal/value",
+            ),
+        ],
         &[
             ("choose", "value", 2, "choose/value"),
             ("Box/pick", "value", 5, "Box/pick/value"),
@@ -2682,7 +2773,16 @@ fn package_tsx_defaulted_methods_1638() {
     ecmascript_shadow_publication(
         1,
         "export function choose(value = { value() { return 1; } }) { return value; }\nexport class Box { pick(value = { get value() { return 1; } }) { return value; } }\n",
-        &[("value", 0, "choose/value"), ("value", 3, "Box/pick/value")],
+        &[
+            ("value", 0, "choose/value"),
+            ("value", 3, "Box/pick/value"),
+            ("value() { return 1; }", 0, "choose/$object-literal/value"),
+            (
+                "get value() { return 1; }",
+                0,
+                "Box/pick/$object-literal/value",
+            ),
+        ],
         &[
             ("choose", "value", 2, "choose/value"),
             ("Box/pick", "value", 5, "Box/pick/value"),
@@ -2695,7 +2795,16 @@ fn package_javascript_defaulted_methods_1638() {
     ecmascript_shadow_publication(
         2,
         "export function choose(value = { value() { return 1; } }) { return value; }\nexport class Box { pick(value = { get value() { return 1; } }) { return value; } }\n",
-        &[("value", 0, "choose/value"), ("value", 3, "Box/pick/value")],
+        &[
+            ("value", 0, "choose/value"),
+            ("value", 3, "Box/pick/value"),
+            ("value() { return 1; }", 0, "choose/$object-literal/value"),
+            (
+                "get value() { return 1; }",
+                0,
+                "Box/pick/$object-literal/value",
+            ),
+        ],
         &[
             ("choose", "value", 2, "choose/value"),
             ("Box/pick", "value", 5, "Box/pick/value"),
@@ -2773,13 +2882,19 @@ fn ecmascript_body_object_property_parameter(variant: usize) {
     ecmascript_shadow_publication(
         variant,
         "export function choose(value) { void ({ value: 1 }); return value; }\n",
-        &[("value", 0, "choose/value")],
+        &[
+            ("value", 0, "choose/value"),
+            ("value: 1", 0, "choose/$object-literal/value"),
+        ],
         &[("choose", "value", 2, "choose/value")],
     );
     ecmascript_shadow_publication(
         variant,
         "export class Box { pick(value) { void [{ value: 1 }]; return value; } }\n",
-        &[("value", 0, "Box/pick/value")],
+        &[
+            ("value", 0, "Box/pick/value"),
+            ("value: 1", 0, "Box/pick/$object-literal/value"),
+        ],
         &[("Box/pick", "value", 2, "Box/pick/value")],
     );
 }
@@ -2797,6 +2912,108 @@ fn package_javascript_body_object_property_parameter_1645() {
     ecmascript_body_object_property_parameter(2);
 }
 
+#[test]
+fn literal_reader_distinguishes_a_block_local_outside_the_key_scope() {
+    for statement in ["return { x: seed };", "let result; result = { x: seed };"] {
+        let source =
+            format!("const seed = 1; export function f() {{ {{ const x = 0; }} {statement} }}");
+        ecmascript_shadow_publication(
+            0,
+            &source,
+            &[("x = 0", 0, "f/x"), ("x: seed", 0, "f/$object-literal/x")],
+            &[("f/$object-literal/x", "seed", 1, "seed")],
+        );
+    }
+}
+
+#[test]
+fn literal_reader_preserves_the_method_parameter_and_its_read_when_a_key_moves() {
+    ecmascript_shadow_publication(
+        0,
+        "export function f() { const box = 0; void ({ box: { m(p) { return p; } } }); }",
+        &[
+            ("box = 0", 0, "f/box"),
+            ("box: { m(p) { return p; } }", 0, "f/$object-literal/box"),
+            ("m(p) { return p; }", 0, "f/$object-literal/box/m"),
+            ("p", 0, "f/$object-literal/box/m/p"),
+        ],
+        &[(
+            "f/$object-literal/box/m",
+            "p",
+            1,
+            "f/$object-literal/box/m/p",
+        )],
+    );
+}
+
+#[test]
+fn literal_reader_uses_the_executing_function_for_nested_defaults_and_arrow_values() {
+    for variant in 0..3 {
+        ecmascript_shadow_publication(
+            variant,
+            "const a = 1, b = 2; export function f(o = { box: { k: a }, run: () => b }) {}",
+            &[("run: () => b", 0, "f/$object-literal/run")],
+            &[("f", "a", 1, "a"), ("f/$object-literal/run", "b", 1, "b")],
+        );
+    }
+}
+
+#[test]
+fn explicit_property_reads_are_distinct_from_defaults_and_shorthand() {
+    for variant in 0..3 {
+        ecmascript_shadow_publication(
+            variant,
+            "const base = 1; export function choose(key, opts = { key: base }) { const data = [1]; return { key: data[0] }; }",
+            &[
+                ("key", 0, "choose/key"),
+                ("key: base", 0, "choose/$object-literal/key"),
+                ("key: data[0]", 0, "choose/$body-literal/key"),
+            ],
+            &[
+                ("choose", "base", 1, "base"),
+                ("choose/$body-literal/key", "data", 1, "choose/data"),
+            ],
+        );
+    }
+    ecmascript_shadow_publication(
+        0,
+        "export function choose() { const key = 1; const other = 2; return { key: other, other }; }",
+        &[("key: other", 0, "choose/$object-literal/key")],
+        &[
+            ("choose/$object-literal/key", "other", 1, "choose/other"),
+            ("choose", "other", 2, "choose/other"),
+        ],
+    );
+}
+
+#[test]
+fn explicit_property_reads_the_local_even_when_both_have_the_same_name() {
+    for body in [
+        "const item = get(); return { item: item };",
+        "const item = get(); return { item: item.promise };",
+        "const item = get(); return { item: item.serialize() };",
+        "const item = get(); return { item: item || {} };",
+        "const item = get(); return { item: item as boolean as any };",
+        "const item = get(); target.info = { item: `root/${item}` };",
+        "const item = get(); run(() => send({ item: item }));",
+        "for (const [item] of rows) { send({ item: format(item) }); }",
+        "try { run() } catch (item) { return send({ item: String(item) }); }",
+    ] {
+        let source = format!("export function choose() {{ {body} }}");
+        let found = publication(ShippedLanguage::TypeScript, "index.ts", &source);
+        found
+            .validate_facts()
+            .expect("valid declarations and edges");
+        let expected = read(
+            "rift://symbol/typescript/beacon",
+            "choose/$object-literal/item",
+            "choose/item",
+            site(&source, "item", 2),
+        );
+        assert_eq!(reads(&found), BTreeSet::from([expected]), "{body}");
+    }
+}
+
 fn ecmascript_body_object_shorthand_parameter(variant: usize) {
     let (declarations, target) = if variant == 2 {
         (
@@ -2807,7 +3024,13 @@ fn ecmascript_body_object_shorthand_parameter(variant: usize) {
             "choose/$parameter/value",
         )
     } else {
-        (vec![("value", 0, "choose/value")], "choose/value")
+        (
+            vec![
+                ("value", 0, "choose/value"),
+                ("value", 1, "choose/$object-literal/value"),
+            ],
+            "choose/value",
+        )
     };
     ecmascript_shadow_publication(
         variant,
@@ -2834,7 +3057,10 @@ fn ecmascript_body_object_method_parameter(variant: usize, key: &str) {
     ecmascript_shadow_publication(
         variant,
         &source,
-        &[("value", 0, "choose/value")],
+        &[
+            ("value", 0, "choose/value"),
+            (key, 0, "choose/$object-literal/value"),
+        ],
         &[("choose", "value", 2, "choose/value")],
     );
     let source = format!("export function choose(other) {{ void ({{ {key} }}); return other; }}\n");

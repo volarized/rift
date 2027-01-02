@@ -145,3 +145,95 @@ fn test_python_generic_ancestry_refuses_unknown_and_shadowed_bases() {
         );
     }
 }
+
+#[test]
+fn python_an_unresolved_nearer_binding_ends_member_lookup() {
+    for body in [
+        "if flag:\n        def\tx(self): pass",
+        "def x(self): pass\n    if flag:\n        del x",
+        "if flag:\n        def x(self): pass\n    else:\n        def x(self): pass",
+        "def x(self): pass\n    x = wrap(x)",
+        "from other import x",
+        "for x in values: pass",
+        "with manager() as x: pass",
+        "locals()['x'] = make()",
+    ] {
+        let bases = format!("class Far:\n    def x(self): pass\nclass Near(Far):\n    {body}\n");
+        let source = "from bases import Near, Far\nclass Child(Near, Far):\n    def x(self): return super().x()\nclass Other(Near):\n    def run(self): return self.x()\ndef use(o: Other): return o.x()\n";
+        let result = resolution("python", &[("bases.py", &bases), ("main.py", source)], &[]);
+        assert!(
+            calls(&result, "main.py").all(|edge| !target(edge).ends_with("#Far/x") && !target(edge).ends_with("#Near/x")),
+            "{body}"
+        );
+        assert!(
+            result
+                .occurrences
+                .iter()
+                .filter(|edge| edge
+                    .edge_from
+                    .as_ref()
+                    .is_some_and(|from| from.as_str().ends_with("#Child/x")))
+                .all(|edge| edge.edge_kind != Some(EdgeKind::Overrides)
+                    || !target(edge).ends_with("#Far/x")),
+            "{body}"
+        );
+        for kind in [EdgeKind::Calls, EdgeKind::Overrides] {
+            assert!(
+                result.omitted.get(&kind).is_some_and(|count| *count > 0),
+                "{body} {kind:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn python_repeated_methods_and_deletions_select_the_final_class_slot() {
+    for (body, selected) in [
+        ("def x(self): pass\n    def x(self): pass", "Near"),
+        ("def x(self): pass\n    del x", "Far"),
+        (
+            "def x(self): pass\n    if flag:\n        del x\n    def x(self): pass",
+            "Near",
+        ),
+        ("def\tx(self): pass", "Near"),
+    ] {
+        let source = format!(
+            "class Far:\n    def x(self): pass\nclass Near(Far):\n    {body}\nclass Child(Near):\n    def run(self): return super().x(), self.x()\ndef use(o: Child): return o.x()\n"
+        );
+        let result = resolution("python", &[("main.py", &source)], &[]);
+        let calls = calls(&result, "main.py")
+            .filter(|edge| source_of(edge, &source).ends_with(".x()"))
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 3, "{body}");
+        for call in calls {
+            let at = if selected == "Far" {
+                source.find("def ")
+            } else {
+                source[..source.find("class Child").expect("class")].rfind("def")
+            }
+            .expect("definition") as u64;
+            let range = call
+                .target_binding
+                .as_ref()
+                .expect("selected declaration")
+                .range();
+            assert_eq!(range.start(), at, "{body}");
+            assert_eq!(range.end(), at + "def x(self): pass".len() as u64, "{body}");
+            assert!(
+                target(call).contains(&format!("#{selected}/x")),
+                "{body} {call:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn python_super_respects_writes_and_near_bindings_hide_properties() {
+    let source = "class Far:\n    def x(self): pass\n    @property\n    def size(self): return 1\nclass Near(Far):\n    from other import size\nclass Child(Near):\n    def run(self): return super().x(), self.size\nNear.x = lambda self: 5\n";
+    let result = resolution("python", &[("main.py", source)], &[]);
+    assert!(calls(&result, "main.py").all(|edge| !target(edge).ends_with("#Far/x")));
+    assert!(result.occurrences.iter().all(
+        |edge| edge.edge_kind != Some(EdgeKind::Reads) || !target(edge).ends_with("#Far/size")
+    ));
+    assert!(result.omitted.contains_key(&EdgeKind::Calls));
+}

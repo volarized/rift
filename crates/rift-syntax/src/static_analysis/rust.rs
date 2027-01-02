@@ -2,6 +2,7 @@ mod attributes;
 mod imports;
 #[cfg(test)]
 pub(super) use imports::IMPORT_STEPS;
+mod macro_arguments;
 mod macro_scopes;
 mod macros;
 mod patterns;
@@ -363,6 +364,69 @@ impl Kinds {
         node.kind_id() == self.macro_definition
     }
 
+    fn record_lists(
+        &self,
+        syntax_element: Node<'_>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        let id = syntax_element.kind_id();
+        if matches!(
+            K::from_id(id),
+            Some(K::Parameters | K::TypeArguments | K::TypeParameters)
+        ) && !syntax_element.has_error()
+        {
+            let parameters = id == self.parameters;
+            let key = if parameters {
+                syntax_element.parent().unwrap_or(syntax_element)
+            } else {
+                syntax_element
+            };
+            let mut cursor = syntax_element.walk();
+            let items = syntax_element
+                .named_children(&mut cursor)
+                .filter(|item| {
+                    !item.is_extra()
+                        && (!parameters
+                            || item.kind_id() == self.parameter
+                            || item.kind_id() == self.self_parameter)
+                })
+                .map(|item| {
+                    let part = if parameters {
+                        item.child_by_field_id(self.value_type)
+                    } else if id == K::TypeParameters.id() {
+                        item.child_by_field_id(self.name)
+                    } else {
+                        None
+                    };
+                    byte_range(part.unwrap_or(item))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut range = byte_range(key)?;
+            if !parameters
+                && let Some(previous) = std::iter::successors(key.prev_named_sibling(), |node| {
+                    node.prev_named_sibling()
+                })
+                .find(|node| !node.is_extra())
+            {
+                range.start = byte_range(previous)?.end;
+            }
+            facts.rust_lists.push((range, items));
+        }
+        if matches!(
+            K::from_id(id),
+            Some(K::BoundedType | K::DynamicType | K::AbstractType)
+        ) {
+            let mut cursor = syntax_element.walk();
+            let parts = syntax_element
+                .named_children(&mut cursor)
+                .filter(|child| !child.is_extra())
+                .map(byte_range)
+                .collect::<Result<Vec<_>, _>>()?;
+            facts.rust_lists.push((byte_range(syntax_element)?, parts));
+        }
+        Ok(())
+    }
+
     pub(super) fn record<'source>(
         &self,
         visited: Visited<'_, '_>,
@@ -378,6 +442,7 @@ impl Kinds {
             self.record_macro_definition(visited, source, macros)?;
             return self.record_textual_macro_definition(visited, facts);
         }
+        self.record_lists(syntax_element, facts)?;
         self.record_reference(visited, facts)?;
         if self.block_type_items.contains(&id) {
             self.record_block_type(visited, facts)?;
@@ -426,12 +491,11 @@ impl Kinds {
         } else if self.assignment.contains(&id) {
             self.record_mutation(syntax_element, facts)?;
             self.record_operation(syntax_element, source, facts)?;
-        } else if self.values.operations[..2].contains(&id) {
+        } else if self.values.operations[..2].contains(&id) || id == K::IndexExpression.id() {
             self.record_operation(syntax_element, source, facts)?;
         } else if id == self.edge_macro {
-            facts.unsupported_bindings.push(byte_range(syntax_element)?);
             self.record_macro_binding(visited, source, macros, facts)?;
-            self.record_macro_invocation(visited, source, facts)?;
+            self.record_macro_invocation(visited, source, facts, budget, macros)?;
         } else if id == self.local_type_items[2]
             && syntax_element.child_by_field_id(self.body).is_none()
         {
@@ -495,7 +559,49 @@ impl Kinds {
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let element = visited.syntax_element();
+        facts.unread_places.push(byte_range(element)?);
         let mut ancestor = visited.parent();
+        if ancestor.is_none()
+            || (element.is_error()
+                && ancestor.is_some_and(|parent| {
+                    parent.parent().is_none()
+                        && element.end_byte() == parent.syntax_element().end_byte()
+                }))
+        {
+            let start = if ancestor.is_none() {
+                crate::parse_errors::rust_prefix(element)
+            } else {
+                element.start_byte()
+            };
+            let mut cursor = element.walk();
+            let mut header = element
+                .children(&mut cursor)
+                .filter(|node| node.start_byte() >= start && !node.is_extra())
+                .skip_while(|node| node.kind_id() == self.visibility_modifier);
+            if header
+                .next()
+                .is_some_and(|token| RustKeyword::Fn.matches(token.kind()))
+                && let Some(name) = header
+                    .next()
+                    .filter(|node| node.kind_id() == self.identifier)
+                && header.any(|node| node.kind() == "{")
+                && let Some(name) = source.get(name.byte_range())
+            {
+                let mut place = byte_range(element)?;
+                if !identifiers(&source[..start]).any(|range| &source[range] == name) {
+                    place.start = u64::try_from(start).unwrap_or(place.start);
+                } else if let Some(parent) = ancestor {
+                    place = byte_range(parent.syntax_element())?;
+                }
+                facts.unsupported_bindings.push(place);
+                unread.push(place);
+                return Ok(());
+            }
+            if ancestor.is_none() {
+                facts.unsupported_bindings.push(byte_range(element)?);
+                return Ok(());
+            }
+        }
         let mut scope = None;
         while let Some(current) = ancestor {
             let element = current.syntax_element();
@@ -558,6 +664,10 @@ impl Kinds {
     /// initializer starts in one: the parser read something else there.
     pub(super) fn close_unread(mut unread: Vec<ByteRange>, facts: &mut StaticFactsParts) {
         facts.rust_branch_values.sort_unstable();
+        facts.rust_lists.sort_unstable();
+        facts
+            .rust_operators
+            .sort_by_key(|op| (op.range.start, std::cmp::Reverse(op.range.end)));
         if unread.is_empty() {
             return;
         }
@@ -587,6 +697,29 @@ impl Kinds {
         }
     }
 
+    fn record_prelude_changes(
+        &self,
+        syntax_element: Node<'_>,
+        attribute: Option<RustAttribute>,
+        source: &str,
+        macros: &mut Macros<'_>,
+    ) {
+        if matches!(
+            attribute,
+            Some(RustAttribute::NoStd | RustAttribute::NoImplicitPrelude)
+        ) || (attribute == Some(RustAttribute::CfgAttr)
+            && [RustAttribute::NoStd, RustAttribute::NoImplicitPrelude]
+                .into_iter()
+                .any(|name| self.contains_attribute(syntax_element, source, name)))
+        {
+            macros.shadow_expressions(
+                syntax_element
+                    .parent()
+                    .is_some_and(|parent| parent.parent().is_none()),
+            );
+        }
+    }
+
     fn record_attribute(
         &self,
         visited: Visited<'_, '_>,
@@ -604,6 +737,7 @@ impl Kinds {
             || (name.is_some_and(|name| RustAttribute::CfgAttr.matches(name))
                 && self.contains_attribute(syntax_element, source, RustAttribute::Cfg));
         let attribute = name.and_then(RustAttribute::parse);
+        self.record_prelude_changes(syntax_element, attribute, source, macros);
         // `cfg_attr(predicate, macro_use)` imports macros whenever the predicate holds.
         let macro_use = attribute == Some(RustAttribute::MacroUse)
             || (attribute == Some(RustAttribute::CfgAttr)
@@ -648,12 +782,16 @@ impl Kinds {
                     .is_some_and(|name| self.standard_root(name, source));
             if extern_crate && item.parent().is_some_and(|scope| scope.parent().is_none()) {
                 macros.shadow_crate();
-            } else if extern_crate
-                || (attribute == Some(RustAttribute::MacroUse)
-                    && K::from_id(item.kind_id()) == Some(K::ModItem)
-                    && item.child_by_field_id(self.body).is_none())
-            {
+            } else if extern_crate {
                 macros.shadow_all();
+            } else if macro_use && K::from_id(item.kind_id()) == Some(K::ModItem) {
+                if item.child_by_field_id(self.body).is_none()
+                    && attribute == Some(RustAttribute::MacroUse)
+                {
+                    macros.shadow_all();
+                } else if attribute != Some(RustAttribute::MacroUse) {
+                    macros.shadow_expressions(false);
+                }
             }
             if conditional_attribute {
                 facts.conditional_items.push(super::StaticConditionalItem {
@@ -668,7 +806,19 @@ impl Kinds {
                 let mut prelude = RustPreludeMacros::NONE;
                 let expands =
                     !tool && attributes::expands(attribute, arguments, source, 0, &mut prelude);
-                self.record_macro_attribute_barrier(visited, item, expands, prelude, facts)?;
+                let imported = if attribute == Some(RustAttribute::MacroUse)
+                    && arguments.is_none()
+                    && K::from_id(item.kind_id()) == Some(K::ModItem)
+                {
+                    item.child_by_field_id(self.name)
+                        .map(byte_range)
+                        .transpose()?
+                } else {
+                    None
+                };
+                self.record_macro_attribute_barrier(
+                    visited, item, imported, expands, prelude, facts,
+                )?;
             }
         }
         Ok(())
@@ -727,6 +877,11 @@ impl Kinds {
                 .named_children(&mut cursor)
                 .filter(|argument| !argument.is_extra())
                 .collect::<Vec<_>>();
+            let ranges = arguments
+                .iter()
+                .map(|argument| byte_range(*argument))
+                .collect::<Result<Vec<_>, _>>()?;
+            facts.rust_lists.push((byte_range(syntax_element)?, ranges));
             if arguments
                 .iter()
                 .any(|argument| argument.kind_id() == self.functions[2])
@@ -778,6 +933,9 @@ impl Kinds {
             self.field_expression,
             self.call,
             self.struct_expression,
+            K::IndexExpression.id(),
+            self.values.operations[0],
+            self.values.operations[1],
         ];
         let receiver = self.record_read_value(receiver, &read, facts)?;
         Ok(match receiver {
@@ -814,7 +972,10 @@ impl Kinds {
         let value_type = syntax_element
             .child_by_field_id(self.value_type)
             .or_else(|| self.struct_value(syntax_element))
-            .and_then(|value_type| self.named_type(value_type));
+            .and_then(|ty| {
+                self.named_type(ty)
+                    .or_else(|| K::PrimitiveType.matches(ty.kind()).then_some(ty))
+            });
         let value = syntax_element.child_by_field_id(self.value);
         let mut cursor = syntax_element.walk();
         let mutable = syntax_element
@@ -1224,7 +1385,9 @@ impl Kinds {
         let name = declaration.child_by_field_id(self.name).filter(|name| {
             [self.identifier, self.type_identifier].contains(&name.kind_id()) && !name.is_missing()
         });
-        let scope = enclosing(item, &self.scopes).map(Visited::syntax_element);
+        let scope = enclosing(item, &self.scopes)
+            .map(Visited::syntax_element)
+            .or_else(|| recovered_file(item));
         if let Some((name, scope)) = name.zip(scope) {
             facts.bindings.push(binding(
                 name,
@@ -1411,4 +1574,10 @@ fn identifiers(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ 
             let start = word.as_ptr() as usize - text.as_ptr() as usize;
             start..start + word.len()
         })
+}
+
+fn recovered_file<'tree>(item: Visited<'_, 'tree>) -> Option<Node<'tree>> {
+    item.parent()
+        .filter(|parent| parent.parent().is_none() && parent.syntax_element().is_error())
+        .map(Visited::syntax_element)
 }

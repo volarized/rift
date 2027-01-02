@@ -3,7 +3,7 @@
 mod attachment;
 mod blanking;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use rift_error::errors;
@@ -17,12 +17,13 @@ use crate::failure::{RiftError, invalid_query};
 use crate::provider::{SOURCE_BYTES_MAX_DEFAULT, SyntaxLimits, SyntaxProvider, SyntaxSource};
 
 mod generics;
+mod item_methods;
 mod keywords;
 pub(crate) mod local_bindings;
 mod outside_body;
 pub use keywords::{
     RustAttribute, RustIteratorMethod, RustKeyword, RustMacroName, RustOperator, RustPointerMethod,
-    RustStandardDerive, RustStandardMacro, RustStdName, RustToolNamespace,
+    RustPrimitive, RustStandardDerive, RustStandardMacro, RustStdName, RustToolNamespace,
 };
 pub(crate) use outside_body::is_same_outside_body;
 
@@ -494,6 +495,8 @@ grammar_kinds! {
     TupleStructPattern(TUPLE_STRUCT_PATTERN) => "tuple_struct_pattern",
     /// Grammar node `tuple_type`.
     TupleType => "tuple_type",
+    /// Grammar node `primitive_type`.
+    PrimitiveType => "primitive_type",
     /// Grammar node `type_identifier`.
     TypeIdentifier(TYPE_IDENTIFIER) => "type_identifier",
     /// Grammar node `type_parameters`.
@@ -938,6 +941,14 @@ impl RustSyntaxProvider {
         let ((syntax_elements, mut symbols, _), capture) =
             extract::extract_held(walk, capture, held)?;
         let mut facts = capture.finish();
+        let _ = item_methods::capture(
+            source,
+            limits,
+            &rules,
+            &syntax_elements,
+            &mut symbols,
+            &mut facts,
+        );
         local_bindings::prepare(
             source.text,
             &syntax_elements,
@@ -948,14 +959,9 @@ impl RustSyntaxProvider {
         let generic_references =
             generics::references(source.text, &syntax_elements, &symbols, &facts);
         facts.set_rust_generic_references(generic_references);
-        // The tree in hand answers both kinds of ranges, so a later read parses no second time.
-        let ranges = parses_as_query(source.text, limits).then(|| {
-            (
-                macro_invocation_ranges(source.text, Some(&tree), usize::MAX),
-                inner_attribute_ranges(source.text, Some(&tree)),
-            )
-        });
-        let document = SyntaxDocument::new_rust(
+        let invocations = macro_invocation_ranges(source.text, Some(&tree), usize::MAX);
+        let attributes = inner_attribute_ranges(source.text, Some(&tree));
+        Ok(SyntaxDocument::new_rust(
             self.language.clone(),
             source,
             limits,
@@ -964,13 +970,9 @@ impl RustSyntaxProvider {
             tree.root_node().has_error(),
         )
         .with_static_facts(Some(facts))
-        .with_invalid_declarations(tree.root_node(), source, limits);
-        Ok(match ranges {
-            Some((invocations, attributes)) => document
-                .with_rust_macro_invocation_ranges(invocations)
-                .with_rust_inner_attribute_ranges(attributes),
-            None => document,
-        })
+        .with_invalid_declarations(tree.root_node(), source, limits)
+        .with_rust_macro_invocation_ranges(invocations)
+        .with_rust_inner_attribute_ranges(attributes))
     }
 }
 
@@ -1030,19 +1032,25 @@ struct RustGrammarRules {
 /// The visibility of every trait the file declares, by name; `None` for a name two traits
 /// share with different visibilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FileTraits(BTreeMap<String, Option<RustVisibility>>);
+pub(crate) struct FileTraits {
+    visibility: BTreeMap<String, Option<RustVisibility>>,
+    /// Implementations sharing a written owner without a nominal declaration
+    /// in this module. Retained walks must see the same collisions.
+    distinct: BTreeSet<usize>,
+}
 
 impl FileTraits {
     /// Whether the impls in the texts `kept` find the same here and in `old`: none of the
     /// texts holds the name of a trait that differs.
     pub(crate) fn agree(&self, old: &Self, kept: [&str; 2]) -> bool {
         let changed = |traits: &Self, others: &Self| {
-            let traits = traits.0.iter();
-            let changed =
-                traits.filter(|(name, visibility)| others.0.get(*name) != Some(*visibility));
+            let traits = traits.visibility.iter();
+            let changed = traits
+                .filter(|(name, visibility)| others.visibility.get(*name) != Some(*visibility));
             changed.map(|(name, _)| name.clone()).collect::<Vec<_>>()
         };
-        extract::unwritten(&[changed(self, old), changed(old, self)].concat(), kept)
+        self.distinct == old.distinct
+            && extract::unwritten(&[changed(self, old), changed(old, self)].concat(), kept)
     }
 }
 
@@ -1059,17 +1067,52 @@ enum VisibilityOwner {
     Unknown,
 }
 
+fn structural_impl(syntax_element: Node<'_>) -> bool {
+    syntax_element.kind_id() == RustGrammarSyntaxKind::ImplItem.id()
+        && syntax_element
+            .child_by_field_name(RustGrammarField::Type.as_str())
+            .is_some_and(|self_type| {
+                !matches!(
+                    RustGrammarSyntaxKind::from_id(implemented_type(self_type).kind_id()),
+                    Some(
+                        RustGrammarSyntaxKind::TypeIdentifier
+                            | RustGrammarSyntaxKind::ScopedTypeIdentifier
+                    )
+                )
+            })
+}
+
 /// The visibility of each trait declared at module scope in the file -
 /// the source root and the bodies of inline `mod` items, never function
 /// bodies - by trait name. Each syntax element is read once, so the work is linear in
 /// the parsed tree.
 fn file_traits(root: Node<'_>, text: &str) -> FileTraits {
+    use RustGrammarSyntaxKind as K;
     let mut traits: BTreeMap<String, Option<RustVisibility>> = BTreeMap::new();
+    let mut distinct = BTreeSet::new();
     let mut pending = vec![root];
     let mut cursor = root.walk();
     while let Some(scope) = pending.pop() {
+        let mut local = BTreeSet::new();
+        let mut blocks = BTreeMap::<String, Vec<usize>>::new();
         for item in scope.named_children(&mut cursor) {
             match RustGrammarSyntaxKind::from_id(item.kind_id()) {
+                Some(K::StructItem | K::EnumItem | K::UnionItem | K::TypeItem) => {
+                    local.extend(declaration_name(item, text));
+                }
+                Some(K::ImplItem)
+                    if item
+                        .child_by_field_name(RustGrammarField::Trait.as_str())
+                        .is_some() =>
+                {
+                    // Methods on an array, tuple or reference share the written
+                    // receiver even when several traits provide them.
+                    if !structural_impl(item)
+                        && let Some(name) = declaration_name(item, text)
+                    {
+                        blocks.entry(name).or_default().push(item.start_byte());
+                    }
+                }
                 Some(RustGrammarSyntaxKind::TraitItem) => {
                     let Some(name) = declaration_name(item, text) else {
                         continue;
@@ -1090,8 +1133,16 @@ fn file_traits(root: Node<'_>, text: &str) -> FileTraits {
                 _ => {}
             }
         }
+        for (name, starts) in blocks {
+            if starts.len() > 1 && !local.contains(&name) {
+                distinct.extend(starts);
+            }
+        }
     }
-    FileTraits(traits)
+    FileTraits {
+        visibility: traits,
+        distinct,
+    }
 }
 
 /// The trait path an impl's `trait` field spells, without generic arguments.
@@ -1106,6 +1157,16 @@ fn implemented_trait_name<'text>(implementation: Node<'_>, text: &'text str) -> 
 }
 
 impl RustGrammarRules {
+    fn item_name(&self, item: Node<'_>, text: &str) -> Option<String> {
+        if item.kind_id() == RustGrammarSyntaxKind::ImplItem.id()
+            && self.traits.distinct.contains(&item.start_byte())
+        {
+            let ty = item.child_by_field_name(RustGrammarField::Type.as_str())?;
+            return implementation_header(item, ty, text);
+        }
+        declaration_name(item, text)
+    }
+
     /// Where the visited declaration's visibility comes from: a trait item
     /// takes its trait's, an item of a trait impl takes the visibility of the
     /// trait the file declares under that name, and a variant and its fields
@@ -1144,7 +1205,7 @@ impl RustGrammarRules {
                     return VisibilityOwner::Own;
                 }
                 implemented_trait_name(implementation, text)
-                    .and_then(|name| self.traits.0.get(name).cloned().flatten())
+                    .and_then(|name| self.traits.visibility.get(name).cloned().flatten())
                     .map_or(VisibilityOwner::Unknown, VisibilityOwner::Inherited)
             }
             (
@@ -1219,7 +1280,7 @@ impl GrammarRules for RustGrammarRules {
         ) {
             local_bindings::generic_name(visited, text).map(str::to_owned)
         } else {
-            declaration_name(syntax_element, text).or_else(|| {
+            self.item_name(syntax_element, text).or_else(|| {
                 if kind != RustSymbolKind::Closure {
                     return None;
                 }
@@ -1263,18 +1324,7 @@ impl GrammarRules for RustGrammarRules {
     }
 
     fn rust_structural_impl(&self, syntax_element: Node<'_>) -> bool {
-        syntax_element.kind_id() == RustGrammarSyntaxKind::ImplItem.id()
-            && syntax_element
-                .child_by_field_name(RustGrammarField::Type.as_str())
-                .is_some_and(|self_type| {
-                    !matches!(
-                        RustGrammarSyntaxKind::from_id(implemented_type(self_type).kind_id()),
-                        Some(
-                            RustGrammarSyntaxKind::TypeIdentifier
-                                | RustGrammarSyntaxKind::ScopedTypeIdentifier
-                        )
-                    )
-                })
+        structural_impl(syntax_element)
     }
 
     fn container_name(&self, syntax_element: Node<'_>, text: &str) -> Option<String> {
@@ -1292,10 +1342,31 @@ impl GrammarRules for RustGrammarRules {
                 let name = syntax_element.child_by_field_name(RustGrammarField::Name.as_str())?;
                 text.get(name.byte_range()).map(Into::into)
             }
-            RustGrammarSyntaxKind::LetDeclaration => declaration_name(syntax_element, text),
-            RustGrammarSyntaxKind::ImplItem => {
-                let item = syntax_element.child_by_field_name(RustGrammarField::Type.as_str())?;
-                implemented_type_name(item, text)
+            RustGrammarSyntaxKind::Block => {
+                // Initializer blocks have their own item scope. In particular two
+                // anonymous constants in one module do not share their local types.
+                let mut ancestor = syntax_element.parent();
+                while let Some(node) = ancestor {
+                    match RustGrammarSyntaxKind::from_id(node.kind_id()) {
+                        Some(
+                            RustGrammarSyntaxKind::ConstItem
+                            | RustGrammarSyntaxKind::StaticItem
+                            | RustGrammarSyntaxKind::EnumVariant
+                            | RustGrammarSyntaxKind::ArrayType
+                            | RustGrammarSyntaxKind::ConstBlock,
+                        ) => return Some(format!("@block{}", syntax_element.start_byte())),
+                        Some(
+                            RustGrammarSyntaxKind::FunctionItem
+                            | RustGrammarSyntaxKind::ModItem
+                            | RustGrammarSyntaxKind::ImplItem,
+                        ) => break,
+                        _ => ancestor = node.parent(),
+                    }
+                }
+                None
+            }
+            RustGrammarSyntaxKind::LetDeclaration | RustGrammarSyntaxKind::ImplItem => {
+                self.item_name(syntax_element, text)
             }
             _ => None,
         }
@@ -1380,20 +1451,15 @@ pub(crate) fn parse_tree(
 ) -> Option<tree_sitter::Tree> {
     let prepared = blanking::blank_unknown_keywords(text);
     let tree = crate::held_tree::parse(parser, prepared.as_ref(), limits, held.as_deref_mut())?;
-    let repaired = blanking::blank_empty_trait_bounds(prepared.as_ref(), tree.root_node(), limits);
-    // The walk reads the authored text, and the repaired tree when there is one.
-    if (matches!(prepared, std::borrow::Cow::Owned(_)) || repaired.is_some())
+    if matches!(prepared, std::borrow::Cow::Owned(_))
         && let Some(held) = held
     {
         held.leave_walk();
     }
-    let Some(repaired) = repaired else {
-        return Some(tree);
-    };
-    crate::held_tree::parse(parser, &repaired, limits, None).or(Some(tree))
+    Some(tree)
 }
 
-fn rust_parser() -> Result<Parser, RiftError> {
+pub(crate) fn rust_parser() -> Result<Parser, RiftError> {
     let language = rust_grammar();
     let mut parser = Parser::new();
     parser.set_language(&language).map_err(|_| {
@@ -1485,22 +1551,11 @@ pub(crate) fn inner_attribute_ranges(
         .collect()
 }
 
-/// Whether the tree parsed from `source` under `limits` is the tree [`RustQuery::captures`]
-/// parses under the default bounds.
-///
-/// Only the empty trait bound repair reads the bounds, and it runs only on a source that
-/// names `where`.
-fn parses_as_query(source: &str, limits: SyntaxLimits) -> bool {
-    limits.syntax_elements_max() == SyntaxLimits::DEFAULT.syntax_elements_max()
-        || !source.contains(RustKeyword::Where.as_str())
-}
-
 fn declaration_name(syntax_element: Node<'_>, text: &str) -> Option<String> {
     if syntax_element.kind_id() == RustGrammarSyntaxKind::ImplItem.id() {
-        return implemented_type_name(
-            syntax_element.child_by_field_name(RustGrammarField::Type.as_str())?,
-            text,
-        );
+        let ty = syntax_element.child_by_field_name(RustGrammarField::Type.as_str())?;
+        return bounded_implementation(syntax_element, ty, text)
+            .or_else(|| implemented_type_name(ty, text));
     }
     if syntax_element.kind_id() == RustGrammarSyntaxKind::LetDeclaration.id() {
         let value = syntax_element.child_by_field_name(RustGrammarField::Value.as_str())?;
@@ -1525,6 +1580,70 @@ fn declaration_name(syntax_element: Node<'_>, text: &str) -> Option<String> {
                 .map(implemented_type)
         })?;
     text.get(name.byte_range()).map(Into::into)
+}
+
+/// A bounded blanket implementation has no nominal declaration to share.
+/// Keep the parameters and where clause with the trait so two blocks for
+/// the same parameter have separate member names in one module.
+fn bounded_implementation(item: Node<'_>, ty: Node<'_>, text: &str) -> Option<String> {
+    use RustGrammarSyntaxKind as K;
+    if ty.kind_id() != K::TypeIdentifier.id() {
+        return None;
+    }
+    let name = text.get(ty.byte_range())?;
+    let parameters = item.child_by_field_name("type_parameters")?;
+    let parameter = parameters
+        .named_children(&mut parameters.walk())
+        .find(|parameter| {
+            parameter.kind_id() == K::TypeParameter.id()
+                && parameter
+                    .child_by_field_name(RustGrammarField::Name.as_str())
+                    .and_then(|node| text.get(node.byte_range()))
+                    == Some(name)
+        })?;
+    if parameter.child_by_field_name("bounds").is_none()
+        && !item
+            .named_children(&mut item.walk())
+            .any(|child| child.kind_id() == K::WhereClause.id())
+    {
+        return None;
+    }
+    implementation_header(item, ty, text)
+}
+
+/// Keep token spellings (including literal contents), dropping comments and
+/// spacing between tokens. Use the same name for the item and its container.
+fn implementation_header(item: Node<'_>, ty: Node<'_>, text: &str) -> Option<String> {
+    let parameters = item.child_by_field_name("type_parameters");
+    let implemented = item.child_by_field_name(RustGrammarField::Trait.as_str())?;
+    let clause = item
+        .named_children(&mut item.walk())
+        .find(|child| child.kind_id() == RustGrammarSyntaxKind::WhereClause.id());
+    let mut owner = String::from(RustKeyword::Impl.as_str());
+    for part in [parameters, Some(implemented), Some(ty), clause]
+        .into_iter()
+        .flatten()
+    {
+        if part == ty {
+            owner.push_str(" for ");
+        } else if Some(part) != parameters {
+            owner.push(' ');
+        }
+        let mut pending = vec![part];
+        while let Some(node) = pending.pop() {
+            if node.is_extra() {
+                continue;
+            }
+            if node.child_count() == 0 {
+                owner.push_str(text.get(node.byte_range())?);
+            } else {
+                let start = pending.len();
+                pending.extend(node.children(&mut node.walk()));
+                pending[start..].reverse();
+            }
+        }
+    }
+    Some(owner)
 }
 
 /// The type an `impl` block implements, without the generic arguments the
@@ -1838,21 +1957,23 @@ pub(crate) fn literal_function(
         name: name.clone(),
         qualified_name: name,
         container: None,
-        kind: declaration.kind,
-        syntax_element_kind: None,
-        kinds: declaration.kinds,
-        visibility: declaration.visibility,
         range: item_range,
         item_range,
         name_range: None,
         body_range: Some(body_range),
-        signatures: std::sync::Arc::from([signatures]),
-        documentation: std::sync::Arc::from([]),
-        documentation_ranges: Vec::new(),
-        module_path: None,
-        python_overload: None,
-        rust_structural_impl: false,
-        ecmascript_implicit_export: false,
+        attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+            kind: declaration.kind,
+            syntax_element_kind: None,
+            kinds: declaration.kinds,
+            visibility: declaration.visibility,
+            signatures: std::sync::Arc::from([signatures]),
+            documentation: std::sync::Arc::from([]),
+            documentation_ranges: Vec::new(),
+            module_path: None,
+            python_overload: None,
+            rust_structural_impl: false,
+            ecmascript_implicit_export: false,
+        }),
     })
 }
 

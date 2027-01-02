@@ -81,11 +81,20 @@ fn register_roots(
     Ok(())
 }
 
-/// Returns false when an optional directory is gone at registration.
+/// A closed child has no readable entries. Its parent reports when it opens.
+/// A watch failure on a readable directory must still stop registration.
 fn register(path: &Path, required: bool, add: impl FnOnce(&Path) -> Result<()>) -> Result<bool> {
     match add(path) {
         Ok(()) => Ok(true),
         Err(error) if !required && path_missing(path, &error) => Ok(false),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Err(error)
+            if !required
+                && matches!(&error.kind, notify::ErrorKind::Io(io) if io.kind() == ErrorKind::PermissionDenied)
+                && rift_index::closed_folder(path) =>
+        {
+            Ok(false)
+        }
         Err(error) => Err(error),
     }
 }
@@ -151,9 +160,11 @@ fn register_tree(
             Err(error) if is_link_loop(&error) => {}
             Err(error)
                 if (!required || error.depth() != 0)
-                    && error
-                        .io_error()
-                        .is_some_and(|error| error.kind() == ErrorKind::NotFound) => {}
+                    && error.io_error().is_some_and(|io| {
+                        io.kind() == ErrorKind::NotFound
+                            || io.kind() == ErrorKind::PermissionDenied
+                                && error.path().is_some_and(rift_index::closed_folder)
+                    }) => {}
             Err(error) => {
                 let path = error.path().unwrap_or(root).to_path_buf();
                 let message = error.to_string();

@@ -6,7 +6,7 @@ use tree_sitter::Node;
 use super::super::{StaticRustOperand, StaticRustOperator};
 use super::{Kinds, StaticFactsParts};
 use crate::extract::byte_range;
-use crate::{ByteRange, RustOperator};
+use crate::{ByteRange, RustGrammarSyntaxKind as K, RustOperator};
 
 /// What evaluating an expression gives.
 enum Outcome<'tree> {
@@ -26,7 +26,7 @@ impl Kinds {
         self.record_read_value(value, &self.initializers(), facts)
     }
 
-    const fn initializers(&self) -> [u16; 7] {
+    fn initializers(&self) -> [u16; 10] {
         [
             self.call,
             self.identifier,
@@ -35,6 +35,9 @@ impl Kinds {
             self.type_identifier,
             self.field_expression,
             self.struct_expression,
+            K::IndexExpression.id(),
+            self.values.operations[0],
+            self.values.operations[1],
         ]
     }
 
@@ -73,7 +76,7 @@ impl Kinds {
     }
 
     /// Records an operator that a type can implement, with the expressions its operands have
-    /// their values from. No project type implements one for a literal on the left.
+    /// their values from. An explicit literal suffix can determine the left type.
     pub(super) fn record_operation(
         &self,
         element: Node<'_>,
@@ -84,7 +87,15 @@ impl Kinds {
             return Ok(());
         }
         let is_in_front = element.kind_id() == self.values.operations[0];
-        let (token, left) = if is_in_front {
+        let indexed = element.kind_id() == K::IndexExpression.id();
+        let mut cursor = element.walk();
+        let mut children = element
+            .children(&mut cursor)
+            .filter(|child| !child.is_extra());
+        let (token, left) = if indexed {
+            let left = children.next();
+            (children.next(), left)
+        } else if is_in_front {
             (element.child(0), only_child(element))
         } else {
             let [token, left] =
@@ -98,27 +109,39 @@ impl Kinds {
             return Ok(());
         };
         let has_method = if is_in_front {
-            RustOperator::in_front(written).is_some_and(|operator| operator != RustOperator::Deref)
+            RustOperator::in_front(written).is_some()
         } else {
             RustOperator::between(written).is_some()
         };
         if !has_method {
             return Ok(());
         }
-        let Some(left) = self.operand(left, source)? else {
+        let Some(left) = (if self.values.literals.contains(&left.kind_id()) {
+            Some(byte_range(left)?)
+        } else {
+            self.record_read_value(left, &self.initializers(), facts)?
+        }) else {
             return Ok(());
         };
-        let right = match element.child_by_field_id(self.right) {
+        let argument = if indexed {
+            children.next()
+        } else {
+            element.child_by_field_id(self.right)
+        };
+        let right = match argument {
             None => StaticRustOperand::Absent,
             Some(right) if self.values.literals.contains(&right.kind_id()) => {
                 StaticRustOperand::Literal
             }
-            Some(right) => match self.operand(right, source)? {
+            Some(right) => match self.record_read_value(right, &self.initializers(), facts)? {
                 Some(value) => StaticRustOperand::Value { value },
                 None => StaticRustOperand::Unread,
             },
         };
         facts.rust_operators.push(StaticRustOperator {
+            range: byte_range(element)?,
+            argument: argument.map(byte_range).transpose()?,
+            mutable: self.mutable_place(element),
             token: byte_range(token)?,
             left,
             right,
@@ -126,24 +149,30 @@ impl Kinds {
         Ok(())
     }
 
-    /// The expression an operand has its value from, with the `*` in front of it.
-    fn operand(&self, element: Node<'_>, source: &str) -> Result<Option<ByteRange>, RiftError> {
-        let Some(Outcome::Value(value)) = self.outcome(element) else {
-            return Ok(None);
-        };
-        let is_dereferenced = value.kind_id() == self.values.operations[0]
-            && value
-                .child(0)
-                .and_then(|token| source.get(token.byte_range()))
-                .is_some_and(|token| RustOperator::in_front(token) == Some(RustOperator::Deref));
-        let read = if is_dereferenced {
-            only_child(value)
-        } else {
-            Some(value)
-        };
-        read.is_some_and(|read| self.is_read(read, &self.initializers()))
-            .then(|| byte_range(value))
-            .transpose()
+    fn mutable_place(&self, mut place: Node<'_>) -> bool {
+        while let Some(parent) = place.parent() {
+            if self.assignment.contains(&parent.kind_id()) {
+                return parent.child_by_field_id(self.left) == Some(place);
+            }
+            if parent.kind_id() == K::ReferenceExpression.id() {
+                let mut cursor = parent.walk();
+                return parent
+                    .named_children(&mut cursor)
+                    .any(|child| child.kind_id() == self.mutable_specifier);
+            }
+            if ![
+                self.field_expression,
+                self.values.parenthesized,
+                K::IndexExpression.id(),
+            ]
+            .contains(&parent.kind_id())
+                || parent.named_child(0) != Some(place)
+            {
+                break;
+            }
+            place = parent;
+        }
+        false
     }
 
     fn has_branches(&self, element: Node<'_>) -> bool {

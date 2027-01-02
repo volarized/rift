@@ -233,7 +233,13 @@ impl Sources {
                     .clone();
                 parsed.insert(
                     path.clone(),
-                    IndexedFile::new(path.clone(), Arc::clone(source), file_key, false, document),
+                    IndexedFile::new_with_shared_syntax(
+                        path.clone(),
+                        Arc::clone(source),
+                        file_key,
+                        false,
+                        document.into_package_facts(),
+                    ),
                 );
             }
             let documents = parsed.values().collect::<Vec<_>>();
@@ -527,10 +533,9 @@ fn target_language(owner: &SymbolNamespace, extension: &str) -> Result<ShippedLa
         {
             Ok(ShippedLanguage::JavaScript)
         }
-        (SymbolNamespace::Runtime { runtime }, "ts" | "mts" | "cts") if runtime == "node" => {
-            Ok(ShippedLanguage::TypeScript)
-        }
-        (SymbolNamespace::Runtime { runtime }, "js" | "mjs" | "cjs") if runtime == "node" => {
+        (SymbolNamespace::Runtime { runtime }, "ts" | "mts" | "cts" | "js" | "mjs" | "cjs")
+            if runtime == "node" =>
+        {
             Ok(ShippedLanguage::JavaScript)
         }
         _ => Err(coverage_failure()),
@@ -544,7 +549,7 @@ mod tests {
     use super::super::CapturedAnalysis;
     use super::*;
 
-    const SOURCE: &str = "pub mod sys { #[cfg(unix)] pub fn native() {} #[cfg(windows)] pub fn other() {} }\n#[cfg(unix)] pub fn run() { sys::native() }\n#[cfg(windows)] pub fn call() { sys::other() }\n";
+    const SOURCE: &str = "pub mod sys { #[cfg(unix)] pub fn native() {} #[cfg(windows)] pub fn other() {} }\n#[cfg(unix)] pub fn run() { sys::native() }\n#[cfg(windows)] pub fn call() { sys::other() }\npub fn outside() { sys::native(); sys::other(); }\n";
 
     /// Installed sources of a package or runtime with [`SOURCE`].
     fn installed(
@@ -588,21 +593,25 @@ mod tests {
         PackageAnalyzer::analyze(input, 1).expect("installed analysis")
     }
 
-    /// Whether installed sources of a package or runtime store each of the two calls.
+    /// Guarded calls bind to their own target. An unguarded caller sees the host's target.
     fn calls(
         owner: SymbolNamespace,
         location: SourceLocation,
         target: Option<RustTarget>,
     ) -> [bool; 2] {
         let analysis = analyzed(&installed(owner, location, target));
-        ["native", "other"].map(|callee| {
+        let calls = |caller: &str, callee: &str| {
             analysis.publication().edges.iter().any(|edge| {
-                edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls)
+                edge.from.as_str().ends_with(caller)
+                    && edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls)
                     && SymbolAddress::parse(edge.to.as_str()).is_ok_and(|identity| {
                         identity.path().declarations().last().map(String::as_str) == Some(callee)
                     })
             })
-        })
+        };
+        assert!(calls("#run", "native") && !calls("#run", "other"));
+        assert!(calls("#call", "other") && !calls("#call", "native"));
+        ["native", "other"].map(|callee| calls("#outside", callee))
     }
 
     fn package() -> rift_protocol::read::PackageIdentity {
@@ -633,6 +642,34 @@ mod tests {
         assert!(!absent.is_over);
         absent.note("b");
         assert!(absent.is_over && absent.paths.is_empty());
+    }
+
+    #[test]
+    fn one_installed_symbol_keeps_declarations_across_units() {
+        let location = SourceLocation::Dependency { package: package() };
+        let mut sources = installed(
+            package().namespace().expect("owner"),
+            location,
+            RustTarget::host(),
+        );
+        let root = ProjectPath::new("src/lib.rs").expect("root");
+        sources.files.insert(
+            root.clone(),
+            Arc::new("pub struct Version; mod extra;".to_owned()),
+        );
+        sources.files.insert(
+            ProjectPath::new("src/extra.rs").expect("module"),
+            Arc::new("use crate::Version; impl Version { pub fn major(&self) {} }".to_owned()),
+        );
+        let analysis = analyzed(&sources);
+        let held = CapturedAnalysis::of(sources, None, analysis, &root).expect("capture");
+        let units = held
+            .declarations
+            .iter()
+            .filter(|item| item.symbol.as_str().ends_with("#Version"))
+            .map(|item| &item.unit)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(units.len(), 2);
     }
 
     #[test]
@@ -712,5 +749,59 @@ mod tests {
                 [cfg!(unix), cfg!(windows)]
             );
         }
+    }
+
+    #[test]
+    fn installed_rust_exports_are_kept_only_after_they_fit() {
+        use super::super::{KeptAnalyses, SourcePackage, SourceSet};
+        let set = SourceSet {
+            package: SourcePackage::Installed(package()),
+            path: ProjectPath::new("src/lib.rs").expect("root"),
+            document: None,
+        };
+        let capture = |bytes| {
+            let location = SourceLocation::Dependency { package: package() };
+            let mut sources = installed(
+                package().namespace().expect("owner"),
+                location,
+                RustTarget::host(),
+            );
+            sources.files.insert(
+                set.path.clone(),
+                Arc::new(
+                    "pub mod inner { pub struct Thing; } pub use crate::inner::Thing as Public;"
+                        .to_owned(),
+                ),
+            );
+            let analysis =
+                rift_analysis::ResolutionBudget::new(bytes, || false).enter(|| analyzed(&sources));
+            let stats = Arc::new(InstalledRecords {
+                embedded: None,
+                files: Vec::new(),
+                absent: Vec::new(),
+                roots: CalleeRoots::default(),
+            });
+            Arc::new(
+                CapturedAnalysis::of(sources, Some(stats), analysis, &set.path).expect("capture"),
+            )
+        };
+        let kept = KeptAnalyses::default();
+        let short = capture(1);
+        assert!(short.aliases.is_empty());
+        kept.keep(&set, &short);
+        assert!(kept.lock().get(&set).is_none());
+        let complete = capture(1 << 20);
+        assert!(
+            complete
+                .aliases
+                .values()
+                .flat_map(|names| names.iter())
+                .any(|name| name.as_str().ends_with("#Public"))
+        );
+        kept.keep(&set, &complete);
+        assert!(Arc::ptr_eq(
+            kept.lock().get(&set).expect("complete"),
+            &complete
+        ));
     }
 }

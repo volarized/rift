@@ -43,12 +43,12 @@ use rift_protocol::read::{
     EdgeKind, ExactKind, Language, ProjectPath, SourceAddress, SourceLocationKind, Symbol,
     SymbolKind, SymbolOrigin, TextRange,
 };
+use rift_syntax::RustKeyword;
 use rift_syntax::{
     ByteRange, DocumentPlacement, EcmaScriptKeyword, EcmaScriptNodeKind, EcmaScriptSymbolKind,
     EcmaScriptSyntheticKind, EcmaScriptWellKnownName, ShippedLanguage, StaticBinding,
     StaticBindingKind, SyntaxFacts, SyntaxSymbol,
 };
-use rift_syntax::{RustGrammarSyntaxKind, RustKeyword};
 
 use rift_ranking::split_identifier_words;
 
@@ -99,7 +99,7 @@ pub struct AnalyzedFile {
     withdrawn_ambient_roots: BTreeSet<String>,
     /// Whether a consumer can import the file's own module.
     reached: bool,
-    item_kinds: BTreeMap<(u64, u64), &'static str>,
+    published: Vec<bool>,
     role: ModuleRole,
 }
 
@@ -162,22 +162,19 @@ impl AnalyzedFile {
             self.file.get_size(),
             self.placed_syntax.get_heap_size(),
             module_source.map_or(0, GetSize::get_size),
-            rift_protocol::btree_material_bytes::<(u64, u64), &str>(self.item_kinds.len()),
+            self.published.capacity(),
         ];
         let all = placements.chain(names).chain(others);
         all.fold(0, usize::saturating_add)
     }
 
-    /// The grammar kind of the item syntax element of the declaration bound at `range`; absent when
-    /// the syntax provider names none.
-    fn item_kind(&self, range: rift_core::SourceRange, qualified_name: &str) -> Option<String> {
-        if rift_syntax::RustSourceModule::parse(qualified_name).is_some()
-            && self.file.syntax().shipped_language() == Some(ShippedLanguage::Rust)
-        {
-            return Some(RustGrammarSyntaxKind::SourceFile.as_str().to_owned());
-        }
-        let key = (range.start(), range.end());
-        self.item_kinds.get(&key).map(|kind| (*kind).to_owned())
+    /// Physical declarations in the order used by package syntax holders.
+    pub fn declaration_symbols(&self) -> impl Iterator<Item = &rift_syntax::SyntaxSymbol> {
+        self.placed_syntax().symbols().iter().chain(
+            self.rust_module_source
+                .iter()
+                .flat_map(|facts| facts.symbols()),
+        )
     }
 
     /// The unit, origin, and identity path the file's declarations carry.
@@ -272,6 +269,23 @@ impl PackageAnalysis {
         &self.files
     }
 
+    /// Returns each file and its syntax places in element order. Declaration
+    /// holders index [`AnalyzedFile::declaration_symbols`]. Unpublished items
+    /// remain part of the enclosing declaration or unit.
+    pub fn declaration_places(
+        &self,
+    ) -> impl Iterator<Item = (&AnalyzedFile, Vec<rift_syntax::SyntaxPlace>)> {
+        self.files.iter().map(|file| {
+            let places = file
+                .file
+                .syntax()
+                .placed_element_places(file.declaration_symbols(), |index, _| {
+                    file.published[index]
+                });
+            (file, places)
+        })
+    }
+
     /// Takes the run apart for a consumer that keeps every part.
     #[must_use]
     pub fn into_parts(
@@ -310,19 +324,6 @@ fn analyzed_file(
         input.language(),
         input.limits().syntax(),
     );
-    let candidate = supplied(&source).filter(|facts| source.accepts(facts));
-    let accepted = candidate.is_some();
-    let syntax = match candidate {
-        Some(syntax) => syntax,
-        None => source.parse()?,
-    };
-    work.provider_calls = work
-        .provider_calls
-        .checked_add(source.provider_calls())
-        .expect("package syntax provider call count must fit u64");
-    if accepted && source.provider_calls() == 0 && context.for_path(file.path()).is_none() {
-        work.reused_files += 1;
-    }
     let facts = if context.for_path(file.path()).is_some() {
         let document = source.parse_document()?;
         let (document, found, calls) = context.apply_for_publication(
@@ -334,12 +335,25 @@ fn analyzed_file(
             input.limits().syntax(),
             document,
         )?;
-        work.provider_calls += 1 + calls;
+        work.provider_calls += calls;
         warnings.extend(found);
-        document.shared_facts()
+        document.into_package_facts()
     } else {
+        let syntax = match supplied(&source).filter(|facts| source.accepts(facts)) {
+            Some(syntax) => {
+                if source.provider_calls() == 0 {
+                    work.reused_files += 1;
+                }
+                syntax
+            }
+            None => source.parse()?,
+        };
         std::sync::Arc::clone(syntax.facts())
     };
+    work.provider_calls = work
+        .provider_calls
+        .checked_add(source.provider_calls())
+        .expect("package syntax provider call count must fit u64");
     let parsed = IndexedFile::new_with_shared_syntax(
         file.path().clone(),
         file.text().to_owned().into(),
@@ -355,7 +369,6 @@ fn analyzed_file(
         parsed.source(),
         parsed.syntax(),
     );
-    let item_kinds = item_kinds(parsed.syntax().symbols());
     Ok(AnalyzedFile {
         file: parsed,
         placed_syntax: None,
@@ -365,22 +378,9 @@ fn analyzed_file(
         public_names,
         withdrawn_ambient_roots: BTreeSet::new(),
         reached: true,
-        item_kinds,
+        published: Vec::new(),
         role: ModuleRole::Unpaired,
     })
-}
-
-/// The grammar kind of each declaration's item syntax element, keyed by the item range a declaration
-/// binding spans. One pass over the file's declarations, so a binding's lookup is
-/// logarithmic.
-fn item_kinds(symbols: &[rift_syntax::SyntaxSymbol]) -> BTreeMap<(u64, u64), &'static str> {
-    symbols
-        .iter()
-        .filter_map(|symbol| {
-            let kind = symbol.syntax_element_kind?;
-            Some(((symbol.item_range.start, symbol.item_range.end), kind))
-        })
-        .collect()
 }
 
 /// The exported targets outside this package, keyed by their provider symbol identity.
@@ -476,7 +476,7 @@ impl PackageAnalyzer {
             &sources,
             input.frameworks(),
             input.limits().syntax(),
-            &|| false,
+            &|| input.cancelled(),
         )?;
         let mut warnings = context.warnings().to_vec();
         let mut syntax_work = crate::PackageSyntaxWork {
@@ -496,11 +496,17 @@ impl PackageAnalyzer {
         }
         analyzed.sort_by(|left, right| left.file.path().cmp(right.file.path()));
         let namespace = place_namespace(&input, &mut analyzed)?;
+        if input.cancelled() {
+            return errors::index::workspace_cancelled().fail();
+        }
         join::join_modules(&mut analyzed);
         let mut semantics = assemble_package_graph(&input, &analyzed, &namespace, revision)?;
+        if namespace.limited_exports {
+            semantics.note_limited_exports();
+        }
         let (mut publication, notebook_cells) = publish(
             &input,
-            &analyzed,
+            &mut analyzed,
             &mut semantics,
             namespace.unresolved_exports,
         )?;
@@ -508,6 +514,9 @@ impl PackageAnalyzer {
         publication
             .edges
             .sort_by(rift_protocol::index::StoredEdge::stored_order);
+        if input.cancelled() {
+            return errors::index::workspace_cancelled().fail();
+        }
         Ok(PackageAnalysis {
             publication,
             files: analyzed,
@@ -649,12 +658,8 @@ fn primary_retained_source_max(file: &AnalyzedFile, record_limit: u32) -> u64 {
 
 use crate::static_resolution::edge_kind;
 
-fn place_namespace(
-    input: &ExactPackageInput<'_>,
-    analyzed: &mut [AnalyzedFile],
-) -> Result<module::PreparedModule, RiftError> {
-    let package = input.namespace();
-    let selected = analyzed
+fn selected_files(analyzed: &[AnalyzedFile]) -> Vec<module::SelectedFile<'_>> {
+    analyzed
         .iter()
         .map(|held| module::SelectedFile {
             path: held.file.path(),
@@ -662,8 +667,17 @@ fn place_namespace(
             syntax: held.file.syntax(),
             identity: held.file.file_key().clone(),
         })
-        .collect::<Vec<_>>();
-    let mut namespace = module::prepare(input, &selected);
+        .collect::<Vec<_>>()
+}
+
+fn place_namespace(
+    input: &ExactPackageInput<'_>,
+    analyzed: &mut [AnalyzedFile],
+) -> Result<module::PreparedModule, RiftError> {
+    let package = input.namespace();
+    let selected = selected_files(analyzed);
+    let mut namespace =
+        crate::ResolutionBudget::current().checked(|| module::prepare(input, &selected))?;
     let placements = analyzed
         .iter()
         .map(|held| &held.placement)
@@ -700,9 +714,7 @@ fn place_namespace(
         public_names.retain(|name| !held.is_withdrawn_ambient_name(name));
         held.public_names = public_names;
         let mut assigned = namespace.anchors.remove(held.file.path().as_str());
-        if let Some((path, root)) = namespace.rust_package_root.as_ref()
-            && path == held.file.path().as_str()
-        {
+        if let Some(root) = namespace.rust_package_roots.get(path.as_str()) {
             std::sync::Arc::make_mut(assigned.get_or_insert_with(Default::default))
                 .insert(".".to_owned(), root.clone());
             place_rust_library_root(held, root);
@@ -713,7 +725,6 @@ fn place_namespace(
             place_rust_module_source(held, module);
         }
         if let Some(methods) = namespace.rust_macro_items.remove(path.as_str()) {
-            held.item_kinds.extend(item_kinds(&methods));
             let facts = held
                 .placed_syntax
                 .take()
@@ -732,6 +743,12 @@ fn place_namespace(
             .clone()
             .with_shared_identity_anchors(assigned, None)
             .with_module(namespace.rust_modules.remove(held.file.path().as_str()))
+            .with_rust_package(
+                namespace
+                    .rust_packages
+                    .get(held.file.path().as_str())
+                    .cloned(),
+            )
             .with_rust_replaced_scopes(
                 namespace
                     .rust_replaced_scopes
@@ -885,7 +902,7 @@ fn place_rust_module_source(held: &mut AnalyzedFile, module: &SymbolAddress) {
 /// order the files arrived in.
 fn publish(
     input: &ExactPackageInput<'_>,
-    analyzed: &[AnalyzedFile],
+    analyzed: &mut [AnalyzedFile],
     semantics: &mut WorkspaceSemantics,
     unresolved_exports: bool,
 ) -> Result<
@@ -902,7 +919,17 @@ fn publish(
         retained_source: limits.retained_source(),
         ..Records::default()
     };
-    for held in analyzed {
+    for held in analyzed.iter_mut() {
+        let language = held.placed_syntax().language().identity_segment();
+        for placement in std::iter::once(&held.placement).chain(&held.shared_rust_placements) {
+            for (index, symbol) in held.declaration_symbols().enumerate() {
+                let address = symbol.provider_address(&language, placement.identity_path());
+                records.items.insert(
+                    rift_core::ProviderSymbolId::for_symbol(&address)?,
+                    (index, symbol.syntax_element_kind),
+                );
+            }
+        }
         records.file(package, held)?;
     }
     records.graph(package, &origin, semantics, analyzed)?;
@@ -923,13 +950,22 @@ fn publish(
     for object in &mut records.objects {
         object.registry.clone_from(&registry);
     }
-    records.sort_publication();
+    records.sort_publication()?;
     log_publication_gaps(
         analyzed,
         &records,
         unresolved_exports,
         retained_syntax_complete,
     );
+    for held in analyzed.iter_mut() {
+        let mut published = vec![false; held.declaration_symbols().count()];
+        if let Some(indices) = records.holders.remove(held.file.path().as_str()) {
+            for index in indices {
+                published[index] = true;
+            }
+        }
+        held.published = published;
+    }
     let release_targets = records
         .objects
         .iter()
@@ -948,6 +984,8 @@ fn publish(
         PackagePublication {
             occurrences: records.occurrences,
             analyzer_revision: analyzer_revision(),
+            library: module::library(&input.module_placement_input()).map(|(_, name)| name),
+            target: semantics.rust_target().map(str::to_owned),
             namespace: package.clone(),
             revision,
 
@@ -1569,6 +1607,8 @@ fn documentation_warning_kind(error: &RiftError) -> DocumentationWarningKind {
 /// The records one publication is assembled from, and what the assembly could not do.
 #[derive(Default)]
 struct Records {
+    items: BTreeMap<rift_core::ProviderSymbolId, (usize, Option<&'static str>)>,
+    holders: BTreeMap<String, Vec<usize>>,
     units: Vec<PackageSourceUnit>,
     objects: Vec<Symbol>,
     declarations: Vec<PackageSymbol>,
@@ -1636,26 +1676,36 @@ fn javascript_declaration_scopes(syntax: &SyntaxFacts) -> Option<crate::Enclosin
 }
 
 impl Records {
-    fn sort_publication(&mut self) {
+    fn sort_publication(&mut self) -> Result<(), RiftError> {
         self.units.sort_by(|left, right| left.unit.cmp(&right.unit));
+        // A Rust record already arrives in definition order from the assembler.
         self.declarations.sort_by(|left, right| {
-            (
-                &left.symbol.as_str().to_owned(),
-                left.unit.as_str(),
-                left.range.start,
-                left.range.end,
-            )
-                .cmp(&(
-                    &right.symbol.as_str().to_owned(),
-                    right.unit.as_str(),
-                    right.range.start,
-                    right.range.end,
-                ))
+            left.symbol.cmp(&right.symbol).then_with(|| {
+                if left.symbol.as_str().starts_with("rift://symbol/rust/") {
+                    std::cmp::Ordering::Equal
+                } else {
+                    (&left.unit, left.range.start, left.range.end).cmp(&(
+                        &right.unit,
+                        right.range.start,
+                        right.range.end,
+                    ))
+                }
+            })
         });
         self.objects
             .sort_by(|left, right| left.fqdn.cmp(&right.fqdn));
         self.documents
             .sort_by(|left, right| (left.kind, &left.identity).cmp(&(right.kind, &right.identity)));
+        let additional = self
+            .declarations
+            .windows(2)
+            .filter(|pair| pair[0].symbol == pair[1].symbol)
+            .count();
+        self.charge_retained(
+            additional
+                .checked_mul(std::mem::size_of::<u32>())
+                .and_then(|bytes| u64::try_from(bytes).ok()),
+        )
     }
 
     fn static_occurrences(
@@ -1721,11 +1771,32 @@ impl Records {
         let path = ProjectPath(held.placement.unit().key().as_str().to_owned());
         let unit = wire_unit(held.placement.unit());
         let source = held.file.source();
+        if let Some(facts) = held.file.syntax().static_facts()
+            && !facts.unread_places().is_empty()
+        {
+            self.warn(PackageAnalysisWarning::SyntaxError {
+                path: path.clone(),
+                places: facts
+                    .unread_places()
+                    .iter()
+                    .map(|range| TextRange {
+                        start: range.start,
+                        end: range.end,
+                    })
+                    .collect(),
+            });
+        }
         let needs_document = documentation_format(held.file.path().as_str())
             != Some(DocumentationSourceFormat::Notebook);
+        let utf8_to_original =
+            rift_core::source_text::byte_map(std::path::Path::new(&path.0), source)?;
+        if let Some(map) = &utf8_to_original {
+            self.charge_retained(Some(map.charged_bytes()))?;
+        }
         let mut retained = self.retained(source, &path, if needs_document { 2 } else { 1 })?;
 
         let record = PackageSourceUnit {
+            utf8_to_original,
             unit: unit.clone(),
             path: path.clone(),
             language: language.clone(),
@@ -2182,11 +2253,15 @@ impl Records {
             {
                 continue;
             }
-            let assembled = semantics.assembled_record(record).ok_or_else(|| {
-                errors::analysis::package_provider_failed()
-                    .package(package_label(owner))
-                    .error()
-            })?;
+            // graph_edges reads relationships once. The symbol here uses only the
+            // declaration facts, including for records without a logical address.
+            let assembled = semantics
+                .assembled_declaration_facts(record)
+                .ok_or_else(|| {
+                    errors::analysis::package_provider_failed()
+                        .package(package_label(owner))
+                        .error()
+                })?;
             let facts = assembled.facts().ok_or_else(|| {
                 errors::analysis::package_provider_failed()
                     .package(package_label(owner))
@@ -2418,18 +2493,22 @@ impl Records {
         })?;
         let unit = wire_unit(binding.unit());
         let path = wire_path(held.file.path());
-        let public = held.is_public(facts.qualified_name())
-            || (held.can_publish_alias(facts.qualified_name())
-                && facts
-                    .symbol_kinds()
-                    .contains(&rift_protocol::read::SymbolKind::Alias)
-                && facts
-                    .symbol_kinds()
-                    .contains(&rift_protocol::read::SymbolKind::Public));
+        let public = Self::public_contribution(held, facts);
         let publishes_document = public
             && object.name_is_public()
             && self.symbol_documents.insert(id.as_str().to_owned());
         let retained = self.retained(source, &path, if publishes_document { 2 } else { 1 })?;
+        let implementation = facts.kind().0 == "impl_item"
+            && object.kind.0 != "impl_item"
+            && facts.language().name == "rust";
+        let key = contribution.key().reference().symbol();
+        let syntax_element_kind = self.items.get(key).copied().and_then(|(index, kind)| {
+            self.holders
+                .entry(held.file.path().as_str().to_owned())
+                .or_default()
+                .push(index);
+            kind.map(str::to_owned)
+        });
         let record = PackageSymbol {
             symbol: id.clone(),
             origin: rift_provider::AssembledSymbol::wire_origin(contribution.origin()),
@@ -2438,15 +2517,28 @@ impl Records {
                 start: binding.range().start(),
                 end: binding.range().end(),
             },
-            syntax_element_kind: held.item_kind(binding.range(), facts.qualified_name()),
+            syntax_element_kind,
             line: line_of(starts, binding.range().start()),
             signature_indices: fact_indices(owner, &object.signatures, facts.signatures_slice())?,
             type_indices: fact_indices(owner, &object.types, facts.type_bindings())?,
-            documentation_indices: fact_indices(
-                owner,
-                &object.documentation,
-                facts.documentation_blocks(),
-            )?,
+            documentation_indices: if implementation {
+                Vec::new()
+            } else {
+                fact_indices(owner, &object.documentation, facts.documentation_blocks())?
+            },
+            implementation_documentation: if implementation
+                && !facts.documentation_blocks().is_empty()
+            {
+                let docs = facts.documentation_blocks();
+                let bytes = docs
+                    .iter()
+                    .map(|doc| doc.text.len())
+                    .fold(std::mem::size_of_val(docs), usize::saturating_add);
+                self.charge_retained(u64::try_from(bytes).ok())?;
+                Some(docs.into())
+            } else {
+                None
+            },
             source: retained.text,
             source_complete: retained.complete,
             public,
@@ -2484,6 +2576,33 @@ impl Records {
         Ok(())
     }
 
+    fn public_contribution(held: &AnalyzedFile, facts: &rift_core::PortableSymbolFacts) -> bool {
+        held.is_public(facts.qualified_name())
+            || (held.can_publish_alias(facts.qualified_name())
+                && facts
+                    .symbol_kinds()
+                    .contains(&rift_protocol::read::SymbolKind::Alias)
+                && facts
+                    .symbol_kinds()
+                    .contains(&rift_protocol::read::SymbolKind::Public))
+    }
+
+    fn charge_retained(&mut self, cost: Option<u64>) -> Result<(), RiftError> {
+        if let Some(limits) = self.retained_source {
+            let observed = cost.and_then(|bytes| self.retained_source_bytes.checked_add(bytes));
+            let bytes = observed
+                .filter(|bytes| *bytes <= limits.total_bytes_max)
+                .ok_or_else(|| {
+                    errors::analysis::package_retained_source_bytes_exceeded()
+                        .bound(limits.total_bytes_max)
+                        .observed(observed.unwrap_or(u64::MAX))
+                        .error()
+                })?;
+            self.retained_source_bytes = bytes;
+        }
+        Ok(())
+    }
+
     /// The bytes one record retains, reporting a cut once for the record that made it.
     fn retained(
         &mut self,
@@ -2498,21 +2617,11 @@ impl Records {
         while kept > 0 && !source.is_char_boundary(kept) {
             kept -= 1;
         }
-        if let Some(limits) = self.retained_source {
-            let observed = u64::try_from(kept)
+        self.charge_retained(
+            u64::try_from(kept)
                 .ok()
-                .and_then(|bytes| bytes.checked_mul(copies))
-                .and_then(|bytes| self.retained_source_bytes.checked_add(bytes));
-            let bytes = observed
-                .filter(|bytes| *bytes <= limits.total_bytes_max)
-                .ok_or_else(|| {
-                    errors::analysis::package_retained_source_bytes_exceeded()
-                        .bound(limits.total_bytes_max)
-                        .observed(observed.unwrap_or(u64::MAX))
-                        .error()
-                })?;
-            self.retained_source_bytes = bytes;
-        }
+                .and_then(|bytes| bytes.checked_mul(copies)),
+        )?;
         let complete = kept == source.len();
         if !complete {
             self.warn(PackageAnalysisWarning::SourceTruncated {

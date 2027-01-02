@@ -435,6 +435,7 @@ fn reads_of_a_rust_miss_beside_a_broken_package_answer() -> TestResult {
     service.local_search_view_input()?.project_syntax_elements(
         &service,
         SyntaxSelection {
+            unit: None,
             symbols: SymbolSelection::Identified(absent),
             source: false,
         },
@@ -463,6 +464,7 @@ fn graph_reads_of_a_rust_miss_inside_the_broken_package_have_no_rows() -> TestRe
     let mut dataset = GraphDataset::builder(GraphLimits::default());
     input.project_symbols(&service, absent, &mut dataset, &cancellation, deadline)?;
     let syntax = SyntaxSelection {
+        unit: None,
         symbols: absent,
         source: false,
     };
@@ -3184,7 +3186,7 @@ fn assert_captured_release_revision(
             version
         )?)
     );
-    let captured = super::super::captured::CapturedEdges::new(records)?;
+    let captured = super::super::captured::CapturedEdges::new(service.index(), records)?;
     let captured_release = captured
         .edges()
         .find(|edge| edge.to() == &release.target.candidate.owner)
@@ -3908,18 +3910,26 @@ fn a_read_looks_up_the_runtime_of_each_target_once_and_ends_when_cancelled() -> 
 }
 
 #[test]
-fn rust_fields_and_methods_keep_their_own_kind_at_one_address() -> TestResult {
+fn rust_fields_and_methods_keep_their_own_kind_at_qualified_addresses() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package(
         directory.path(),
         "pub struct View { head: u32 }\nimpl View { pub fn head(&self) -> u32 { self.head } }\n",
     )?;
     let service = build(directory.path())?;
-    let mut request: SymbolCandidatesParams =
-        serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/rust/beacon#View/head"}))?;
+    let bare = "rift://symbol/rust/beacon#View/head";
     let context = service.local_context()?;
-    let result = service.symbol_candidates(&request, &context)?;
-    for kind in ["field_declaration", "function"] {
+    let request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({"fqdn":bare}))?;
+    // The same spelling denotes two declarations. A caller must choose the namespace.
+    let ambiguous = service
+        .symbol_candidates(&request, &context)
+        .expect_err("ambiguous address");
+    assert!(ambiguous.detail().contains("ambiguous Rust address"));
+    for (suffix, kind) in [("field", "field_declaration"), ("value", "function")] {
+        let mut request: SymbolCandidatesParams =
+            serde_json::from_value(serde_json::json!({"fqdn":format!("{bare}@{suffix}")}))?;
+        let result = service.symbol_candidates(&request, &context)?;
+        assert_eq!(result.candidates.len(), 1);
         let candidate = result
             .candidates
             .iter()
@@ -3968,7 +3978,12 @@ fn a_rust_field_and_its_method_are_both_searchable() -> TestResult {
         let Ok(GraphAnswer::Solutions(table)) = dataset.evaluate(&query, &cancellation)? else {
             panic!("expected a symbol");
         };
-        assert_eq!(table.rows.len(), 1, "{selection}");
+        // DISTINCT keeps both qualified addresses. Each kind selects exactly one.
+        assert_eq!(
+            table.rows.len(),
+            if selection.is_empty() { 2 } else { 1 },
+            "{selection}"
+        );
     }
     Ok(())
 }

@@ -42,7 +42,11 @@ pub use rust_target::RustTarget;
 #[cfg(feature = "collector")]
 mod dependency;
 #[cfg(feature = "collector")]
+pub(crate) use dependency::DependencyUse;
+#[cfg(feature = "collector")]
 pub use dependency::PackageDependency;
+#[cfg(all(test, feature = "collector"))]
+pub(crate) use dependency::tests::fixture as with_dependency_fixture;
 
 pub use import_root::{PackageImportRoot, PackageImportRootOrigin};
 
@@ -209,6 +213,18 @@ pub struct PackageSource<'source> {
 }
 
 impl<'source> PackageSource<'source> {
+    /// Decodes a complete source file for use with [`Self::new`]. Keep its original
+    /// capture key when attaching an identity. Publication retains the byte map.
+    ///
+    /// # Errors
+    /// Names the path for invalid bytes or an unsupported Python encoding.
+    pub fn decode(
+        path: &ProjectPath,
+        bytes: &'source [u8],
+    ) -> Result<std::borrow::Cow<'source, str>, RiftError> {
+        rift_core::source_text::decode(std::path::Path::new(path.as_str()), bytes)
+    }
+
     /// Names one package-relative UTF-8 source file.
     #[must_use]
     pub const fn new(path: &'source ProjectPath, text: &'source str) -> Self {
@@ -331,6 +347,7 @@ impl<'source> PackageSource<'source> {
 /// One exact package or runtime namespace and its selected source bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct ExactPackageInput<'input> {
+    cancellation: Option<&'input std::sync::atomic::AtomicBool>,
     namespace: &'input SymbolNamespace,
     release_version: &'input str,
     #[cfg(feature = "collector")]
@@ -361,6 +378,19 @@ pub struct ExactPackageInput<'input> {
 }
 
 impl<'input> ExactPackageInput<'input> {
+    /// Stop package analysis when the caller sets this flag. No partial publication is returned.
+    #[must_use]
+    pub const fn with_cancellation(mut self, flag: &'input std::sync::atomic::AtomicBool) -> Self {
+        self.cancellation = Some(flag);
+        self
+    }
+
+    #[cfg(feature = "collector")]
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancellation
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// Validates one exact package or runtime namespace, origin, and bounded source set.
     ///
     /// Paths must be unique. The source count and aggregate bytes must fit input limits,
@@ -396,6 +426,7 @@ impl<'input> ExactPackageInput<'input> {
             artifact: None,
             #[cfg(feature = "collector")]
             modules: &[],
+            cancellation: None,
             #[cfg(feature = "collector")]
             dependencies: &[],
             #[cfg(feature = "collector")]

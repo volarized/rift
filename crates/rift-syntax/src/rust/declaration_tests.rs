@@ -8,6 +8,11 @@ use rift_protocol::read::SymbolKind;
 use super::*;
 
 fn analyze(text: &str) -> SyntaxDocument {
+    let document = parse(text);
+    assert!(!document.has_errors());
+    document
+}
+pub(super) fn parse(text: &str) -> SyntaxDocument {
     let fixture_file_key_1 = rift_core::FileKey::released(
         concat!(module_path!(), "::analyze").to_owned(),
         "1".to_owned(),
@@ -15,7 +20,7 @@ fn analyze(text: &str) -> SyntaxDocument {
     );
 
     let path = ProjectPath::new("src/lib.rs").expect("valid fixture path");
-    let document = RustSyntaxProvider::default()
+    RustSyntaxProvider::default()
         .analyze(
             SyntaxSource {
                 path: &path,
@@ -24,9 +29,7 @@ fn analyze(text: &str) -> SyntaxDocument {
             },
             SyntaxLimits::default(),
         )
-        .expect("Rust fixture must parse");
-    assert!(!document.has_errors());
-    document
+        .expect("Rust fixture must parse")
 }
 
 /// Each declaration's qualified name, container, and kind word.
@@ -217,4 +220,48 @@ fn test_a_qualified_trait_does_not_take_an_unrelated_local_traits_visibility() {
             .kinds
             .contains(&SymbolKind::Public)
     );
+}
+
+#[test]
+fn damaged_outer_attribute_does_not_select_the_default_path() {
+    let broken = parse(r#"#[path "a.rs"] mod child;"#);
+    assert_eq!(
+        symbol(&broken, "child").module_path,
+        Some(crate::RustModulePath::Unknown)
+    );
+    assert_eq!(
+        symbol(&analyze("mod child;"), "child").module_path,
+        Some(crate::RustModulePath::Absent)
+    );
+}
+
+#[test]
+fn a_missing_module_name_invalidates_its_children_only() {
+    let text = "mod /* note */ { pub fn lost() {} mod child; } pub fn kept() {}";
+    let doc = parse(text);
+    let ranges = doc
+        .symbols()
+        .iter()
+        .map(|symbol| symbol.item_range)
+        .collect::<Vec<_>>();
+    let path = ProjectPath::new("src/lib.rs").expect("fixture path");
+    let invalid = crate::parse_errors::invalid_declarations(
+        &crate::ShippedLanguage::Rust.language(),
+        SyntaxSource {
+            path: &path,
+            text,
+            identity: None,
+        },
+        SyntaxLimits::default(),
+        &ranges,
+    )
+    .expect("declaration ranges");
+    assert!(!invalid.contains(&symbol(&doc, "kept").item_range));
+    for item in doc
+        .symbols()
+        .iter()
+        .filter(|item| matches!(item.name.as_str(), "lost" | "child"))
+    {
+        assert!(invalid.contains(&item.item_range));
+    }
 }

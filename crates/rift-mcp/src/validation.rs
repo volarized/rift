@@ -32,6 +32,7 @@ use rift_core::constants::{VCS_IGNORE_FILE, WORKSPACE_CONFIGURATION_FILE};
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_dependency::DependencyContext;
 use rift_error::{RiftError, errors};
+use rift_index::repository_generation::CheckoutHead;
 use rift_index::{
     ChangeSet, FileRecord, LastCapture, LexicalChange, LexicalSource, LexicalStamp, PathChange,
     PathChanges, TreeCapture, TrigramBatch, WorkspaceFileKeys, WorkspaceIndexLimits,
@@ -94,7 +95,7 @@ pub(crate) struct PendingWork {
     comparing_epoch: Option<u64>,
     /// Files a read found changing under capture, to omit from this publication.
     rewritten: BTreeSet<ProjectPath>,
-    whole_workspace: bool,
+    scan: WorkspaceScan,
     /// The files events named while the whole workspace is asked for, or before it was. Their
     /// rebuild waits for no Git index lock; see [`Self::split_files`].
     files: BTreeSet<ProjectPath>,
@@ -107,12 +108,28 @@ pub(crate) struct PendingWork {
     commit: Option<String>,
 }
 
+/// Only an unscoped scan with a live signal can cover another report of lost events.
+/// Taking the work consumes that signal. Returning work through `absorb` leaves
+/// any newer signal in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WorkspaceScan {
+    #[default]
+    None,
+    /// The background checks for unnamed edits. A file can still publish first.
+    Checking,
+    Requested,
+    /// A full scan was explicitly requested. It supersedes a running capture.
+    RescanQueued,
+    /// The watcher lost events. A complete capture can publish with this scan still owed.
+    GapQueued,
+}
+
 impl PendingWork {
     /// The observation a caller makes when it cannot name what moved.
     #[cfg(test)]
     pub(crate) fn whole_workspace() -> Self {
         Self {
-            whole_workspace: true,
+            scan: WorkspaceScan::Requested,
             ..Self::default()
         }
     }
@@ -128,13 +145,21 @@ impl PendingWork {
 
     /// Whether this observation asks for every visible file to be read again.
     pub(crate) const fn covers_whole_workspace(&self) -> bool {
-        self.whole_workspace
+        !matches!(self.scan, WorkspaceScan::None | WorkspaceScan::Checking)
+    }
+
+    /// The first gap during publication requires one more policy comparison.
+    fn has_gap(&self) -> bool {
+        matches!(
+            self.scan,
+            WorkspaceScan::Checking | WorkspaceScan::GapQueued
+        )
     }
 
     /// The turn a rebuild of this work asks for first: work that does not ask for the whole
     /// workspace is an edit, until its capture finds that it needs a whole index.
     const fn first_turn(&self) -> RebuildTurn {
-        if self.whole_workspace {
+        if self.covers_whole_workspace() {
             RebuildTurn::Comparison
         } else {
             RebuildTurn::Edit
@@ -143,7 +168,7 @@ impl PendingWork {
 
     /// Whether this observation names files and asks for no more than them.
     fn names_files_alone(&self) -> bool {
-        !self.whole_workspace && !self.paths.is_empty()
+        !self.covers_whole_workspace() && !self.paths.is_empty()
     }
 
     /// The first `limit` files named, with or beside the whole workspace.
@@ -169,15 +194,15 @@ impl PendingWork {
 
     /// Asks for the whole workspace, beside the files named so far.
     fn ask_whole(&mut self) {
-        if !self.whole_workspace {
-            self.whole_workspace = true;
+        if !self.covers_whole_workspace() {
+            self.scan = WorkspaceScan::Requested;
             self.files.clone_from(&self.paths);
         }
     }
 
     /// Whether no named path can identify the whole-workspace observation.
     fn is_unscoped(&self) -> bool {
-        self.whole_workspace && self.paths.is_empty()
+        self.covers_whole_workspace() && self.paths.is_empty()
     }
 
     fn has_read_capture(&self) -> bool {
@@ -200,7 +225,7 @@ impl PendingWork {
     /// The `index.rebuild.trigger` of the rebuild this observation starts: `rescan` when
     /// it reads every visible file again, `filesystem` when it reads the paths it names.
     const fn rebuild_trigger(&self) -> &'static str {
-        if self.whole_workspace {
+        if self.covers_whole_workspace() {
             REBUILD_TRIGGER_RESCAN
         } else {
             REBUILD_TRIGGER_FILESYSTEM
@@ -218,7 +243,7 @@ impl PendingWork {
     fn retain(&mut self, paths: impl IntoIterator<Item = ProjectPath>, paths_max: usize) {
         let unscoped = self.is_unscoped();
         for path in paths {
-            if self.whole_workspace {
+            if self.covers_whole_workspace() {
                 self.files.insert(path.clone());
             }
             if !unscoped {
@@ -242,6 +267,9 @@ impl PendingWork {
     fn escalate(&mut self) {
         self.comparing_epoch = None;
         self.ask_whole();
+        if self.scan == WorkspaceScan::GapQueued {
+            self.scan = WorkspaceScan::RescanQueued;
+        }
         self.paths.clear();
         self.rewritten.clear();
         self.commit = None;
@@ -250,7 +278,7 @@ impl PendingWork {
     /// Whether a rebuild of this work, whose capture starts while `HEAD` names `head`,
     /// holds every file of that commit.
     fn completes(&self, head: &str) -> bool {
-        self.whole_workspace || self.commit.as_deref() == Some(head)
+        self.covers_whole_workspace() || self.commit.as_deref() == Some(head)
     }
 
     /// Takes back the paths one superseded attempt drained, beside whatever landed while
@@ -259,11 +287,14 @@ impl PendingWork {
     fn absorb(&mut self, other: Self, paths_max: usize) {
         self.comparing_epoch = None;
         if other.is_unscoped() {
-            self.escalate();
+            // A failed attempt cannot consume a newer gap's signal.
+            if other.scan != WorkspaceScan::GapQueued || self.scan != WorkspaceScan::GapQueued {
+                self.escalate();
+            }
             self.retain(other.files, paths_max);
             return;
         }
-        if other.whole_workspace {
+        if other.covers_whole_workspace() {
             self.scope(other.paths, paths_max);
             self.retain(other.files, paths_max);
         } else {
@@ -334,7 +365,7 @@ impl RebuildRequest {
         let Some(previous) = self.previous.as_ref() else {
             return ChangeSet::Full;
         };
-        if self.work.whole_workspace {
+        if self.work.covers_whole_workspace() {
             return ChangeSet::Full;
         }
         if previous.configuration.file_state != configuration.file_state
@@ -411,10 +442,14 @@ fn observed_record(
     reads: &ReadService,
     path: &ProjectPath,
 ) -> Result<Option<FileRecord>, RiftError> {
+    let path = reads
+        .workspace_index()
+        .text_file(path)
+        .map_or(path, |file| file.path());
     match reads.workspace_index().observed_record(policy, path) {
         Ok(Some(_)) if !spelled_as_on_disk(root, path) => Ok(None),
         Ok(record) => Ok(record),
-        Err(_) if root.join(path.as_str()).is_dir() => Ok(None),
+        Err(_) if root.join(path.stored_name()).is_dir() => Ok(None),
         Err(error) => error.fail(),
     }
 }
@@ -425,8 +460,9 @@ fn observed_record(
 /// under its old name too. A whole scan lists the name on disk alone, so the other spelling
 /// is a path that is gone. An entry that cannot be resolved keeps the record it was read as.
 fn spelled_as_on_disk(root: &Path, path: &ProjectPath) -> bool {
-    std::fs::canonicalize(root.join(path.as_str()))
-        .map_or(true, |found| found.ends_with(path.as_str()))
+    std::fs::canonicalize(root.join(path.stored_name())).map_or(true, |found| {
+        rift_index::composed_below(root, &found).ends_with(path.as_str())
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -833,7 +869,7 @@ impl PublishedWorkspace {
     fn holds_files_below_a_gone_path(&self, root: &Path, paths: &BTreeSet<ProjectPath>) -> bool {
         paths.iter().any(|path| {
             self.reads.holds_files_below(path)
-                && !std::fs::symlink_metadata(root.join(path.as_str()))
+                && !std::fs::symlink_metadata(root.join(path.stored_name()))
                     .is_ok_and(|metadata| metadata.is_dir())
         })
     }
@@ -845,9 +881,9 @@ impl PublishedWorkspace {
     /// only a scan of the whole workspace reads them. A folder that is still closed asks for
     /// none.
     fn names_an_opened_folder(&self, root: &Path, paths: &BTreeSet<ProjectPath>) -> bool {
-        paths
-            .iter()
-            .any(|path| self.reads.opened_at_or_below(path) && root.join(path.as_str()).is_dir())
+        paths.iter().any(|path| {
+            self.reads.opened_at_or_below(path) && root.join(path.stored_name()).is_dir()
+        })
     }
 }
 
@@ -1103,6 +1139,26 @@ fn enter_publication<'entry, Answer>(
     entry
 }
 
+/// If the first gap arrived during comparison, compare once more with the
+/// full scan pending. Further gaps then only advance discovery. No writer
+/// or publication lock is held while checking the inclusion rules.
+fn compare_publication<'entry, Answer>(
+    validation: &'entry IndexValidation,
+    published: &'entry RwLock<IndexState>,
+    compare: impl Fn(&PendingWork, u64) -> Result<Option<Answer>, RiftError>,
+) -> PublicationEntry<'entry, Option<Answer>> {
+    let mut compared_gap = false;
+    let entry = enter_publication(validation, published, |pending, epoch| {
+        compared_gap = pending.has_gap();
+        compare(pending, epoch)
+    });
+    if !compared_gap && entry.pending.has_gap() && entry.answer.is_none() {
+        drop(entry);
+        return enter_publication(validation, published, compare);
+    }
+    entry
+}
+
 /// A writer with no candidate to compare takes both locks directly.
 fn lock_publication<'entry>(
     validation: &'entry IndexValidation,
@@ -1298,7 +1354,7 @@ pub(crate) enum GitWrites {
 #[derive(Debug)]
 pub(crate) struct IndexValidation {
     pub(crate) observed_epoch: Arc<AtomicU64>,
-    /// Last observation that can change the selected path set.
+    /// Selection generation. Every gap advances it, even when two gaps share a scan.
     discovery_epoch: AtomicU64,
     pub(crate) commit_policy: Arc<AtomicU64>,
     pub(crate) commit_snapshots: Arc<crate::server::CommitSnapshots>,
@@ -1306,6 +1362,8 @@ pub(crate) struct IndexValidation {
     pub(crate) watch_failed: Arc<AtomicBool>,
     pub(crate) invalidations: mpsc::Sender<()>,
     pub(crate) changed: Arc<Notify>,
+    #[cfg(test)]
+    pub(crate) waiting_for_context: Notify,
     read_capture: Notify,
     /// Latest epoch no publication answers yet: that of a capture superseded while it ran
     /// or at publication, or the observed epoch a publication landed behind. A publication at or
@@ -1332,6 +1390,9 @@ pub(crate) struct IndexValidation {
     /// The epoch assigned by the native watcher to a path a test is waiting for.
     #[cfg(test)]
     watched_path: OnceLock<(ProjectPath, mpsc::Sender<u64>)>,
+    /// Signals the claim before a commit gives way to a build outside the pool.
+    #[cfg(test)]
+    watched_preparation: OnceLock<(String, Notify)>,
     paths_max: usize,
     /// Whether this validation serves reads. A one-shot sync serves none: it prepares no
     /// read and starts no dependency context read, whose probes nothing would wait for.
@@ -1512,6 +1573,9 @@ pub(crate) fn workspace_context_reader() -> DependencyContextReader {
 /// request and an unchanged one is not re-parsed per call.
 #[derive(Debug, Clone)]
 pub(crate) struct ConfigurationState {
+    /// Set when attaching a checkout to a server or an offline command.
+    /// The accepted file still describes what would apply after a restart.
+    pub(crate) startup_memory: Option<u64>,
     pub(crate) path_rules: Arc<rift_index::WorkspacePathRules>,
     pub(crate) accepted: Result<WorkspaceConfiguration, Arc<RiftError>>,
     pub(crate) file_state: ConfigurationFileState,
@@ -1522,10 +1586,39 @@ impl ConfigurationState {
     pub(crate) fn accept(root: &Path) -> Self {
         let file_state = configuration_file_state(root);
         Self {
+            startup_memory: None,
             path_rules: Arc::default(),
             accepted: load_configuration(root).map_err(Arc::new),
             file_state,
         }
+    }
+
+    /// Accept edits without changing the budget that the workers started with.
+    pub(crate) fn reload(&self, root: &Path) -> Self {
+        Self {
+            startup_memory: self.startup_memory,
+            path_rules: Arc::clone(&self.path_rules),
+            ..Self::accept(root)
+        }
+    }
+
+    /// The worker budget, or the configured budget before startup.
+    pub(crate) fn index_memory(&self) -> u64 {
+        self.startup_memory.unwrap_or_else(|| {
+            self.accepted.as_ref().map_or(
+                rift_protocol::configuration::SERVER_MEMORY_DEFAULT,
+                |configuration| configuration.server.limits.memory.bytes(),
+            )
+        })
+    }
+
+    /// An offline build can start its own workers for a linked checkout.
+    pub(crate) fn worker_configuration(&self) -> ServerConfiguration {
+        let mut server = self.server_configuration();
+        if let Some(bytes) = self.startup_memory {
+            server.limits.memory = rift_protocol::configuration::ByteSize::from_bytes(bytes);
+        }
+        server
     }
 
     /// Returns the accepted configuration or its registered tool failure.
@@ -1593,6 +1686,12 @@ impl ConfigurationState {
             .unwrap_or_default()
     }
 
+    /// A change to the memory budget affects stored rows only when a different
+    /// number of declarations fits in one file.
+    fn declaration_limit(&self) -> u64 {
+        WorkspaceIndexLimits::declarations_for_memory(self.index_memory())
+    }
+
     /// Applies accepted source, syntax, and read collection bounds to the index.
     pub(crate) fn index_limits(
         &self,
@@ -1604,7 +1703,14 @@ impl ConfigurationState {
             usize::try_from(source.workspace_size.bytes()).unwrap_or(usize::MAX);
         let directory_depth_max = usize::try_from(source.directory_depth).unwrap_or(usize::MAX);
         let syntax = self.syntax_configuration();
-        base.with_workspace_bounds(files_max, workspace_bytes_max)
+        let collection = self
+            .accepted
+            .as_ref()
+            .map(|config| config.dependencies.collection)
+            .unwrap_or_default();
+        base.with_server_memory(self.index_memory())
+            .with_record_size(collection.record_size)
+            .with_workspace_bounds(files_max, workspace_bytes_max)
             .and_then(|limits| limits.with_read_bounds(directory_depth_max))
             .and_then(|limits| limits.with_syntax_configuration(&syntax))
     }
@@ -1670,6 +1776,7 @@ impl ConfigurationState {
             || self.language_file_selections() != other.language_file_selections()
             || self.dependencies_configuration() != other.dependencies_configuration()
             || self.syntax_configuration() != other.syntax_configuration()
+            || self.declaration_limit() != other.declaration_limit()
     }
 
     /// Whether `other` derives other facts from the bytes of a file both include, or reads
@@ -1681,16 +1788,12 @@ impl ConfigurationState {
         !self.text_inclusion().same_text(&other.text_inclusion())
             || self.language_file_selections() != other.language_file_selections()
             || self.syntax_configuration() != other.syntax_configuration()
+            || self.declaration_limit() != other.declaration_limit()
     }
 
-    /// Every configuration table the stored rows are derived under: the `[search.text]`,
-    /// `[documentation]`, `[languages]`, and `[providers.syntax]` tables
-    /// [`Self::index_configuration_differs`] compares, and the `[search.lexical]` bounds the
-    /// lexical lane writes under. The `[source]` table decides which files have rows and
-    /// nothing inside a row, so a file it keeps keeps its rows. No row reads the dependency
-    /// context. An invalid `rift.toml`
-    /// uses the defaults, the configuration every accessor here answers while
-    /// acceptance refuses the file.
+    /// Settings that decide the contents of a stored row, including the number
+    /// of declarations that fit in a file. The `[source]` table selects files
+    /// without changing their rows. An invalid `rift.toml` uses the defaults.
     pub(crate) fn index_configuration(&self) -> serde_json::Value {
         let defaults = WorkspaceConfiguration::default();
         let configuration = self.accepted.as_ref().unwrap_or(&defaults);
@@ -1700,6 +1803,7 @@ impl ConfigurationState {
             "lexical": configuration.search.lexical,
             "languages": configuration.languages,
             "syntax": configuration.providers.syntax,
+            "declarations_max": self.declaration_limit(),
         })
     }
 
@@ -1759,8 +1863,10 @@ impl ConfigurationState {
 /// Captured stat identity of the configuration policy source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfigurationFileState {
-    /// No readable configuration file exists.
-    MissingOrUnreadable,
+    /// There is no configuration file. Defaults apply.
+    Missing,
+    /// The file could not be opened or is not a regular file.
+    Unreadable,
     /// The selected readable file and its captured stat.
     Captured {
         path: PathBuf,
@@ -1771,8 +1877,12 @@ pub(crate) enum ConfigurationFileState {
 /// The current `rift.toml` file state. Acceptance reads bytes only when this state changes.
 pub(crate) fn configuration_file_state(root: &Path) -> ConfigurationFileState {
     let path = rift_server::configuration_file(root);
-    let Ok((_, metadata)) = rift_server::open_configuration_file(&path) else {
-        return ConfigurationFileState::MissingOrUnreadable;
+    let metadata = match rift_server::open_configuration_file(&path) {
+        Ok((_, metadata)) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ConfigurationFileState::Missing;
+        }
+        Err(_) => return ConfigurationFileState::Unreadable,
     };
     ConfigurationFileState::Captured {
         path,
@@ -1781,6 +1891,13 @@ pub(crate) fn configuration_file_state(root: &Path) -> ConfigurationFileState {
 }
 
 impl ConfigurationFileState {
+    pub(crate) fn stat(&self) -> Option<rift_protocol::file_identity::FileStat> {
+        match self {
+            Self::Captured { stat, .. } => Some(*stat),
+            Self::Missing | Self::Unreadable => None,
+        }
+    }
+
     /// Whether the file exists and holds at least one byte.
     pub(crate) fn holds_text(&self) -> bool {
         matches!(self, Self::Captured { stat, .. } if stat.length > 0)
@@ -1852,6 +1969,8 @@ impl IndexValidation {
                 supervisor_panic: OnceLock::new(),
                 invalidations,
                 changed: Arc::new(Notify::new()),
+                #[cfg(test)]
+                waiting_for_context: Notify::new(),
                 read_capture: Notify::new(),
                 superseded_epoch: AtomicU64::new(0),
                 questioned: AtomicBool::new(false),
@@ -1865,6 +1984,8 @@ impl IndexValidation {
                 check_context_locks: OnceLock::new(),
                 #[cfg(test)]
                 watched_path: OnceLock::new(),
+                #[cfg(test)]
+                watched_preparation: OnceLock::new(),
                 paths_max,
                 serves_reads,
                 initial_preparation: SyncMutex::new(None),
@@ -2202,7 +2323,7 @@ impl IndexValidation {
             self.paths_max,
         );
         drop(current);
-        if discovery_required {
+        if discovery_required && !publication.covers_whole_workspace() {
             self.invalidate_discovery_locked();
         }
         publication.retain_rewritten(rewritten);
@@ -2349,7 +2470,7 @@ impl IndexValidation {
     /// Returns [`RiftError`] when the epoch cannot advance.
     fn take_files(self: &Arc<Self>) -> Result<RebuildRequest, RiftError> {
         let mut pending = self.locked_pending();
-        if !pending.whole_workspace {
+        if !pending.covers_whole_workspace() {
             drop(pending);
             return Ok(self.take_pending());
         }
@@ -2367,7 +2488,7 @@ impl IndexValidation {
         let mut pending = self.locked_pending();
         pending.comparing_epoch = None;
         pending.files.clear();
-        pending.whole_workspace
+        pending.covers_whole_workspace()
     }
 
     /// Returns one superseded or failed attempt's work, so the next rebuild covers it
@@ -2400,7 +2521,7 @@ impl IndexValidation {
         pending: &mut PendingWork,
         event: &'static str,
     ) -> Result<u64, RiftError> {
-        if pending.whole_workspace {
+        if pending.covers_whole_workspace() {
             self.invalidate_discovery_locked();
         }
         self.notify_locked(pending, event)
@@ -2415,6 +2536,9 @@ impl IndexValidation {
     ) -> Result<u64, RiftError> {
         let epoch = self.advance_locked(pending)?;
         self.signal_locked(pending, event)?;
+        if pending.is_unscoped() && pending.scan != WorkspaceScan::GapQueued {
+            pending.scan = WorkspaceScan::RescanQueued;
+        }
         Ok(epoch)
     }
 
@@ -2466,8 +2590,7 @@ impl IndexValidation {
 
     /// Invalidates selection before advancing the observation, under the publication lane.
     fn invalidate_discovery_locked(&self) {
-        self.discovery_epoch
-            .store(self.observed_epoch().saturating_add(1), Ordering::SeqCst);
+        self.discovery_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     fn commit_policy_path(path: &ProjectPath) -> bool {
@@ -2637,11 +2760,6 @@ impl IndexValidation {
     /// Classify without locks. A path may need a disk probe. If a writer
     /// changed the publication, classify again against its new policy.
     fn observe_event(&self, roots: &WatchRoots, event: &Event) -> Result<Option<u64>, RiftError> {
-        // A gap says nothing about which files moved. Check all of them
-        // beside reads, and deliver any named changes on their usual turn.
-        if event.need_rescan() {
-            self.check_requested.notify_one();
-        }
         self.observe_classified(roots, event, || watch_event_impact(roots, self, event))
     }
 
@@ -2676,18 +2794,32 @@ impl IndexValidation {
         WATCH_EVENTS
             .labeled([watch_event_kind(event.kind), route])
             .add(1);
+        // A gap that names an inclusion rule already asks for a full rebuild.
+        // Otherwise compare beside reads and deliver named edits on their own turn.
+        if event.need_rescan() && impact != WatchImpact::WholeWorkspace {
+            if self.invalidations.is_closed() {
+                self.signal_locked(&mut publication, route)?;
+            }
+            if impact == WatchImpact::None {
+                self.invalidate_discovery_locked();
+                if publication.scan == WorkspaceScan::None {
+                    publication.comparing_epoch = None;
+                    publication.scan = WorkspaceScan::Checking;
+                }
+            }
+            self.check_requested.notify_one();
+        }
         let result = match impact {
             WatchImpact::None => Ok(None),
+            WatchImpact::WholeWorkspace if event.need_rescan() => {
+                self.observe_gap(&mut publication)
+            }
             WatchImpact::WholeWorkspace => {
-                let paths = (!event.need_rescan())
-                    .then(|| {
-                        event
-                            .paths
-                            .iter()
-                            .map(|path| roots.project_path(path))
-                            .collect::<Option<Vec<_>>>()
-                    })
-                    .flatten();
+                let paths = event
+                    .paths
+                    .iter()
+                    .map(|path| roots.project_path(path))
+                    .collect::<Option<Vec<_>>>();
                 match paths {
                     Some(paths) if !paths.is_empty() => publication.scope(paths, self.paths_max),
                     Some(_) | None => publication.escalate(),
@@ -2715,16 +2847,33 @@ impl IndexValidation {
                     .iter()
                     .any(|path| Self::path_requires_discovery(current.as_deref(), path));
                 drop(current);
-                if discovery_required {
+                publication.retain(paths, self.paths_max);
+                if discovery_required && !publication.covers_whole_workspace() {
                     self.invalidate_discovery_locked();
                 }
-                publication.retain(paths, self.paths_max);
                 self.observe_locked(&mut publication, route).map(Some)
             }
         };
         drop(publication);
         drop(writer);
         result
+    }
+
+    /// A later request must walk the tree again, even if a pending scan will
+    /// cover both reports. A scan already taken needs a new epoch and signal.
+    fn observe_gap(&self, pending: &mut PendingWork) -> Result<Option<u64>, RiftError> {
+        if matches!(
+            pending.scan,
+            WorkspaceScan::RescanQueued | WorkspaceScan::GapQueued
+        ) && !self.invalidations.is_closed()
+        {
+            self.invalidate_discovery_locked();
+            return Ok(None);
+        }
+        pending.escalate();
+        let epoch = self.observe_locked(pending, WATCH_ROUTE_WHOLE_WORKSPACE)?;
+        pending.scan = WorkspaceScan::GapQueued;
+        Ok(Some(epoch))
     }
 
     /// The publication event classification answers from, absent before the first one.
@@ -2761,15 +2910,26 @@ impl IndexValidation {
         let requested = rift_protocol::read::ProjectPath(relative.as_str().to_owned());
         let current = self.current_publication();
         let published = current.as_ref()?;
-        if !published.reads.build_path_requests().contains(&requested) {
-            return None;
-        }
         let modified = matches!(
             kind,
             EventKind::Modify(
                 ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Other
             )
         );
+        if !matches!(kind, EventKind::Access(_))
+            && published.reads.python_inputs().keys().any(|entry| {
+                let target = root.join(entry);
+                // A write to an ancestor directory leaves the observed entry in place.
+                target == path
+                    || (!modified && target.starts_with(path))
+                    || path.parent() == Some(target.as_path())
+            })
+        {
+            return Some(WatchImpact::WholeWorkspace);
+        }
+        if !published.reads.build_path_requests().contains(&requested) {
+            return None;
+        }
         let held = published.reads.build_paths().get(&requested);
         // The build reads the kind of the entry alone, which a write to a file leaves, and
         // so does a save that renames a new file over it: both are an edit of that file,
@@ -3075,15 +3235,14 @@ impl WatchRoots {
         rift_index::relative_path(self.relative(path)?).ok()
     }
 
-    /// `path` under the canonical root, in the spelling a project path has, or nothing when
-    /// it lies under neither spelling.
+    /// Keep the event's spelling below the canonical root for disk probes. The policy
+    /// composes it when looking up a project path.
     fn placed<'a>(&self, path: &'a Path) -> Option<std::borrow::Cow<'a, Path>> {
-        if path.strip_prefix(&self.canonical).is_ok() {
-            return Some(rift_index::composed_below(&self.canonical, path));
+        if path.starts_with(&self.canonical) {
+            return Some(std::borrow::Cow::Borrowed(path));
         }
         let path = self.canonical.join(path.strip_prefix(&self.watched).ok()?);
-        let placed = rift_index::composed_below(&self.canonical, &path).into_owned();
-        Some(std::borrow::Cow::Owned(placed))
+        Some(std::borrow::Cow::Owned(path))
     }
 }
 
@@ -3802,6 +3961,21 @@ pub(crate) fn watch_path_impact(
     };
     let path = placed.as_ref();
     let root = roots.canonical();
+    let modified = matches!(
+        kind,
+        EventKind::Modify(
+            ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Other,
+        )
+    );
+    // A changed entry reports its own event. The workspace directory can
+    // also report a timestamp change above every observed build input.
+    if modified
+        && path == root
+        && validation.current_publication().is_some()
+        && !validation.published_folder_opened(path)
+    {
+        return WatchImpact::None;
+    }
     if let Some(impact) = validation.build_path_impact(root, path, kind) {
         return impact;
     }
@@ -3832,12 +4006,6 @@ pub(crate) fn watch_path_impact(
             WatchImpact::None
         };
     }
-    let modified = matches!(
-        kind,
-        EventKind::Modify(
-            ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Other,
-        )
-    );
     // The files of a folder that opens report no event, so the folder is named whatever else
     // the publication holds below it, and though the policy includes no file of its name.
     let opened = modified && validation.published_folder_opened(path);
@@ -3863,11 +4031,23 @@ pub(crate) fn watch_path_impact(
     if !opened && !validation.source_path_is_relevant(path) {
         return WatchImpact::None;
     }
-    validation
-        .source_project_path(roots, path)
-        .map_or(WatchImpact::WholeWorkspace, |path| {
-            WatchImpact::Paths(vec![path])
-        })
+    let Some(project) = validation.source_project_path(roots, path) else {
+        return WatchImpact::WholeWorkspace;
+    };
+    // A rename or removal can expose another spelling of this file. Re-select
+    // complete paths before committing the change to the publication.
+    if !modified
+        && (project.stored_name() != project.as_str()
+            || rift_core::decomposed(project.as_str()).is_some())
+    {
+        return WatchImpact::WholeWorkspace;
+    }
+    let current = validation.current_publication();
+    let selected = current
+        .as_ref()
+        .and_then(|published| published.reads.workspace_index().text_file(&project));
+    let path = selected.map_or(project, |file| file.path().clone());
+    WatchImpact::Paths(vec![path])
 }
 
 /// Whether one event path names a directory the index can hold files under: a path the
@@ -3990,11 +4170,36 @@ pub(crate) fn captured_build_paths_match(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<bool, RiftError> {
     let mut observed = BTreeMap::new();
+    for (path, held) in reads.python_inputs() {
+        if cancelled() {
+            return errors::server::read_cancelled().fail();
+        }
+        if std::fs::symlink_metadata(root.join(path))
+            .ok()
+            .as_ref()
+            .map(rift_core::FileStat::of)
+            != *held
+        {
+            return Ok(false);
+        }
+    }
+    let mut names = rift_index::StoredNames::default();
     for path in reads.build_path_requests() {
         if cancelled() {
             return errors::server::read_cancelled().fail();
         }
-        let kind = match std::fs::symlink_metadata(root.join(path.0.as_str())) {
+        let mut metadata = std::fs::symlink_metadata(root.join(&path.0));
+        if metadata.is_err()
+            && let Some(file) = names.alternative(
+                root,
+                &path.0,
+                reads.workspace_limits().files_max(),
+                cancelled,
+            )?
+        {
+            metadata = std::fs::symlink_metadata(file);
+        }
+        let kind = match metadata {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 Some(rift_index::ArchiveMemberKind::Link)
             }
@@ -4152,7 +4357,9 @@ impl<'request> RunningCapture<'request> {
             .and_then(Weak::upgrade)
             .is_some_and(|validation| {
                 let pending = validation.locked_pending();
-                pending.is_unscoped() && !pending.whole_waits
+                pending.is_unscoped()
+                    && pending.scan != WorkspaceScan::GapQueued
+                    && !pending.whole_waits
             });
         if superseded {
             self.superseded.store(true, Ordering::SeqCst);
@@ -4316,12 +4523,10 @@ fn build_workspace_candidate_with_cache(
         epoch = request.epoch,
         "index capture started"
     );
-    let mut configuration = ConfigurationState::accept(root);
-    if let Some(previous) = &request.previous {
-        // The index can survive a configuration edit. Share its slot, which
-        // compares the loaded path settings before reusing any compiled rules.
-        configuration.path_rules = Arc::clone(&previous.configuration.path_rules);
-    }
+    let configuration = match &request.previous {
+        Some(previous) => previous.configuration.reload(root),
+        None => ConfigurationState::accept(root),
+    };
     let change_set = request.change_set(root, &configuration);
     let rebase = matches!(change_set, ChangeSet::Full)
         .then(|| RebaseTarget::of_whole_capture(request, &configuration))
@@ -4754,19 +4959,16 @@ fn unchanged_whole_workspace(
         .map(|standing| standing == WholeWorkspaceStanding::Unchanged)
 }
 
-/// Compares the inclusion rules first, then every visible file, with `previous`.
-///
-/// The rules are the bytes of the repository ignore files the policy compiled. An ignore
-/// file whose bytes changed is a rules change even when it selects the same files.
-fn whole_workspace_standing(
+/// The current policy if the capture's inclusion rules still apply.
+fn matching_policy(
     root: &Path,
     previous: &PublishedWorkspace,
     configuration: &ConfigurationState,
     limits: WorkspaceIndexLimits,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<WholeWorkspaceStanding, RiftError> {
+) -> Result<Option<WorkspaceSourcePolicy>, RiftError> {
     let Some(previous_policy) = previous.source_policy.as_deref() else {
-        return Ok(WholeWorkspaceStanding::RulesChanged);
+        return Ok(None);
     };
     let policy = configuration.path_rules.policy(
         root,
@@ -4779,8 +4981,25 @@ fn whole_workspace_standing(
         cancelled,
     )?;
     if !policy.same_inclusion_rules(previous_policy) {
-        return Ok(WholeWorkspaceStanding::RulesChanged);
+        return Ok(None);
     }
+    Ok(Some(policy))
+}
+
+/// Compares the inclusion rules first, then every visible file, with `previous`.
+///
+/// The rules are the bytes of the repository ignore files the policy compiled. An ignore
+/// file whose bytes changed is a rules change even when it selects the same files.
+fn whole_workspace_standing(
+    root: &Path,
+    previous: &PublishedWorkspace,
+    configuration: &ConfigurationState,
+    limits: WorkspaceIndexLimits,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<WholeWorkspaceStanding, RiftError> {
+    let Some(policy) = matching_policy(root, previous, configuration, limits, cancelled)? else {
+        return Ok(WholeWorkspaceStanding::RulesChanged);
+    };
     if !previous.visible_refused.is_empty()
         || previous.reads.project_environment_moved()
         || !captured_build_paths_match(root, &previous.reads, cancelled)?
@@ -4930,7 +5149,7 @@ pub(crate) fn populate_search(published: &PublishedWorkspace, serves_reads: bool
     }
 }
 
-/// Builds what the next query and the next edit over `published` ask for, on the blocking pool,
+/// Builds what the next query and the next edit over `published` ask for, on the index workers,
 /// so neither waits for it.
 ///
 /// The query reads the symbol view. An edit replaces it, so none is built once `observed`, the
@@ -4953,23 +5172,19 @@ async fn prepare_behind(
     drop(published);
     if !(whole.edits_prepared() && whole.uses_prepared() && whole.counts_prepared()) {
         let span = rift_tracing::Span::current();
-        drop(tokio::task::spawn_blocking(move || {
-            whole
-                .content_cache()
-                .on_workers(|| span.in_scope(|| prepare_tables(&whole)));
+        drop(crate::blocking::prepare_index(&whole, move |whole| {
+            span.in_scope(|| prepare_tables(whole));
         }));
     }
     if index.view_prepared() {
         return;
     }
     let span = rift_tracing::Span::current();
-    let _ = tokio::task::spawn_blocking(move || {
-        index.content_cache().on_workers(|| {
-            span.in_scope(|| {
-                rift_tracing::traced!(component = "index", operation = "index.prepare_view", {
-                    index.prepare_view(&|| {
-                        observed.load(Ordering::SeqCst) > epoch || retired.strong_count() == 0
-                    });
+    let _ = crate::blocking::prepare_index(&index, move |index| {
+        span.in_scope(|| {
+            rift_tracing::traced!(component = "index", operation = "index.prepare_view", {
+                index.prepare_view(&|| {
+                    observed.load(Ordering::SeqCst) > epoch || retired.strong_count() == 0
                 });
             });
         });
@@ -5326,6 +5541,7 @@ impl LexicalLaneBounds {
 #[derive(Debug)]
 struct LexicalCommit {
     write: LexicalWrite,
+    head: CheckoutHead,
     /// The publication the write answers for. It names the tree revision the last
     /// transaction stamps, and derives the units the store is owed.
     published: Arc<PublishedWorkspace>,
@@ -5341,6 +5557,7 @@ impl LexicalCommit {
         let answers = VecDeque::from([published.reads.tree_revision().to_owned()]);
         Self {
             write,
+            head: CheckoutHead::Current,
             published,
             answers,
             files: None,
@@ -5356,6 +5573,7 @@ impl LexicalCommit {
         answers.drain(..past);
         let merged = Self {
             write: self.write.merged_with(newer.write),
+            head: newer.head,
             published: newer.published,
             answers,
             // One sync runs per workspace at a time: it holds the sync lock
@@ -5401,6 +5619,8 @@ struct LexicalBacklog {
     held: Option<LexicalCommit>,
     /// The tree revisions the running write answers for, while one runs.
     running: Vec<String>,
+    /// Number of completed turns, including failed writes.
+    settled: u64,
     /// Whether the running write covers the whole tree, while one runs.
     running_whole: bool,
     /// Why the store missed a commit, while it has. The next write then compares every file
@@ -5449,6 +5669,7 @@ impl LexicalBacklog {
 
     /// Records that the running write ended, success or failure.
     fn end_running(&mut self) {
+        self.settled = self.settled.wrapping_add(1);
         self.running.clear();
         self.running_whole = false;
         self.running_since = None;
@@ -5588,8 +5809,9 @@ impl LexicalCommitReport {
 
 #[cfg(test)]
 type HeldColdBatch = (
+    usize,
     tokio::sync::oneshot::Sender<()>,
-    std::sync::mpsc::Receiver<()>,
+    tokio::sync::oneshot::Receiver<()>,
 );
 
 /// The backlog and the wake-ups the lane's handles and its task share.
@@ -5598,7 +5820,7 @@ struct LexicalQueue {
     #[cfg(test)]
     first_base: OnceLock<WorkspaceRevision>,
     #[cfg(test)]
-    hold_after_edit: SyncMutex<Option<HeldColdBatch>>,
+    pauses: SyncMutex<VecDeque<HeldColdBatch>>,
     backlog: SyncMutex<LexicalBacklog>,
     /// Coalesce saves behind a whole write into one waiter for the latest HEAD.
     comparison_waiter: Arc<tokio::sync::Mutex<()>>,
@@ -5623,6 +5845,21 @@ struct QueuedEdits<'a> {
     configuration: &'a ConfigurationState,
 }
 
+#[cfg(test)]
+impl LexicalQueue {
+    async fn pause_before(&self, turn: usize) {
+        let hold = self
+            .pauses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front_if(|(at, _, _)| *at == turn);
+        if let Some((_, arrived, release)) = hold {
+            let _ = arrived.send(());
+            let _ = release.await;
+        }
+    }
+}
+
 impl rift_index::repository_generation::PublicationEdits for QueuedEdits<'_> {
     fn visible(&self) {
         self.queue.landed.notify_waiters();
@@ -5631,36 +5868,27 @@ impl rift_index::repository_generation::PublicationEdits for QueuedEdits<'_> {
     fn pending(
         &self,
         revision: &WorkspaceRevision,
+        commit: Option<&str>,
     ) -> Option<(Arc<rift_index::WorkspaceIndex>, BTreeSet<ProjectPath>)> {
-        let backlog = self.queue.locked();
-        let held = backlog.held.as_ref()?;
-        if held.published.reads.workspace_revision() == revision {
-            #[cfg(test)]
-            {
-                drop(backlog);
-                if let Some((arrived, release)) = self
-                    .queue
-                    .hold_after_edit
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
-                    let _ = arrived.send(());
-                    let _ = release.recv();
-                }
-            }
+        let mut backlog = self.queue.locked();
+        let held = backlog.held.as_mut()?;
+        // A save across a branch change keeps its place for the next checkout.
+        let CheckoutHead::Captured(captured) = &held.head else {
             return None;
-        }
-        let paths = held.write.changed_paths()?;
-        let published = Arc::clone(&held.published);
-        drop(backlog);
-        if self
-            .configuration
-            .index_configuration_differs(&published.configuration)
+        };
+        if captured.as_deref() != commit
+            || held.write.is_whole()
+            || held.published.reads.workspace_revision() == revision
+            || self
+                .configuration
+                .index_configuration_differs(&held.published.configuration)
         {
             return None;
         }
-        Some((published.reads.workspace_index_handle(), paths))
+        // Keep the publication queued for settlement. On failure the lane
+        // owes a full comparison. Only later paths need another replacement.
+        let paths = std::mem::replace(&mut held.write, LexicalWrite::Hold).named_paths()?;
+        Some((held.published.reads.workspace_index_handle(), paths))
     }
 }
 
@@ -5705,6 +5933,33 @@ pub(crate) struct LexicalLane {
 }
 
 impl LexicalLane {
+    /// A sync must leave the worker to a queued edit. A whole publication
+    /// can itself be waiting for this sync's seed lock.
+    pub(crate) async fn edits_first(&self) {
+        // Only the running and held writes at entry can delay this batch.
+        // A stream of later saves must not keep the seed lock forever.
+        let (start, count) = {
+            let queue = self.queue.locked();
+            (
+                queue.settled,
+                u64::from(!queue.running.is_empty()) + u64::from(queue.held.is_some()),
+            )
+        };
+        loop {
+            let landed = self.landed();
+            {
+                let queue = self.queue.locked();
+                if queue.ended
+                    || queue.whole_unwritten()
+                    || queue.settled.wrapping_sub(start) >= count
+                {
+                    return;
+                }
+            }
+            landed.await;
+        }
+    }
+
     pub(crate) fn track_reads(&self, activity: Arc<crate::http::IdleTracker>) {
         self.queue
             .activity
@@ -5933,17 +6188,28 @@ impl LexicalLane {
 pub(crate) struct LexicalHandoff {
     lane: LexicalLane,
     write: LexicalWrite,
+    head: CheckoutHead,
 }
 
 impl LexicalHandoff {
     pub(crate) const fn new(lane: LexicalLane, write: LexicalWrite) -> Self {
-        Self { lane, write }
+        Self {
+            lane,
+            write,
+            head: CheckoutHead::Current,
+        }
     }
 
     /// Hands the write to the lane for `published`, the candidate that just became
     /// current.
     fn hand_over(self, published: Arc<PublishedWorkspace>) {
-        self.lane.request(self.write, published);
+        if matches!(self.head, CheckoutHead::Captured(_)) {
+            let mut commit = LexicalCommit::new(self.write, published);
+            commit.head = self.head;
+            self.lane.hand(commit);
+        } else {
+            self.lane.request(self.write, published);
+        }
     }
 }
 
@@ -6236,6 +6502,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             write,
             published,
             files,
+            head,
             ..
         } = commit;
         let files = files.unwrap_or_default();
@@ -6259,30 +6526,46 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             let visibility = published.configuration.source_visibility();
             let commits_max = published.configuration.revisions_max();
             let counted = Arc::clone(&files);
+            #[cfg(test)]
+            let mut turns = 0..;
             let shared = self
                 .collection
-                .run_lending(
+                .run_steps(
                     "repository index publication",
                     self.cancellation.clone(),
-                    move |token, workers, capacity| {
+                    || {
+                        #[cfg(test)]
+                        let turn = turns.next().expect("next publication turn");
+                        async move {
+                            #[cfg(test)]
+                            if whole {
+                                self.queue.pause_before(turn).await;
+                            }
+                            Ok(None)
+                        }
+                    },
+                    move |token, _, capacity| async move {
                         let edits = QueuedEdits {
                             queue: &queue,
                             configuration: &configuration,
                         };
                         let work = rift_index::repository_generation::PublicationWork {
                             edits: whole.then_some(&edits),
-                            pool: Some(workers),
-                            capacity: Some(capacity),
+                            pool: None,
+                            capacity: Some(&capacity),
                             transaction,
                         };
-                        reads.publish_repository_generation_on(
-                            &policy,
-                            (bounds, work),
-                            refresh,
-                            changed.as_ref().map(|(base, paths)| (base, paths)),
-                            (&visibility, commits_max),
-                            (&counted, &|| token.is_cancelled()),
-                        )
+                        reads
+                            .workspace_index()
+                            .publish_in_turns(
+                                &policy,
+                                (bounds, work),
+                                refresh,
+                                changed.as_ref().map(|(base, paths)| (base, paths)),
+                                (&visibility, commits_max),
+                                (&counted, || token.is_cancelled(), head),
+                            )
+                            .await
                     },
                 )
                 .await
@@ -6730,7 +7013,8 @@ pub(crate) async fn run_index_supervisor(
 pub(crate) async fn prepare_initial_workspace(
     context: &IndexSupervisorContext,
 ) -> Result<(), RiftError> {
-    prepare_initial_workspace_with_epoch(context)
+    // Keep the discovery result out of every caller's future.
+    Box::pin(prepare_initial_workspace_with_epoch(context))
         .await
         .map_err(|failure| failure.error)
 }
@@ -6851,7 +7135,7 @@ async fn starting_preparation(
                 {
                     return Ok((preparation, current.configuration.clone()));
                 }
-                let configuration = ConfigurationState::accept(&root);
+                let configuration = current.configuration.reload(&root);
                 let (_, preparation) = empty_workspace_preparation_with_owner(
                     (&root, current.reads.workspace_index().namespace(), state),
                     limits,
@@ -7297,6 +7581,7 @@ fn prepare_initial_batch(
         total,
     } = batch.initial;
     let mut index = preparation.advance_to(total, &cancelled)?;
+    rift_index::read_turn();
     let (captured, mut last) =
         preparation.capture_prepared_paths(&index, &LastCapture::default(), &cancelled)?;
     let changes = captured.into_changes();
@@ -7413,6 +7698,7 @@ fn finish_initial_capture(
         rift_tracing::traced!(component = "index", operation = "index.prepare_reads", {
             candidate.reads.prepare_reads();
         });
+        rift_index::read_turn();
         candidate.prepare_first_map(cancelled)?;
     }
     let discovery_epoch = validation.discovery_epoch();
@@ -7803,14 +8089,16 @@ fn preparation_answer(
         return Ok(None);
     }
     let owed_whole = selection_moved || (complete && pending.is_unscoped());
-    let answer = if owed_whole {
+    let answer = if owed_whole && !pending.has_gap() {
         captured_build_paths_match(root, &candidate.reads, cancelled)?
             .then(|| Arc::clone(candidate))
     } else {
         answered_candidate(root, candidate, pending, observed_epoch, cancelled)
             .publication(candidate)?
     };
-    Ok(answer.map(|answer| (owed_whole, answer)))
+    // A watcher gap already signalled under a later epoch supplies the follow-up.
+    let queued = pending.scan == WorkspaceScan::GapQueued && candidate.epoch < observed_epoch;
+    Ok(answer.map(|answer| (owed_whole && !queued, answer)))
 }
 
 /// Publishes as [`publish_preparation_after`] documents. A complete batch whose
@@ -7830,7 +8118,7 @@ fn publish_preparation(
         writer: _writer,
         observed_epoch,
         answer,
-    } = enter_publication(validation, published, |pending, observed_epoch| {
+    } = compare_publication(validation, published, |pending, observed_epoch| {
         preparation_answer(
             root,
             candidate,
@@ -8009,6 +8297,13 @@ pub(crate) async fn prepare_commit_behind(
     context: &IndexSupervisorContext,
 ) -> Option<JoinHandle<()>> {
     let commit = context.validation.compared_commit()?;
+    prepare_commit_at(context, &commit).await
+}
+
+async fn prepare_commit_at(
+    context: &IndexSupervisorContext,
+    commit: &str,
+) -> Option<JoinHandle<()>> {
     // Do not claim the commit while the search rows are being written.
     // A client calls CommitPreparer::begin directly and can still claim it.
     if let Some(lane) = &context.lexical {
@@ -8028,7 +8323,7 @@ pub(crate) async fn prepare_commit_behind(
         lanes: &context.lanes,
         peers: context.peers.as_ref(),
     };
-    preparer.begin(&commit).await
+    preparer.begin(commit).await
 }
 
 /// Wait without holding a worker, a revision, or the supervisor's next turn.
@@ -8118,6 +8413,12 @@ impl CommitPreparer<'_> {
             current.expect_comparison();
         }
         let taken = current.reads.begin_preparation(commit)?;
+        #[cfg(test)]
+        if let Some((wanted, claimed)) = self.validation.watched_preparation.get()
+            && wanted == commit
+        {
+            claimed.notify_one();
+        }
         let validation = Arc::downgrade(self.validation);
         let found = whole_index_beneath(&current);
         let work = crate::peers::Yielding {
@@ -8672,7 +8973,8 @@ pub(crate) async fn rebuild_workspace(
 /// Work that does not ask for the whole workspace runs on the turn of an edit first, and so
 /// does work that asks for it while a read waits. When the capture finds that it needs a whole
 /// index, that turn ends and the same work is captured again on a turn that may build one.
-/// That happens once: no turn after the first is an edit's.
+/// A move of `HEAD` during capture also requires a whole capture at the new commit.
+/// No turn after the first is an edit's.
 async fn rebuild_captured<Capture: CaptureWorkspace + Send + 'static>(
     context: &IndexSupervisorContext,
     mut request: RebuildRequest,
@@ -8683,7 +8985,14 @@ async fn rebuild_captured<Capture: CaptureWorkspace + Send + 'static>(
     loop {
         match rebuild_on_turn(context, request, capture, trigger).await? {
             RebuildAttempt::Ended(outcome) => return Ok(outcome),
-            RebuildAttempt::NeedsWhole(again, used) => (request, capture) = (again, used),
+            RebuildAttempt::NeedsWhole(again, used, head) => {
+                // A retry skips the supervisor turn that normally starts the new
+                // commit alongside the build of the save that followed it.
+                if let Some(head) = head {
+                    drop(prepare_commit_at(context, &head).await);
+                }
+                (request, capture) = (again, used);
+            }
         }
     }
 }
@@ -8691,8 +9000,8 @@ async fn rebuild_captured<Capture: CaptureWorkspace + Send + 'static>(
 /// How one attempt of [`rebuild_captured`] ended.
 enum RebuildAttempt<Capture> {
     Ended(RebuildOutcome),
-    /// The request to capture again on the turn its work names, with the capture it runs.
-    NeedsWhole(RebuildRequest, Capture),
+    /// The request to capture again, its capture, and the new commit if `HEAD` moved.
+    NeedsWhole(RebuildRequest, Capture, Option<String>),
 }
 
 /// Captures and publishes `request` on the turn its work names.
@@ -8726,33 +9035,40 @@ async fn rebuild_on_turn<Capture: CaptureWorkspace + Send + 'static>(
         .peers
         .as_ref()
         .is_some_and(|peers| peers.is_main(&root));
-    let (captured, capture, captured_at) = tokio::select! {
+    let (captured, capture, captured_at, next_head) = tokio::select! {
         () = context.validation.cancellation.cancelled() => {
             return Ok(RebuildAttempt::Ended(RebuildOutcome::Cancelled));
         }
-        captured = context.lanes.collection.run("filesystem index rebuild", move || {
-            let _turn = capture_turn;
+        captured = context.lanes.collection.run_rebuild("filesystem index rebuild", capture_turn, move || {
             // Read HEAD on the edit worker, just before capturing files. The first
             // publication can still be using every Tokio blocking thread.
-            let captured_at = if is_main {
-                crate::peers::main_head(&root).map(|head| {
-                    let complete = request.work.completes(&head);
-                    (head, complete)
-                })
-            } else {
-                None
-            };
-            let captured = capture_rebuild_with(
-                &root,
-                limits,
-                &captured_state,
-                &captured_validation,
-                request,
-                &capture,
+            let captured_at = crate::peers::main_head(&root).map(|head| {
+                let complete = is_main && request.work.completes(&head);
+                (head, complete)
+            });
+            let mut moved = false;
+            let mut next_head = None;
+            let mut captured = capture_rebuild_with(
+                &root, limits, &captured_state, &captured_validation, request,
+                |root, limits, request| {
+                    let result = capture(root, limits, request)?;
+                    let after = crate::peers::main_head(root);
+                    if after.as_ref() == captured_at.as_ref().map(|(head, _)| head) {
+                        return Ok(result);
+                    }
+                    moved = true;
+                    next_head = after;
+                    Ok(WorkspaceCandidate::NeedsWhole { compared: false })
+                },
             )?;
-            Ok((captured, capture, captured_at))
+            if moved && let CapturedRebuild::NeedsWhole(again) = &mut captured {
+                again.work.escalate();
+            }
+            Ok((captured, capture, captured_at, next_head))
         }) => captured?,
     };
+    let head = CheckoutHead::Captured(captured_at.as_ref().map(|(head, _)| head.clone()));
+    let captured_at = captured_at.filter(|_| is_main);
     let outcome = match captured {
         CapturedRebuild::Candidate {
             published,
@@ -8763,7 +9079,7 @@ async fn rebuild_on_turn<Capture: CaptureWorkspace + Send + 'static>(
             let lexical = context
                 .lexical
                 .clone()
-                .map(|lane| LexicalHandoff::new(lane, write));
+                .map(|lane| LexicalHandoff { lane, write, head });
             let outcome =
                 publish_captured(context, published, change_set, work, lexical, turn).await?;
             if outcome == RebuildOutcome::Published {
@@ -8787,7 +9103,7 @@ async fn rebuild_on_turn<Capture: CaptureWorkspace + Send + 'static>(
             }
         }
         CapturedRebuild::NeedsWhole(again) => {
-            return Ok(RebuildAttempt::NeedsWhole(again, capture));
+            return Ok(RebuildAttempt::NeedsWhole(again, capture, next_head));
         }
         CapturedRebuild::Superseded => RebuildOutcome::Superseded,
         CapturedRebuild::Cancelled => RebuildOutcome::Cancelled,
@@ -8848,21 +9164,21 @@ async fn publish_captured(
     let root = context.root.clone();
     let published = Arc::clone(&context.published);
     let validation = Arc::clone(&context.validation);
-    let publication = context
-        .lanes
-        .collection
-        .run("filesystem index publication", move || {
-            let _turn = turn;
-            Ok(finish_rebuild(
-                &root,
-                &published,
-                &validation,
-                &candidate,
-                &change_set,
-                work,
-                lexical,
-            ))
-        });
+    let publication =
+        context
+            .lanes
+            .collection
+            .run_rebuild("filesystem index publication", turn, move || {
+                Ok(finish_rebuild(
+                    &root,
+                    &published,
+                    &validation,
+                    &candidate,
+                    &change_set,
+                    work,
+                    lexical,
+                ))
+            });
     tokio::select! {
         () = context.validation.cancellation.cancelled() => Ok(RebuildOutcome::Cancelled),
         outcome = publication => outcome,
@@ -9118,7 +9434,7 @@ pub(crate) fn publish_rebuild_after(
         writer: _writer,
         observed_epoch,
         answer: candidate,
-    } = enter_publication(validation, published, |pending, observed_epoch| {
+    } = compare_publication(validation, published, |pending, observed_epoch| {
         let answer = answered_candidate(root, candidate, pending, observed_epoch, &|| {
             validation.cancellation.is_cancelled()
         })
@@ -9231,8 +9547,8 @@ impl CandidateAnswer {
 /// candidate does not hold leaves it behind. A named whole-workspace observation compares
 /// the inclusion rules and the complete visible file set with the candidate: the same rules
 /// and files answer it, the same rules and other files leave a complete candidate behind,
-/// and other rules ask for a rescan. A pathless observation or a changed configuration
-/// asks for a rescan too.
+/// and other rules ask for a rescan. A watcher gap leaves a complete capture behind
+/// when its rules still hold. An explicit rescan or changed configuration supersedes it.
 ///
 /// Named full observations inspect the whole tree under [`WorkspaceIndexLimits`]. Other
 /// observations read one file state per retained path. Both run before publication takes the locks.
@@ -9248,6 +9564,22 @@ fn answered_candidate(
         Ok(true)
     ) {
         return CandidateAnswer::Rescan;
+    }
+    if pending.has_gap() && candidate.preparation.is_none() {
+        // Check the rules now and leave the file walk to the pending scan.
+        // Partial preparations still answer the files captured so far.
+        if candidate.configuration.file_state != configuration_file_state(root) {
+            return CandidateAnswer::Rescan;
+        }
+        let configuration = &candidate.configuration;
+        return match configuration
+            .index_limits(candidate.reads.workspace_limits())
+            .and_then(|limits| matching_policy(root, candidate, configuration, limits, cancelled))
+        {
+            Ok(Some(_)) => CandidateAnswer::Behind,
+            Ok(None) => CandidateAnswer::Rescan,
+            Err(error) => CandidateAnswer::Failed(error),
+        };
     }
     if pending.whole_waits {
         // The whole work waits for the Git index lock, so its answer comes later whatever
@@ -9812,7 +10144,7 @@ impl ConfigurationState {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::ConfigurationState;
+    use super::{ConfigurationFileState, ConfigurationState};
     use crate::failure::{McpErrorExt as _, WireFailure as _};
     use rift_core::{ProjectPath, SourceVisibility};
     use rift_error::errors;
@@ -9939,12 +10271,11 @@ pub(crate) mod tests {
         LANE_ATTEMPTS_MAX, LANE_WAIT_MAX, StoreDouble, wait_for_lane_poll,
     };
     use super::{
-        ChangeSet, ConfigurationFileState, IndexState, IndexValidation, LEXICAL_COMMIT_TIMEOUT,
-        LEXICAL_COMMIT_TIMEOUT_MAX, LEXICAL_HELD_PATHS_MAX, LEXICAL_HELD_REVISIONS_MAX,
-        LEXICAL_UNIT_COMMIT_BUDGET, LexicalCommitState, LexicalLane, LexicalWrite, PathChanges,
-        PublishedWorkspace, RebuildOutcome, RebuildRequest, WorkerLanes, WorkspaceCandidate,
-        build_workspace_candidate, commit_deadline, publish_rebuild, publish_rebuild_after,
-        record_rebuild_failure, unwatched,
+        ChangeSet, IndexState, IndexValidation, LEXICAL_COMMIT_TIMEOUT, LEXICAL_COMMIT_TIMEOUT_MAX,
+        LEXICAL_HELD_PATHS_MAX, LEXICAL_HELD_REVISIONS_MAX, LEXICAL_UNIT_COMMIT_BUDGET,
+        LexicalCommitState, LexicalLane, LexicalWrite, PathChanges, PublishedWorkspace,
+        RebuildOutcome, RebuildRequest, WorkerLanes, WorkspaceCandidate, build_workspace_candidate,
+        commit_deadline, publish_rebuild, publish_rebuild_after, record_rebuild_failure, unwatched,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -11117,6 +11448,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn lost_events_during_publication_leave_one_scan_owed() -> TestResult {
+        let fixture = publication_fixture()?;
+        let validation = &fixture.validation;
+        drop(validation.take_pending());
+        validation
+            .edit_during_comparison
+            .set(|validation| {
+                let current = validation.current_publication().expect("publication");
+                let roots = super::WatchRoots::at(current.reads.workspace_index().root());
+                let gap = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+                validation.observe_event(&roots, &gap).expect("gap");
+            })
+            .expect("comparison hook");
+        let before = validation.discovery_epoch();
+        assert_eq!(
+            publish_rebuild(fixture.root(), &fixture.state, validation, &fixture.after),
+            RebuildOutcome::Published
+        );
+        assert_eq!(
+            fixture.state.blocking_read().current.epoch,
+            fixture.after.epoch
+        );
+        assert_eq!(validation.discovery_epoch(), before + 2);
+        let next = validation.take_pending();
+        assert_eq!(next.epoch, fixture.after.epoch);
+        assert!(next.work.has_gap());
+        assert!(!next.work.covers_whole_workspace());
+        let owed = || futures_util::FutureExt::now_or_never(validation.check_requested.notified());
+        assert_eq!(owed(), Some(()));
+        assert_eq!(owed(), None);
+        Ok(())
+    }
+
+    #[test]
     fn a_rescan_during_comparison_still_invalidates_the_answer() -> TestResult {
         let fixture = publication_fixture()?;
         let validation = &fixture.validation;
@@ -12058,6 +12423,89 @@ pub(crate) mod tests {
         assert!(validation.watch_failed.load(Ordering::Acquire));
     }
 
+    /// When a gap names an inclusion rule, comparison alone cannot establish
+    /// the selection. The rebuild must check it before publishing.
+    fn policy_gap(root: &std::path::Path) -> Event {
+        Event::new(EventKind::Other)
+            .add_path(root.join(".gitignore"))
+            .set_flag(notify::event::Flag::Rescan)
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_lost_events_shares_one_pending_scan_and_keeps_edits() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path().canonicalize()?;
+        let file = root.join("lib.rs");
+        fs::write(&file, "pub fn before() {}")?;
+        let (validation, mut wake) = IndexValidation::new(100);
+        let state = installed_state(&root, &validation)?;
+        let roots = super::WatchRoots::resolve(&root)?;
+        let gap = policy_gap(&root);
+        let named = gap.clone().add_path(root.clone());
+        super::report_watch_outcome(&roots, &validation, Ok(gap.clone()));
+        wake.try_recv()?;
+        for _ in 0..10_000 {
+            super::report_watch_outcome(&roots, &validation, Ok(named.clone()));
+        }
+        assert_eq!(validation.observed_epoch(), 1);
+        assert_eq!(validation.discovery_epoch(), 10_001);
+        assert!(wake.try_recv().is_err());
+
+        fs::write(&file, "pub fn saved() {}")?;
+        let edit = event_at(EventKind::Modify(ModifyKind::Data(DataChange::Any)), &file);
+        super::report_watch_outcome(&roots, &validation, Ok(edit));
+        wake.try_recv()?;
+        fs::write(root.join("missed.rs"), "pub fn missed() {}")?;
+        for _ in 0..10_000 {
+            super::report_watch_outcome(&roots, &validation, Ok(gap.clone()));
+        }
+        assert_eq!(validation.observed_epoch(), 2);
+        assert_eq!(validation.discovery_epoch(), 20_002);
+        assert!(wake.try_recv().is_err());
+        {
+            let pending = validation.locked_pending();
+            assert!(pending.is_unscoped());
+            assert!(pending.files.contains(&ProjectPath::new("lib.rs")?));
+        }
+        assert_eq!(
+            rebuilt_through(&root, &state, &validation, None).await?,
+            RebuildOutcome::Published
+        );
+        let updated = state.read().await.snapshot().0;
+        assert_eq!(declarations_named(&updated, "saved")?, 1);
+        assert_eq!(declarations_named(&updated, "missed")?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn lost_events_after_a_scan_starts_or_fails_request_another_scan() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let roots = super::WatchRoots::resolve(&root)?;
+        let (validation, mut wake) = IndexValidation::new(100);
+        let gap = policy_gap(&root);
+        let folder = root.join("src");
+        fs::create_dir(&folder)?;
+        let created = event_at(EventKind::Create(CreateKind::Folder), &folder);
+        assert_eq!(validation.observe_event(&roots, &created)?, Some(1));
+        assert!(!validation.locked_pending().is_unscoped());
+        assert_eq!(validation.observe_event(&roots, &gap)?, Some(2));
+        wake.try_recv()?;
+        let first = validation.take_pending();
+        assert!(first.work.is_unscoped());
+        assert_eq!(validation.observe_event(&roots, &gap)?, Some(3));
+        validation.restore_pending(first.work);
+        assert_eq!(validation.observe_event(&roots, &gap)?, None);
+        wake.try_recv()?;
+        validation.restore_pending(validation.take_pending().work);
+        assert_eq!(validation.observe_event(&roots, &gap)?, Some(4));
+        wake.try_recv()?;
+        drop(wake);
+        assert!(validation.observe_event(&roots, &gap).is_err());
+        assert!(validation.watch_failed.load(Ordering::Acquire));
+        Ok(())
+    }
+
     #[test]
     fn pathless_rescan_event_schedules_a_whole_workspace_check() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -12066,12 +12514,15 @@ pub(crate) mod tests {
             IndexValidation::new(WorkspaceIndexLimits::default().files_max());
         let event = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
         let roots = super::WatchRoots::resolve(&root)?;
-        assert_eq!(validation.observe_event(&roots, &event)?, None);
+        for _ in 0..10_000 {
+            assert_eq!(validation.observe_event(&roots, &event)?, None);
+        }
         assert_eq!(validation.observed_epoch(), 0);
-        assert!(
-            futures_util::FutureExt::now_or_never(validation.check_requested.notified()).is_some(),
-            "a pathless rescan must request a full comparison"
-        );
+        assert_eq!(validation.discovery_epoch(), 10_000);
+        assert!(!validation.locked_pending().covers_whole_workspace());
+        let owed = || futures_util::FutureExt::now_or_never(validation.check_requested.notified());
+        assert_eq!(owed(), Some(()));
+        assert_eq!(owed(), None);
         Ok(())
     }
 
@@ -12203,6 +12654,100 @@ pub(crate) mod tests {
             "the moved selection is observed as it publishes"
         );
         assert!(context.validation.locked_pending().covers_whole_workspace());
+        Ok(())
+    }
+
+    #[test]
+    fn configured_record_size_controls_installed_python_owners() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        fs::write(
+            root.join("pyproject.toml"),
+            "[project]\ndependencies=['PyYAML>=6']\n",
+        )?;
+        fs::write(
+            root.join("app.py"),
+            "import yaml\ndef run(): return yaml.safe_load('a')\n",
+        )?;
+        let dist = root.join(".venv/lib/python3.12/site-packages/pyyaml-6.dist-info");
+        fs::create_dir_all(&dist)?;
+        let record = dist.join("RECORD");
+        let target =
+            rift_protocol::identity::SymbolAddress::parse("rift://symbol/python/yaml#safe_load")?;
+        for (limit, length, admitted) in [
+            ("8mb", 5 << 20, true),
+            ("1kb", 1025, false),
+            ("1kb", 1024, true),
+        ] {
+            fs::write(
+                root.join("rift.toml"),
+                format!("[dependencies.collection]\nrecord_size = '{limit}'\n"),
+            )?;
+            fs::write(&record, "yaml/__init__.py,,\n")?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&record)?
+                .set_len(length)?;
+            let current = stable_candidate(&root, 0)?;
+            assert!(current.configuration.is_accepted());
+            assert_eq!(
+                current
+                    .reads
+                    .workspace_index()
+                    .external_target_owner(&target)
+                    .is_some(),
+                admitted,
+                "{limit} with {length} bytes"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn excluded_distribution_metadata_is_a_watched_input() -> TestResult {
+        check_distribution_watch("")?;
+        check_distribution_watch("cafe\u{301}")
+    }
+
+    fn check_distribution_watch(folder: &str) -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let project = root.join(folder);
+        fs::create_dir_all(&project)?;
+        fs::write(
+            project.join("pyproject.toml"),
+            "[project]\nname='app'\nversion='1'\ndependencies=['PyYAML']\n",
+        )?;
+        fs::write(project.join("app.py"), "import yaml\n")?;
+        let dist = project.join(".venv/lib/python3.12/site-packages/pyyaml-6.dist-info");
+        fs::create_dir_all(&dist)?;
+        let record = dist.join("RECORD");
+        fs::write(&record, "yaml/__init__.py,,\n")?;
+        let current = stable_candidate(&root, 0)?;
+        let (validation, _events) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        validation.install_publication(&current);
+        let roots = super::WatchRoots::resolve(&root)?;
+        assert!(super::captured_build_paths_match(
+            &root,
+            &current.reads,
+            &|| false
+        )?);
+        fs::write(&record, "other.py,,\n")?;
+        assert!(!super::captured_build_paths_match(
+            &root,
+            &current.reads,
+            &|| false
+        )?);
+        assert_eq!(
+            super::watch_path_impact(
+                &roots,
+                &validation,
+                EventKind::Modify(ModifyKind::Any),
+                &record
+            ),
+            super::WatchImpact::WholeWorkspace
+        );
         Ok(())
     }
 
@@ -12701,9 +13246,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// Folder names a directory event carries: one plain, and one with a dot the way a file
-    /// name's extension has one.
-    const FOLDER_SPELLINGS: [&str; 2] = ["pkg", "pkg.v2"];
+    /// Folder names a directory event carries, including a dot and a decomposed accent.
+    const FOLDER_SPELLINGS: [&str; 3] = ["pkg", "pkg.v2", "cafe\u{301}"];
 
     /// A directory moved into the workspace reaches the watcher as one `Create(Any)` on
     /// Windows, with no event for the files it carries. It names a directory on disk, so
@@ -15013,26 +15557,51 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_unreadable_configuration_reads_as_missing() -> TestResult {
+    fn an_unreadable_configuration_differs_from_an_absent_one() -> TestResult {
         use std::os::unix::fs::PermissionsExt as _;
         let directory = tempfile::tempdir()?;
+        let missing = super::configuration_file_state(directory.path());
         let path = directory.path().join("rift.toml");
         fs::write(&path, "[providers.history]\nenabled = true\n")?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+        let opened = rift_server::open_configuration_file(&path);
         let file_state = super::configuration_file_state(directory.path());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-        assert_eq!(file_state, ConfigurationFileState::MissingOrUnreadable);
+        assert_eq!(missing, ConfigurationFileState::Missing);
+        match opened {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                assert_eq!(file_state, ConfigurationFileState::Unreadable);
+            }
+            // A privileged account can read mode 000. Also exercise the
+            // refusal with a path that no account can open as a file.
+            Ok(_) => {
+                assert!(matches!(
+                    file_state,
+                    ConfigurationFileState::Captured { .. }
+                ));
+                fs::remove_file(&path)?;
+                fs::create_dir(&path)?;
+                assert_eq!(
+                    super::configuration_file_state(directory.path()),
+                    ConfigurationFileState::Unreadable
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn unreadable_configuration_bytes_read_as_missing() -> TestResult {
+    fn a_directory_cannot_supply_default_settings() -> TestResult {
         let directory = tempfile::tempdir()?;
+        let missing = super::configuration_file_state(directory.path());
         fs::create_dir(directory.path().join("rift.toml"))?;
-        assert_eq!(
-            super::configuration_file_state(directory.path()),
-            ConfigurationFileState::MissingOrUnreadable
+        assert_ne!(super::configuration_file_state(directory.path()), missing);
+        assert!(
+            super::ConfigurationState::accept(directory.path())
+                .accepted
+                .is_err()
         );
         Ok(())
     }
@@ -15403,6 +15972,106 @@ pub(crate) mod tests {
             assert_eq!(published.epoch, validation.observed_epoch());
             assert_eq!(declarations_named(&published, "fresh")?, 1);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_events_after_each_file_read_let_every_capture_publish() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path().canonicalize()?;
+        let file = root.join("lib.rs");
+        fs::write(&file, "pub fn before() {}")?;
+        let (validation, mut wake) = IndexValidation::new(100);
+        let state = installed_state(&root, &validation)?;
+        let lanes = WorkerLanes::isolated(1);
+        let context = cancellation_context(&root, &validation, &state, &lanes);
+        let gap = policy_gap(&root);
+        let roots = super::WatchRoots::resolve(&root)?;
+        fs::write(&file, "pub fn first() {}")?;
+        validation.observe_event(&roots, &gap)?;
+        for (now, later) in [
+            ("first", "second"),
+            ("second", "third"),
+            ("third", "fourth"),
+        ] {
+            wake.try_recv()?;
+            let request = validation.take_pending();
+            let epoch = request.epoch;
+            assert!(request.work.is_unscoped());
+            let watching = Arc::clone(&validation);
+            let report = gap.clone();
+            let watched = roots.clone();
+            rift_index::on_catalog_read(
+                &file,
+                Box::new(move || {
+                    assert_eq!(
+                        watching
+                            .observe_event(&watched, &report)
+                            .expect("gap during read"),
+                        Some(epoch + 1)
+                    );
+                }),
+            );
+            let observing = Arc::clone(&validation);
+            let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
+                let candidate = build_workspace_candidate(root, limits, request)?;
+                if matches!(candidate, WorkspaceCandidate::Stable { .. }) {
+                    assert_eq!(
+                        observing.observed_epoch(),
+                        epoch + 1,
+                        "gap after the file read"
+                    );
+                    fs::write(root.join("lib.rs"), format!("pub fn {later}() {{}}"))
+                        .expect("later save");
+                    let report = policy_gap(root);
+                    assert_eq!(
+                        observing.observe_event(&super::WatchRoots::at(root), &report)?,
+                        None
+                    );
+                }
+                Ok(candidate)
+            };
+            assert_eq!(
+                super::rebuild_workspace(&context, request, capture).await?,
+                RebuildOutcome::Published
+            );
+            let current = state.read().await.snapshot().0;
+            assert_eq!(current.epoch, epoch);
+            assert_eq!(declarations_named(&current, now)?, 1);
+            assert_eq!(declarations_named(&current, later)?, 0);
+            assert_eq!(validation.superseded_after(epoch), Some(epoch + 1));
+        }
+        wake.try_recv()?;
+        let last = validation.take_pending();
+        assert!(last.work.is_unscoped());
+        assert_eq!(
+            super::rebuild_workspace(&context, last, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        let current = state.read().await.snapshot().0;
+        assert_eq!(current.epoch, validation.observed_epoch());
+        assert_eq!(declarations_named(&current, "fourth")?, 1);
+        assert!(wake.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lost_events_do_not_accept_changed_inclusion_rules() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn first() {}")?;
+        let (validation, _wake) = IndexValidation::new(100);
+        let state = installed_state(root, &validation)?;
+        let candidate = stable_candidate(root, validation.observe_whole_workspace()?)?;
+        drop(validation.take_pending());
+        fs::write(root.join(".gitignore"), "lib.rs\n")?;
+        let gap = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        validation.observe_event(&super::WatchRoots::at(root), &gap)?;
+        assert_eq!(
+            publish_rebuild(root, &state, &validation, &candidate),
+            RebuildOutcome::Superseded
+        );
+        assert_eq!(state.blocking_read().current.epoch, 0);
         Ok(())
     }
 
@@ -19584,32 +20253,79 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_queued_edit_writes_between_the_first_publications_transactions() -> TestResult {
+        check_queued_edit(None).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_before_the_first_import_precedes_it() -> TestResult {
+        check_queued_edit(Some(0)).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_after_the_first_import_precedes_the_second() -> TestResult {
+        check_queued_edit(Some(1)).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_is_searchable_between_files_of_the_first_commit() -> TestResult {
+        // Queue the edit after a batch of the first commit. A writer that
+        // yields only between commits has already stored that entire commit.
+        tokio::time::timeout(Duration::from_secs(120), queued_edit(Some(0), 64)).await?
+    }
+
+    fn hold_one_batch(
+        lane: &LexicalLane,
+        turn: usize,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, waiting) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        lane.queue
+            .pauses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((turn, arrived, held));
+        (waiting, release)
+    }
+
+    async fn check_queued_edit(commits: Option<usize>) -> TestResult {
+        tokio::time::timeout(Duration::from_secs(120), queued_edit(commits, 0)).await?
+    }
+
+    async fn queued_edit(commits: Option<usize>, historical_files: usize) -> TestResult {
+        let import = commits.is_some();
         let directory = pinned_workspace()?;
         let root = directory.path();
         rift_history::fixture::init(root);
         fs::write(root.join("d.rs"), "pub fn later() {}\n")?;
+        if import {
+            let path = |number| root.join(format!("old{number}.rs"));
+            for number in 0..historical_files {
+                fs::write(path(number), "pub fn previous() {}")?;
+            }
+            rift_history::fixture::commit_all(root, "first");
+            for number in 0..historical_files {
+                fs::remove_file(path(number))?;
+            }
+        }
         write_three_files(root)?;
-        let collection = WorkerLanes::isolated(1).collection;
-        let worker = Arc::clone(&collection.operations).acquire_owned().await?;
+        if import {
+            rift_history::fixture::commit_all(root, "second");
+        }
         let (server, mut context, _invalidations) =
-            crate::server::RiftMcp::with_test_writer(root, collection, ONE_FILE_PER_PART).await?;
+            crate::server::RiftMcp::with_test_writer(root, ONE_FILE_PER_PART).await?;
         let lane = context.lexical.clone().ok_or("missing writer")?;
-        let (arrived, waiting) = tokio::sync::oneshot::channel();
-        let (release, held) = std::sync::mpsc::channel();
-        *lane
-            .queue
-            .hold_after_edit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((arrived, held));
+        // Pause outside the worker, just before the save poll, then again
+        // before any further import or search batch can run.
+        let turn = 1 + commits.unwrap_or_default() + usize::from(historical_files > 0);
+        let (started, resume) = hold_one_batch(&lane, turn);
+        let (waiting, release) = hold_one_batch(&lane, turn + 1);
         let reader = HeldContextReader::install(&mut context);
         pending_complete_publication(&context).await?;
-        // The first write has left the queue and cannot yet derive its first file.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !lane.queue.locked().running_whole {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
+        started.await?;
+        check_turns(root, commits, 0)?;
         fs::write(root.join("c.rs"), "pub fn edited() {}\n")?;
         context
             .validation
@@ -19630,8 +20346,17 @@ pub(crate) mod tests {
             &edited.configuration,
         );
         let reads = Arc::clone(&edited.reads);
-        drop(worker);
-        tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await??;
+        resume.send(()).map_err(|()| "writer stopped before save")?;
+        waiting.await?;
+        check_turns(root, commits, 1)?;
+        if import {
+            compare_with_head(root, &reads)?;
+        }
+        let source = reads
+            .workspace_index()
+            .file(&ProjectPath::new("c.rs")?)
+            .ok_or("source")?;
+        assert_eq!(source.source(), "pub fn edited() {}\n");
         assert_eq!(lane.commit_state(&revision), LexicalCommitState::Committing);
         {
             assert!(reads.repository_generation(&policy)?.is_none());
@@ -19649,9 +20374,9 @@ pub(crate) mod tests {
             assert_eq!(reads.workspace_index().symbols("edited")?.len(), 1);
         }
         let outcome = server.check_partial_search(&edited).await;
-        release.send(())?;
+        release.send(()).map_err(|()| "writer stopped after save")?;
         outcome?;
-        commit_state_within_bound(&lane, &revision, LexicalCommitState::Settled).await?;
+        lane.write_finished(&revision, "saved edit").await?;
         server.check_completed_search(|| reader.release()).await?;
         assert_eq!(
             lane.queue.first_base.get(),
@@ -19669,13 +20394,39 @@ pub(crate) mod tests {
             )?;
             assert_eq!(!hits.matches().is_empty(), expected, "{word}");
         }
-        check_edited_row_order(root, &revision)
+        check_edited_row_order(root, &revision, import)
     }
 
-    fn check_edited_row_order(root: &std::path::Path, revision: &str) -> TestResult {
+    fn check_turns(root: &std::path::Path, expected: Option<usize>, edits: usize) -> TestResult {
         let path = rift_index::WorkspaceContentCache::repository_database_path(root)?
             .ok_or("repository")?;
         let db = rusqlite::Connection::open(path)?;
+        // A commit has its Git id as its revision. Its files are durable
+        // between turns, but the retained set changes only after both commits.
+        let (published, commits, staged): (i64, i64, i64) = db.query_row(
+            "SELECT (SELECT count(*) FROM repo_commits),
+                    (SELECT count(*) FROM repo_generations WHERE revision=git_commit), count(*)
+             FROM repo_paths p JOIN repo_stages s USING(generation)
+             JOIN repo_generations g ON g.id=p.generation WHERE g.revision IS NOT g.git_commit",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(published, 0);
+        assert_eq!(commits, i64::try_from(expected.unwrap_or_default())?);
+        assert_eq!(
+            staged,
+            i64::from(expected.is_none()) + i64::try_from(edits)?
+        );
+        Ok(())
+    }
+
+    fn check_edited_row_order(root: &std::path::Path, revision: &str, import: bool) -> TestResult {
+        let path = rift_index::WorkspaceContentCache::repository_database_path(root)?
+            .ok_or("repository")?;
+        let db = rusqlite::Connection::open(path)?;
+        let commits: i64 =
+            db.query_row("SELECT count(*) FROM repo_commits", [], |row| row.get(0))?;
+        assert_eq!(commits, if import { 2 } else { 0 });
         let mut query = db.prepare(
             "SELECT l.path, CAST(b.bytes AS TEXT) FROM repo_views v
              JOIN repo_live l ON l.view=v.id
@@ -19689,13 +20440,141 @@ pub(crate) mod tests {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0].0, "a.rs");
+        assert_eq!(rows[usize::from(import)].0, "a.rs");
         assert_eq!(
-            rows[1],
+            rows[usize::from(!import)],
             ("c.rs".to_owned(), "pub fn edited() {}\n".to_owned())
         );
         assert_eq!(rows[2].0, "b.rs");
         assert_eq!(rows[3].0, "d.rs");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_public_seed_can_be_awaited_on_the_runtime_thread() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        write_three_files(root)?;
+        rift_history::fixture::commit_all(root, "first");
+        let published = stable_candidate(root, 0)?;
+        let cache = rift_index::WorkspaceContentCache::default().for_workspace(root)?;
+        let visibility = published.configuration.source_visibility();
+        published
+            .reads
+            .seed_repository_generations(
+                &visibility,
+                1,
+                "public",
+                &cache,
+                (&Arc::default(), || false),
+            )
+            .await?;
+        let view = cache
+            .repository_view(published.reads.workspace_index().namespace(), "public")?
+            .ok_or("repository")?
+            .selecting(&visibility);
+        let head = crate::peers::main_head(root).ok_or("commit")?;
+        assert!(view.commit(&head)?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_sync_waits_only_for_the_writes_already_queued() -> TestResult {
+        use futures_util::FutureExt as _;
+        let directory = pinned_workspace()?;
+        let published = three_file_publication(directory.path())?;
+        let lane = LexicalLane {
+            queue: Arc::default(),
+        };
+        let queue = || {
+            let commit = super::LexicalCommit::new(LexicalWrite::Hold, Arc::clone(&published));
+            drop(lane.queue.locked().hand(commit));
+        };
+        queue();
+        drop(lane.queue.locked().take_next());
+        queue();
+        let mut wait = std::pin::pin!(lane.edits_first());
+        for turn in 0..2 {
+            assert!(wait.as_mut().now_or_never().is_none(), "turn {turn}");
+            lane.queue.locked().end_running();
+            drop(lane.queue.locked().take_next());
+            queue();
+            lane.queue.landed.notify_waiters();
+        }
+        assert!(
+            wait.as_mut().now_or_never().is_some(),
+            "later saves must wait"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_first_commit_during_capture_requires_a_new_snapshot() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        write_three_files(root)?;
+        let (mut context, _invalidations) = initial_preparation_context(root)?;
+        let _reader = HeldContextReader::install(&mut context);
+        pending_complete_publication(&context).await?;
+        fs::write(root.join("c.rs"), "pub fn edited() {}")?;
+        context
+            .validation
+            .observe_paths([ProjectPath::new("c.rs")?])?;
+        let request = context.validation.take_pending();
+        let capture = super::workspace_capture();
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        let outcome = super::rebuild_workspace(
+            &context,
+            request,
+            move |root: &std::path::Path, limits, request: &RebuildRequest| {
+                let result = capture(root, limits, request)?;
+                if matches!(result, WorkspaceCandidate::Stable { .. })
+                    && !changed.swap(true, Ordering::SeqCst)
+                {
+                    fs::write(root.join("a.rs"), "pub fn committed() {}")
+                        .expect("write at checkout");
+                    rift_history::fixture::commit_all(root, "first");
+                }
+                Ok(result)
+            },
+        )
+        .await?;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let reads = Arc::clone(&context.published.read().await.current.reads);
+        assert_eq!(reads.workspace_index().symbols("committed")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_keeps_its_head_and_only_new_paths_replace_earlier_rows() -> TestResult {
+        use rift_index::repository_generation::PublicationEdits as _;
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        let first = three_file_publication(root)?;
+        let queue = super::LexicalQueue::default();
+        let edits = super::QueuedEdits {
+            queue: &queue,
+            configuration: &first.configuration,
+        };
+        let mut revision = first.revision;
+        for (path, head) in [("a.rs", None), ("b.rs", Some("new"))] {
+            fs::write(root.join(path), "pub fn updated() {}")?;
+            let next = stable_candidate(root, 1)?;
+            let paths = [ProjectPath::new(path)?]
+                .into_iter()
+                .collect::<BTreeSet<_>>();
+            let newest = next.revision;
+            let mut save = super::LexicalCommit::new(LexicalWrite::Paths(paths.clone()), next);
+            save.head = super::CheckoutHead::Captured(head.map(str::to_owned));
+            drop(queue.locked().hand(save));
+            assert!(edits.pending(&revision, Some("old")).is_none());
+            let (index, written) = edits.pending(&revision, head).ok_or("missing save")?;
+            assert_eq!(written, paths);
+            assert_eq!(index.tree_revision(), newest.to_string());
+            revision = newest;
+        }
         Ok(())
     }
 
@@ -20124,6 +21003,86 @@ pub(crate) mod tests {
             let policy = published.source_policy.as_deref().ok_or("a policy")?;
             assert_eq!(policy.visible(&root.join("absent.rs")), moves, "{hidden}");
             current = published;
+        }
+        Ok(())
+    }
+
+    /// Two declarations in one committed file. Use a small budget in memory
+    /// so the same comparison can be tested on both sides of the limit.
+    pub(crate) fn declaration_workspace() -> TestResult<tempfile::TempDir> {
+        use rift_history::fixture::{commit_all, init};
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\n",
+        )?;
+        commit_all(root, "initial");
+        fs::create_dir(root.join("src"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn first() {}\npub fn second() {}\n",
+        )?;
+        commit_all(root, "add two functions");
+        Ok(directory)
+    }
+
+    pub(crate) fn declaration_configuration(
+        root: &std::path::Path,
+        count: u64,
+    ) -> ConfigurationState {
+        let mut state = ConfigurationState::accept(root);
+        let config = state.accepted.as_mut().expect("settings");
+        config.server.limits.memory =
+            rift_protocol::configuration::ByteSize::from_bytes(8 * 3072 * count);
+        state
+    }
+
+    #[test]
+    fn checkout_and_saved_revision_share_the_declaration_limit() -> TestResult {
+        let directory = declaration_workspace()?;
+        let root = directory.path();
+        let repository = rift_history::Repository::open(root)?;
+        let revision = repository.resolve("HEAD")?;
+        let path = ProjectPath::new("src/lib.rs")?;
+        let source = fs::read_to_string(root.join(path.as_str()))?;
+        for count in [1, 2] {
+            let state = declaration_configuration(root, count);
+            let limits = state.index_limits(WorkspaceIndexLimits::default())?;
+            fs::write(root.join(path.as_str()), &source)?;
+            let checkout = rift_index::WorkspaceIndex::build(
+                root,
+                limits,
+                &state.source_visibility(),
+                &state.text_inclusion(),
+            )?;
+            fs::write(root.join(path.as_str()), "pub fn later() {}\n")?;
+            let saved = rift_index::WorkspaceIndex::at_revision(
+                &repository,
+                &revision,
+                limits,
+                &state.source_visibility(),
+            )?;
+            for index in [&checkout, &saved] {
+                assert_eq!(
+                    index.text_file(&path).expect("committed file").content(),
+                    source
+                );
+                assert_eq!(
+                    index.file(&path).map(|file| file.syntax().symbols().len()),
+                    (count == 2).then_some(2)
+                );
+                assert_eq!(
+                    index
+                        .warnings()
+                        .iter()
+                        .any(|warning| warning.path() == &path
+                            && warning.reason().contains("server.limits.memory")),
+                    count == 1
+                );
+            }
         }
         Ok(())
     }
@@ -20889,11 +21848,66 @@ pub(crate) mod tests {
             release_receiver
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .recv()
+                .recv_timeout(std::time::Duration::from_secs(120))
                 .expect("the test releases the held capture");
             scan(root, limits, request)
         };
         (capture, started_receiver, release)
+    }
+
+    #[tokio::test]
+    async fn a_saved_edit_finishes_its_capture_before_a_queued_read() -> TestResult {
+        use std::sync::atomic::AtomicBool;
+        use tokio::time::timeout;
+
+        const WATCHDOG: Duration = Duration::from_secs(60);
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn first() {}")?;
+        let (validation, _events) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        let published = Arc::new(RwLock::new(IndexState {
+            current: stable_candidate(root, 0)?,
+            failure: None,
+        }));
+        let lanes = WorkerLanes::isolated(1);
+        let context = cancellation_context(root, &validation, &published, &lanes);
+        fs::write(root.join("lib.rs"), "pub fn edited() {}")?;
+        validation.observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
+        let finished = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&finished);
+        let (scan, mut started, release) = held_capture();
+        let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
+            let result = scan(root, limits, request)?;
+            rift_index::read_turn();
+            let _ = rayon::yield_now();
+            ended.store(true, Ordering::Release);
+            Ok(result)
+        };
+        let mut edit = Box::pin(super::rebuild_workspace(
+            &context,
+            validation.take_pending(),
+            capture,
+        ));
+        tokio::select! {
+            result = &mut edit => return Err(format!("edit ended before capture: {result:?}").into()),
+            signal = timeout(WATCHDOG, started.recv()) => signal?.ok_or("capture closed")?,
+        }
+        let mut read = Box::pin(
+            lanes
+                .read
+                .run("queued read", move || Ok(finished.load(Ordering::Acquire))),
+        );
+        tokio::select! {
+            biased;
+            result = &mut read => return Err(format!("edit holds the only worker: {result:?}").into()),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(lanes.read.operations.available_permits(), 0);
+        release.send(())?;
+        assert!(timeout(WATCHDOG, read).await??, "read interrupted the save");
+        assert_eq!(timeout(WATCHDOG, edit).await??, RebuildOutcome::Published);
+        Ok(())
     }
 
     #[tokio::test]
@@ -21512,9 +22526,21 @@ pub(crate) mod tests {
 
         let index = reads.workspace_index();
         let context = reads.local_context()?;
+        // Cargo can establish a root module after the syntax documents
+        // were created. Read its candidates as well as the parsed names.
+        let mut modules = BTreeMap::<String, BTreeSet<_>>::new();
+        for id in index.symbol_view()?.established_identities() {
+            let path = id.path();
+            if path.declarations().is_empty()
+                && let Some(name) = path.module().last()
+            {
+                names.insert(name.clone());
+                modules.entry(name.clone()).or_default().insert(id.clone());
+            }
+        }
         let mut symbol_reads = BTreeMap::new();
         for name in &names {
-            let mut declared = BTreeSet::new();
+            let mut declared = modules.remove(name).unwrap_or_default();
             for matched in index.symbols(name)? {
                 if let Some(id) = index.assembled_symbol(matched)?.identity() {
                     declared.insert(id.clone());
@@ -21733,6 +22759,23 @@ pub(crate) mod tests {
         Ok(added)
     }
 
+    fn assert_crate_members(facts: &PublishedFacts, function: &str) {
+        let root = "rift://symbol/rust/beacon";
+        let members = facts
+            .edges
+            .iter()
+            .map(|(from, to, kind, ..)| {
+                assert_eq!(from, root);
+                assert_eq!(kind, r#""contains""#);
+                to.as_str()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            members,
+            [format!("{root}#Beacon"), format!("{root}#{function}")]
+        );
+    }
+
     /// A native workspace watcher publishes complete facts equal to a cold build.
     ///
     /// The startup publication is the first whose held bytes equal a cold build's, read once
@@ -21766,10 +22809,7 @@ pub(crate) mod tests {
             "fixture must carry documentation references"
         );
         let cold_a_facts = published_facts(&cold_a)?;
-        assert!(
-            cold_a_facts.edges.is_empty(),
-            "fixture semantic edges are empty"
-        );
+        assert_crate_members(&cold_a_facts, "old");
 
         let (context, invalidations) = initial_preparation_context(root)?;
         let validation = Arc::clone(&context.validation);
@@ -21810,6 +22850,7 @@ pub(crate) mod tests {
                 "changed fixture must retain documentation references"
             );
             let expected_facts = published_facts(&cold_b)?;
+            assert_crate_members(&expected_facts, "new");
             let expected = &expected_facts.held_bytes;
             // Start the publication bound when the server observes the native event.
             let epoch = tokio::time::timeout(LANE_WAIT_MAX, added.recv())

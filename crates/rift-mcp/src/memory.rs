@@ -18,6 +18,12 @@ struct Reservations {
     #[cfg(test)]
     peak: usize,
     pending: Vec<(u64, u64)>,
+    /// There is one analysis turn for the whole process. Its reservation
+    /// counts against other work but cannot block that same turn.
+    history: Option<u64>,
+    /// Changes only when another operation returns space. Dropping the
+    /// failed comparison itself must not immediately wake its retry.
+    releases: u64,
 }
 
 impl Reservations {
@@ -117,15 +123,22 @@ impl MemoryBudget {
     /// An idle publication can exceed the limit indefinitely. Give way only
     /// when an operation needs the memory or still holds a reservation.
     pub(crate) fn blocks_history(&self) -> bool {
-        self.pressure.load(Ordering::Acquire) > 0
-            || (!self.fits() && !self.reservations().pending.is_empty())
+        if self.pressure.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        if self.fits() {
+            return false;
+        }
+        let held = self.reservations();
+        held.pending.iter().any(|(id, _)| Some(*id) != held.history)
     }
 
     /// Wait without the store writer, so a sync can take it in the meantime.
-    pub(crate) async fn history_ready(&self) {
+    pub(crate) async fn history_ready(&self, blocked: Option<u64>) {
         loop {
             let released = self.released.notified();
-            if !self.blocks_history() {
+            let changed = blocked != Some(self.reservations().releases);
+            if changed && !self.blocks_history() {
                 return;
             }
             released.await;
@@ -165,6 +178,11 @@ impl MemoryBudget {
     /// keeps its own admission until it finishes.
     pub(crate) fn has_competing_work(&self) -> bool {
         self.reservations().pending.len() > 1
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn released_reservation(&self) {
+        self.released.notified().await;
     }
 
     #[cfg(test)]
@@ -227,15 +245,47 @@ impl MemoryBudget {
     /// already has its permit, so growing it must never wait for another worker.
     pub(crate) fn listing(
         self: &Arc<Self>,
-    ) -> impl Fn(usize) -> Result<(), RiftError> + Send + Sync + use<> {
-        let reservation = Reservation {
+    ) -> impl Fn(usize, usize) -> Result<(), RiftError> + Send + Sync + use<> {
+        let budget = Arc::clone(self);
+        let reservation = OnceLock::new();
+        move |add, release| {
+            if add == 0 && reservation.get().is_none() {
+                return Ok(());
+            }
+            reservation
+                .get_or_init(|| budget.comparison_reservation())
+                .adjust(add, release, None)
+        }
+    }
+
+    /// The caller holds the sole analysis turn. One commit can still
+    /// finish above budget when no other operation needs the memory.
+    pub(crate) fn history_comparison<'a>(
+        self: &'a Arc<Self>,
+        blocked: &'a OnceLock<u64>,
+    ) -> impl Fn(usize, usize) -> Result<(), RiftError> + Sync + 'a {
+        let reservation = OnceLock::new();
+        move |add: usize, release| {
+            if add > release {
+                self.release_objects(u64::try_from(add - release).unwrap_or(u64::MAX));
+            }
+            let held = reservation.get_or_init(|| {
+                let held = self.comparison_reservation();
+                self.reservations().history = held.id;
+                held
+            });
+            held.adjust(add, release, Some(blocked))
+        }
+    }
+
+    fn comparison_reservation(self: &Arc<Self>) -> Reservation {
+        Reservation {
             budget: Arc::clone(self),
             id: self.reserve(0, false),
             pressure: false,
             shared: None,
             exclusive: None,
-        };
-        move |bytes| reservation.grow(u64::try_from(bytes).unwrap_or(u64::MAX))
+        }
     }
 
     fn release_objects(&self, bytes: u64) {
@@ -288,6 +338,25 @@ impl MemoryBudget {
             workspace.stop_idle_engines().await;
             rift_tracing::forget_memory_sample();
         }
+    }
+
+    /// Reserve cold startup before spawning. Live engine RSS consumes the
+    /// reservation through the same observation as any other operation.
+    pub(crate) fn python_engine(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<rift_server::PythonMemoryGuard, RiftError> {
+        let id = self
+            .reserve(bytes, true)
+            .ok_or_else(|| errors::core::server_memory_limit().error())?;
+        let reservation = Reservation {
+            budget: Arc::clone(self),
+            id: Some(id),
+            pressure: false,
+            shared: None,
+            exclusive: None,
+        };
+        Ok(Box::new(move || reservation.budget.fits()))
     }
 
     async fn shared(&self) -> OwnedRwLockReadGuard<()> {
@@ -371,15 +440,67 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
-    fn grow(&self, bytes: u64) -> Result<(), RiftError> {
+    /// A read borrows the unspent part of the build's reservation. Live
+    /// bytes stay charged. Only an exclusive build can lend under pressure
+    /// when even the read's working space would exceed the budget.
+    pub(crate) fn lend_batch(&mut self) -> bool {
+        let bytes = rift_search::sparql::COMPUTED_BYTES_MAX as u64;
         let mut held = self.budget.reservations();
         let used = (self.budget.used)();
         let pending = held.observe(used);
-        if used.saturating_add(pending).saturating_add(bytes) > self.budget.limit {
-            return errors::core::server_memory_limit().fail();
+        let Some((_, remaining)) = held.pending.iter_mut().find(|(id, _)| Some(*id) == self.id)
+        else {
+            return false;
+        };
+        let available = self
+            .budget
+            .limit
+            .saturating_sub(used.saturating_add(pending - *remaining));
+        // Growth already charged to this operation need not be reserved a
+        // second time. Transfer the part still available to the paused build.
+        if self.exclusive.is_none() {
+            if available < crate::blocking::WORKER_STACK_BYTES as u64 {
+                return false;
+            }
+            *remaining = bytes.min(available);
+        } else {
+            *remaining = bytes;
         }
-        if let Some((_, remaining)) = held.pending.iter_mut().find(|(id, _)| Some(*id) == self.id) {
-            *remaining = remaining.saturating_add(bytes);
+        true
+    }
+
+    /// Return the matching workspace before requesting an answer. Live
+    /// growth may already have consumed part of the estimate.
+    fn adjust(
+        &self,
+        add: usize,
+        release: usize,
+        blocked: Option<&OnceLock<u64>>,
+    ) -> Result<(), RiftError> {
+        let add = u64::try_from(add).unwrap_or(u64::MAX);
+        let release = u64::try_from(release).unwrap_or(u64::MAX);
+        let mut held = self.budget.reservations();
+        let used = (self.budget.used)();
+        let pending = held.observe(used);
+        let Some(position) = held.pending.iter().position(|(id, _)| Some(*id) == self.id) else {
+            return Ok(());
+        };
+        let returned = release.min(held.pending[position].1);
+        let extra = add.saturating_sub(returned);
+        if extra != 0 && used.saturating_add(pending).saturating_add(extra) > self.budget.limit {
+            let Some(wait) = blocked else {
+                return errors::core::server_memory_limit().fail();
+            };
+            if held.pending.len() > 1 || self.budget.pressure.load(Ordering::Acquire) != 0 {
+                let _ = wait.set(held.releases);
+                return errors::core::server_memory_limit().fail();
+            }
+        }
+        let remaining = &mut held.pending[position].1;
+        *remaining = (*remaining - returned).saturating_add(add);
+        if returned > add && blocked.is_none() {
+            held.releases = held.releases.wrapping_add(1);
+            self.budget.released.notify_waiters();
         }
         Ok(())
     }
@@ -394,12 +515,23 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        // A retry that sees the new release count must not still see
+        // this client's pressure and wait for a second release.
+        let pressure = self.pressure;
+        self.end_pressure();
         if let Some(id) = self.id {
             let mut held = self.budget.reservations();
             held.observe((self.budget.used)());
             held.pending.retain(|(active, _)| *active != id);
+            if held.history == Some(id) {
+                held.history = None;
+            } else {
+                held.releases = held.releases.wrapping_add(1);
+            }
+        } else if pressure {
+            let mut held = self.budget.reservations();
+            held.releases = held.releases.wrapping_add(1);
         }
-        self.end_pressure();
         self.budget.released.notify_waiters();
     }
 }
@@ -442,16 +574,63 @@ mod tests {
         assert!(budget.reservations().pending.is_empty());
     }
 
+    #[tokio::test]
+    async fn comparison_budget_only_counts_a_listing_that_has_taken_space() -> Result<(), RiftError>
+    {
+        let budget = Arc::new(MemoryBudget::new(100).with_usage(|| 0));
+        let _read = budget.admit(10, false).await?;
+        let listing = budget.listing();
+        listing(0, 0)?;
+        assert!(!budget.has_competing_work());
+        listing(20, 0)?;
+        assert!(budget.has_competing_work());
+        assert!(budget.syntax(71).is_none());
+        drop(listing);
+        assert!(budget.syntax(90).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn comparison_budget_keeps_the_clients_allowance() -> Result<(), RiftError> {
+        let budget = Arc::new(MemoryBudget::new(100).with_usage(|| 0));
+        let client = budget.listing();
+        client(70, 0)?;
+        let blocked = OnceLock::new();
+        let history = budget.history_comparison(&blocked);
+        assert!(history(50, 0).is_err());
+        client(30, 0)?;
+        drop(client);
+        history(120, 0)?;
+        Ok(())
+    }
+
     #[test]
     fn staged_listings_share_room_until_the_comparison_ends() -> Result<(), RiftError> {
         let budget = Arc::new(MemoryBudget::new(100).with_usage(|| 10));
         let first = budget.listing();
         let second = budget.listing();
-        first(50)?;
-        second(40)?;
-        assert!(second(1).is_err());
+        first(50, 0)?;
+        second(40, 0)?;
+        assert!(second(1, 0).is_err());
         drop(first);
-        second(50)?;
+        second(50, 0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn python_children_share_admission_and_stop_on_live_growth() -> Result<(), RiftError> {
+        static USED: AtomicU64 = AtomicU64::new(20);
+        let budget = Arc::new(MemoryBudget::new(100).with_usage(|| USED.load(Ordering::Acquire)));
+        let first = budget.python_engine(50)?;
+        assert!(budget.python_engine(31).is_err());
+        let second = budget.python_engine(30)?;
+        USED.store(100, Ordering::Release);
+        assert!(first() && second());
+        USED.store(101, Ordering::Release);
+        assert!(!first() && !second());
+        drop((first, second));
+        USED.store(20, Ordering::Release);
+        assert!(budget.python_engine(80).is_ok());
         Ok(())
     }
 
@@ -525,6 +704,22 @@ mod tests {
             panic!("oversized request")
         };
         assert!(error.to_string().contains("server.limits.memory"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_build_lends_the_unspent_bytes_after_one_page_of_growth() -> Result<(), RiftError> {
+        static LIVE: AtomicU64 = AtomicU64::new(0);
+        let bytes = rift_search::sparql::COMPUTED_BYTES_MAX as u64;
+        let budget = Arc::new(MemoryBudget::new(bytes).with_usage(|| LIVE.load(Ordering::Acquire)));
+        let mut build = budget.admit(bytes, true).await?;
+        LIVE.store(4096, Ordering::Release);
+        assert!(build.lend_batch());
+        assert!(budget.fits());
+        assert_eq!(budget.reservations().pending[0].1, bytes - 4096);
+        assert_eq!(budget.peak_reservations(), 1);
+        LIVE.store(bytes, Ordering::Release);
+        assert!(!build.lend_batch());
         Ok(())
     }
 }

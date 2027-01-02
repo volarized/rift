@@ -64,6 +64,20 @@ impl WorkspaceIndex {
         }
     }
 
+    /// Checks the address before a file filter can hide a namespace conflict.
+    ///
+    /// # Errors
+    /// Refuses a bare Rust address shared by several qualified declarations.
+    pub fn check_symbol_namespace(&self, address: &SymbolAddress) -> Result<(), RiftError> {
+        if self.declarations()?.rust_namespace_ambiguous(address) {
+            return rift_error::errors::server::read_unavailable()
+                .operation("symbols")
+                .detail("ambiguous Rust address requires a namespace or trait qualifier")
+                .fail();
+        }
+        Ok(())
+    }
+
     /// Retains the contributions `request`'s address names and its binding and source
     /// select, before response bounds.
     ///
@@ -74,7 +88,10 @@ impl WorkspaceIndex {
         &self,
         request: &SymbolCandidatesParams,
     ) -> Result<SymbolCandidateCatalog, RiftError> {
+        #[cfg(any(test, feature = "fixtures"))]
+        super::ROWS.set(super::ROWS.get() + 1);
         let address = &request.fqdn;
+        self.check_symbol_namespace(address)?;
         // The declaration inventory the publication prepared for its reads carries the
         // coverage; a candidate read never walks the workspace again.
         let complete = !self.inventory_partial()
@@ -154,7 +171,7 @@ impl WorkspaceIndex {
             let source = SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path))
                 .range(TextRange {
                     start: 0,
-                    end: file.source().len() as u64,
+                    end: file.original_len(),
                 })
                 .build()?;
             let facts = rift_core::PortableSymbolFacts::new(
@@ -202,8 +219,22 @@ impl WorkspaceIndex {
             .collect()
     }
 
-    /// The module that the JavaScript or TypeScript file at `path` is. A component file, such
-    /// as a `.vue` one, is no module of its own.
+    /// The implicit module of one served file, even if another file also declares it.
+    #[must_use]
+    pub fn file_module_at(&self, path: &rift_core::ProjectPath) -> Option<SymbolAddress> {
+        self.file_module(path.as_str(), self.file(path)?)
+    }
+
+    /// An implicit module names a file, with no declaration subtree of its own.
+    #[must_use]
+    pub fn is_file_module(row: &CandidateContribution) -> bool {
+        let owner = row.identity().owner();
+        !owner.as_str().contains('#')
+            && module_identity(owner).is_ok_and(|identity| &identity == row.identity())
+    }
+
+    /// The implicit module of a JavaScript or TypeScript file. Component files already
+    /// declare their modules in the index.
     fn file_module(&self, path: &str, file: &IndexedFile) -> Option<SymbolAddress> {
         let language = file.syntax().language();
         if !ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript) {
@@ -280,7 +311,7 @@ impl WorkspaceIndex {
                             CandidateContribution::new(
                                 identity,
                                 owner.clone(),
-                                source_address(member)?,
+                                source_address(member.source(), member.origin(), &self.files)?,
                                 facts,
                                 member.origin(),
                             )
@@ -448,7 +479,7 @@ impl WorkspaceIndex {
             let uri = SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path))
                 .range(TextRange {
                     start: 0,
-                    end: file.source().len() as u64,
+                    end: file.original_len(),
                 })
                 .build()?;
             let name = owner.path().specifier();
@@ -672,7 +703,7 @@ fn append_group(
         let Some(source_facts) = member.facts() else {
             continue;
         };
-        let uri = match source_address(member) {
+        let uri = match source_address(member.source(), member.origin(), files) {
             Ok(uri) if selects_coordinates(request, &uri) => uri,
             Ok(_) => continue,
             // A source-selected read cannot select a source without an address.
@@ -730,9 +761,13 @@ fn source_language<'source>(
         .map_or_else(|| facts.language(), |file| file.syntax().language())
 }
 
-/// The source address of `member`, derived from its declaration binding and origin.
-fn source_address(member: &Contribution) -> Result<SourceAddress, RiftError> {
-    let target = match member.source() {
+/// The source address derived from a declaration binding and origin.
+pub(super) fn source_address(
+    binding: Option<&rift_core::DeclarationBinding>,
+    origin: &rift_core::ContributionOrigin,
+    files: &LayeredMap<Arc<IndexedFile>>,
+) -> Result<SourceAddress, RiftError> {
+    let target = match binding {
         Some(source) => SourceTarget::Path(source.unit().key().as_str().to_owned()),
         None => {
             return rift_error::errors::server::read_unavailable()
@@ -741,7 +776,7 @@ fn source_address(member: &Contribution) -> Result<SourceAddress, RiftError> {
                 .fail();
         }
     };
-    let mut builder = match member.origin().location() {
+    let mut builder = match origin.location() {
         Some(SourceLocation::Dependency { package }) => {
             let namespace = match package.manager.as_str() {
                 "cargo" => SourceNamespace::Cargo,
@@ -770,11 +805,15 @@ fn source_address(member: &Contribution) -> Result<SourceAddress, RiftError> {
                 .fail();
         }
     };
-    if let Some(source) = member.source() {
-        builder = builder.range(TextRange {
+    if let Some(source) = binding {
+        let mut range = TextRange {
             start: source.range().start(),
             end: source.range().end(),
-        });
+        };
+        if let Some(file) = files.get(source.unit().key().as_str()) {
+            range = file.original_range(range);
+        }
+        builder = builder.range(range);
     }
     builder.build()
 }

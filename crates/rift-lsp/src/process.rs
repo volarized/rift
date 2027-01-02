@@ -6,6 +6,8 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::task::JoinHandle;
+#[cfg(any(windows, test))]
+mod batch_path;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -56,6 +58,37 @@ impl ProcessTree {
             stderr,
         )
     }
+    /// Keep a child's reservation alive through exit. Sampling and guard
+    /// destruction can block and must never run on the reply reader.
+    pub(crate) fn watch_memory(
+        &self,
+        guard: Box<dyn Fn() -> bool + Send + Sync>,
+    ) -> io::Result<()> {
+        let weak = Arc::downgrade(&self.owner);
+        let process = self.id().map(rift_tracing::EngineProcess::register);
+        std::thread::Builder::new()
+            .name("python-memory".into())
+            .spawn(move || {
+                let _process = process;
+                let mut stopped = false;
+                while let Some(owner) = weak.upgrade() {
+                    if locked(&owner).id().is_none() {
+                        break;
+                    }
+                    if !stopped {
+                        rift_tracing::forget_memory_sample();
+                        if !guard() {
+                            locked(&owner).terminate();
+                            stopped = true;
+                        }
+                    }
+                    drop(owner);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })?;
+        Ok(())
+    }
+
     pub(crate) fn id(&self) -> Option<u32> {
         locked(&self.owner).id()
     }
@@ -79,8 +112,8 @@ impl ProcessTree {
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         locked(&self.owner).terminate();
-        if let Some(monitor) = &self.monitor {
-            monitor.abort();
-        }
+        // Dropping the handle detaches the existing owner task. It retains
+        // the process identity and reaps the leader outside the session lock.
+        drop(self.monitor.take());
     }
 }

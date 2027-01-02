@@ -13,10 +13,15 @@ use crate::output::text::TextError;
 const UNREAD_LIBRARY: &str =
     "Rift does not read that library here, so it cannot check whether the symbol exists.";
 
+/// The line of a package symbol whose declaration Rift cannot read.
+const PACKAGE_DECLARATION_UNREADABLE: &str = "Rift cannot read its declaration now.";
+
 /// The line after the context of a symbol that the project uses and does not declare.
-const UNDECLARED: &str = "The project uses this symbol, and Rift finds no declaration of it \
-     there. Only uses that Rift's own analysis finds, or that a language engine found before, are \
-     listed, and no edge that leaves it.";
+const UNDECLARED: &str = "The project uses this symbol, and Rift finds no declaration of it there.";
+
+/// Which edges stand under a symbol without a declaration in the project.
+const LISTED_USES: &str = "Only uses that Rift's own analysis finds, or that a language engine \
+     found before, are listed, and no edge that leaves it.";
 
 pub(super) fn canonical(
     out: &mut crate::output::text::TextWriter,
@@ -33,11 +38,28 @@ pub(super) fn canonical(
         pages,
         ..
     } = entry;
-    if let Some(library) = library {
-        return unread_library(out, symbol, library, context);
-    }
     if let Some(place) = unreadable {
         return unreadable_place(out, symbol, place, context);
+    }
+    if let Some(library) = library {
+        if !entry.undeclared
+            && rift_analysis::standard_library_of(symbol)
+                .is_some_and(|standard| standard.name() == library.name)
+        {
+            return unread_library(out, symbol, library, context);
+        }
+        package_title(out, symbol, library, context)?;
+        return out.raw_line(
+            0,
+            &format!("{PACKAGE_DECLARATION_UNREADABLE} `edges` lists its uses in the project."),
+        );
+    }
+    if entry.undeclared {
+        super::layout::element(out, symbol.as_str(), &super::layout::context_label(context))?;
+        return out.raw_line(
+            0,
+            &format!("{UNDECLARED} `edges` lists its uses in the project."),
+        );
     }
     let (Some(page), Some(pages)) = (page, pages) else {
         return missing(out, symbol, closest.as_deref().unwrap_or_default(), context);
@@ -180,6 +202,21 @@ fn unread_library(
     out.raw_line(0, UNREAD_LIBRARY)
 }
 
+/// Names the package of a symbol whose declaration Rift cannot read.
+fn package_title(
+    out: &mut crate::output::text::TextWriter,
+    symbol: &rift_protocol::identity::SymbolAddress,
+    package: &rift_protocol::symbol_read::SymbolLibrary,
+    context: Option<&rift_protocol::context::AnswerContext>,
+) -> Result<(), TextError> {
+    let package = package.to_string();
+    super::layout::element(
+        out,
+        &format!("{symbol} belongs to {}.", rift_core::visible(&package)),
+        &super::layout::context_label(context),
+    )
+}
+
 /// Writes the answer for an address in a file or folder that Rift cannot open.
 fn unreadable_place(
     out: &mut crate::output::text::TextWriter,
@@ -229,22 +266,32 @@ pub(super) fn edges(
     entry: &SymbolEdges,
     context: Option<&rift_protocol::context::AnswerContext>,
 ) -> Result<(), TextError> {
-    if let Some(library) = &entry.library {
-        return unread_library(out, &entry.symbol, library, context);
-    }
     if let Some(place) = &entry.unreadable {
-        return unreadable_place(out, &entry.symbol, place, context);
-    }
-    if let Some(closest) = &entry.closest {
+        unreadable_place(out, &entry.symbol, place, context)?;
+        if !entry.undeclared {
+            return Ok(());
+        }
+        out.raw_line(0, LISTED_USES)?;
+    } else if let Some(closest) = &entry.closest {
         return missing(out, &entry.symbol, closest, context);
-    }
-    super::layout::element(
-        out,
-        entry.symbol.as_str(),
-        &super::layout::context_label(context),
-    )?;
-    if entry.undeclared {
-        out.raw_line(0, UNDECLARED)?;
+    } else if let Some(package) = &entry.library {
+        if !entry.undeclared {
+            return unread_library(out, &entry.symbol, package, context);
+        }
+        package_title(out, &entry.symbol, package, context)?;
+        out.raw_line(
+            0,
+            &format!("{PACKAGE_DECLARATION_UNREADABLE} {LISTED_USES}"),
+        )?;
+    } else {
+        super::layout::element(
+            out,
+            entry.symbol.as_str(),
+            &super::layout::context_label(context),
+        )?;
+        if entry.undeclared {
+            out.raw_line(0, &format!("{UNDECLARED} {LISTED_USES}"))?;
+        }
     }
     if entry.page > entry.pages {
         out.raw_line(0, &format!("edges ({}/{}):", entry.page, entry.pages))?;

@@ -288,8 +288,10 @@ impl WorkspaceLanguagePolicy {
         if let Some(provider) = self.syntax_provider_for(&path)? {
             return Ok(Some(ClassifiedPath::Source(provider)));
         }
-        if path.file_name().and_then(|name| name.to_str()) == Some("package.json")
-            || is_workspace_document(path.extension().and_then(|extension| extension.to_str()))
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("package.json" | ".npmrc")
+        ) || is_workspace_document(path.extension().and_then(|extension| extension.to_str()))
         {
             return Ok(Some(ClassifiedPath::Text));
         }

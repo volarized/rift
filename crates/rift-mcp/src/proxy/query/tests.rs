@@ -64,6 +64,7 @@ struct RecordingUpstream {
     moving_parts: usize,
     moving_reason: Option<rift_protocol::symbol_read::SymbolUnavailableReason>,
     moving_staged: Option<std::path::PathBuf>,
+    commit_after_first: Option<std::path::PathBuf>,
     staged_moves: usize,
     selected_context: Option<rift_protocol::context::AnswerContext>,
     source_bytes: usize,
@@ -306,6 +307,12 @@ impl RecordingUpstream {
         call: usize,
     ) -> CallToolResponse {
         self.hold_query_workers(call);
+        if call == 0
+            && let Some(root) = &self.commit_after_first
+        {
+            std::fs::write(root.join("lib.rs"), "pub fn harbor() {}\n").expect("rename function");
+            rift_history::fixture::commit_all(root, "rename lantern to harbor");
+        }
         let after = request
             .arguments
             .as_ref()
@@ -828,6 +835,29 @@ fn pattern_search(scope_input: &str) -> TestResult<CallToolRequestParams> {
     );
     Ok(CallToolRequestParams::new("search")
         .with_arguments(serde_json::from_value(json!({"query": statement}))?))
+}
+
+#[tokio::test]
+async fn a_local_flow_at_a_commit_reaches_the_server() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    rift_history::fixture::init(primary.path());
+    std::fs::write(
+        primary.path().join("index.ts"),
+        "export function caller() {}\n",
+    )?;
+    rift_history::fixture::commit_all(primary.path(), "add caller");
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let (local, _connection) = connect_recording_upstream(&proxy).await?;
+    let request =
+        CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
+            "query": "SELECT ?target { SERVICE :flows { ?flow :context 'revision=HEAD'; \
+                      :from <rift://symbol/typescript/index#caller>; :steps ?step . \
+                      ?step :index ?index; :value ?target } }"
+        }))?);
+    proxy.query_forward(&request).await??;
+    assert_eq!(tools(&local), ["search"]);
+    Ok(())
 }
 
 /// A query over several projects reads through its searches alone: each other part is refused
@@ -1431,6 +1461,45 @@ async fn combined_pages_stop_waiting_for_a_worker_after_the_producers_answer() -
     Ok(())
 }
 
+#[tokio::test]
+async fn a_combined_page_tracks_the_registered_projects_settings() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let root = registered.path();
+    rift_history::fixture::init(root);
+    std::fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+    rift_history::fixture::commit_all(root, "first beacon");
+    let proxy = proxy_with_api(primary.path(), root)?;
+    let recording = RecordingUpstream {
+        pinned: true,
+        ..RecordingUpstream::default()
+    };
+    let (_api, _connection) = connect_upstream(&proxy.backends["api"], recording).await?;
+    let request = selected_search(
+        "worktree=.",
+        &[":pattern 'beacon'; :context 'project=api&worktree=.&revision=HEAD';"],
+    )?;
+    proxy.query_forward(&request).await??;
+    let key = || {
+        proxy
+            .query_routes
+            .retained
+            .lock()
+            .expect("pages")
+            .last()
+            .expect("a retained search")
+            .key
+            .clone()
+    };
+    let first = key();
+    proxy.query_forward(&request).await??;
+    assert_eq!(first, key());
+    std::fs::write(root.join("rift.toml"), "[source]\nexclude = ['other.rs']\n")?;
+    proxy.query_forward(&request).await??;
+    assert_ne!(first, key());
+    Ok(())
+}
+
 /// A combined query names its context under the heading. Every page reads that context.
 #[tokio::test]
 async fn test_a_combined_query_pages_in_its_context() -> TestResult {
@@ -1628,6 +1697,53 @@ async fn a_history_change_restarts_every_service_of_a_combined_query() -> TestRe
     assert_eq!(bindings.len(), 3);
     assert!(!answer.to_string().contains("before trim"));
     assert_eq!(tools(&local), ["search_retrieval"; 4]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_services_keep_one_head_until_the_next_query() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let root = registered.path();
+    rift_history::fixture::init(root);
+    std::fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
+    rift_history::fixture::commit_all(root, "add lantern");
+    let head = || -> TestResult<String> {
+        Ok(rift_history::Repository::open(root)?
+            .resolve_named("HEAD")?
+            .revision()
+            .commit_id())
+    };
+    let before = head()?;
+    let proxy = proxy_with_api(primary.path(), root)?;
+    let recording = RecordingUpstream {
+        pinned: true,
+        commit_after_first: Some(root.to_path_buf()),
+        ..RecordingUpstream::default()
+    };
+    let (api, _connection) = connect_upstream(&proxy.backends["api"], recording).await?;
+    let request = selected_search(
+        "worktree=.",
+        &[
+            ":pattern 'lantern'; :context 'project=api&worktree=.&revision=HEAD';",
+            ":pattern 'harbor'; :context 'project=api&worktree=.&revision=HEAD';",
+        ],
+    )?;
+    proxy.query_forward(&request).await??;
+    let after = head()?;
+    assert_ne!(before, after);
+    proxy.query_forward(&request).await??;
+    assert_eq!(tools(&api), ["search_retrieval"; 4]);
+    for ((_, arguments), commit) in api
+        .received()
+        .iter()
+        .zip([&before, &before, &after, &after])
+    {
+        assert_eq!(
+            arguments["revision"],
+            serde_json::to_value(rift_protocol::revision::Revision::commit(commit)?)?
+        );
+    }
     Ok(())
 }
 
@@ -2755,7 +2871,7 @@ async fn a_changed_index_restarts_both_staged_services_from_the_first() -> TestR
             continue;
         }
         let rows = rows?;
-        let (rows, _, _) = rows.map_err(|error| format!("{error:?}"))?;
+        let (rows, _, _, _) = rows.map_err(|error| format!("{error:?}"))?;
         assert_eq!(rows.len(), 2);
         for service in rows {
             let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &service.results[0].hit

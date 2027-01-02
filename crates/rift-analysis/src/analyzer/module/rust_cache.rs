@@ -64,6 +64,36 @@ impl RustModuleCache {
         )
     }
 
+    /// An added file must be outside Rust and every path Cargo, modules
+    /// and macros sought. A spent walk can change with the file count.
+    fn keeps_walk(&self, next: &Inventory, input: &ModulePlacementInput<'_>) -> bool {
+        let old = &self.inventory;
+        if self.rows.spent
+            || !old.reads_alike(next)
+            || old.manifests != next.manifests
+            || old.build_paths != next.build_paths
+            || old.documents.len() >= next.documents.len()
+        {
+            return false;
+        }
+        let mut held = old.documents.iter().peekable();
+        let mut added = BTreeMap::new();
+        for entry @ (path, rust) in &next.documents {
+            if held.next_if_eq(&entry).is_none() {
+                let name = path.as_str();
+                let implicit_target = name.strip_suffix(".rs").is_some();
+                if *rust || implicit_target || self.rows.reads_foreign(name) {
+                    return false;
+                }
+                added.insert(name, path);
+            }
+        }
+        let mut roots = next.manifests.iter().filter_map(|m| m.library()?.2);
+        held.next().is_none()
+            && rust::cargo_targets(input, &added).is_empty()
+            && !roots.any(|root| added.contains_key(root.as_str()))
+    }
+
     pub(crate) fn shares_preparation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.prepared, &other.prepared)
     }
@@ -72,7 +102,9 @@ impl RustModuleCache {
     /// declarations macros make in it, and its other module paths.
     pub(crate) fn adds_alike(&self, prepared: &PreparedModule, path: &str) -> bool {
         let held = &self.prepared;
-        held.rust_macro_items.get(path) == prepared.rust_macro_items.get(path)
+        held.rust_packages.get(path) == prepared.rust_packages.get(path)
+            && held.rust_package_roots.get(path) == prepared.rust_package_roots.get(path)
+            && held.rust_macro_items.get(path) == prepared.rust_macro_items.get(path)
             && held.shared_rust_modules.get(path) == prepared.shared_rust_modules.get(path)
     }
 
@@ -120,7 +152,21 @@ impl RustModuleCache {
                     )
                 })
             });
+        let (scoped, tracker) = prepared.scoped_anchors.get_heap_size_with_tracker(tracker);
+        let (shared, tracker) = prepared
+            .shared_rust_modules
+            .get_heap_size_with_tracker(tracker);
+        // Captured scopes hold only the inherited names, with no local ranges.
+        let (inherited, tracker) = rift_protocol::retained_map_material(
+            &prepared.rust_replaced_scopes,
+            tracker,
+            |_, tracker| (0, tracker),
+        );
+        let (packages, tracker) = prepared.rust_packages.get_heap_size_with_tracker(tracker);
         let (modules, tracker) = prepared.rust_modules.get_heap_size_with_tracker(tracker);
+        let (roots, tracker) = prepared
+            .rust_package_roots
+            .get_heap_size_with_tracker(tracker);
         let (outside, tracker) = prepared.outside_modules.get_heap_size_with_tracker(tracker);
         let (crates, tracker) = prepared.rust_crates.get_heap_size_with_tracker(tracker);
         let (bindings, tracker) = prepared
@@ -153,7 +199,8 @@ impl RustModuleCache {
         }
         (
             [
-                anchors, modules, outside, crates, bindings, aliases, exports,
+                anchors, scoped, shared, modules, roots, packages, inherited, outside, crates,
+                bindings, aliases, exports,
             ]
             .into_iter()
             .fold(0, usize::saturating_add),
@@ -186,7 +233,8 @@ pub(crate) fn prepare_captured_context(
     selected: &[SelectedFile<'_>],
     documents: &[&IndexedFile],
     held: &HeldModules<'_>,
-) -> CapturedModules {
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<CapturedModules, rift_error::RiftError> {
     let (held_rust, held_typescript) = (held.rust, held.typescript);
     let kept = held.ecmascript_kept;
     let ((prepared, typescript), (rust, rust_cache, outcome)) = prepare_partitions(
@@ -213,13 +261,14 @@ pub(crate) fn prepare_captured_context(
         python: held.python,
         anchors: held.documents,
     };
-    let (prepared, python) = finish_context(input, selected, prepared, rust, Some(&workspace));
-    CapturedModules {
+    let (prepared, python) =
+        finish_context(input, selected, prepared, rust, Some(&workspace), cancelled)?;
+    Ok(CapturedModules {
         prepared,
         rust: rust_cache,
         typescript,
         python,
-    }
+    })
 }
 
 #[rift_tracing::timed("analysis.rust_namespace", component = "analysis")]
@@ -234,7 +283,7 @@ fn prepare_rust(
     };
     let mut outcome = "initial";
     for held in previous {
-        match reuse_preparation(held, &inventory, documents) {
+        match reuse_preparation(held, &inventory, documents, input) {
             Ok(held) => {
                 #[cfg(test)]
                 assert_eq!(
@@ -262,6 +311,9 @@ fn prepare_rust(
         format!("{:?}", rust::prepare(input, selected)),
         "an update prepares what a whole preparation does"
     );
+    if prepared.limited_exports {
+        return (prepared, None, "memory");
+    }
     let rows = Arc::new(rows.into_held(documents, &inventory.manifests));
     let held = Arc::new(RustModuleCache {
         sources: source_witnesses(documents, &rows),
@@ -278,7 +330,16 @@ fn prepare_rust(
 fn captured_products(prepared: &PreparedModule) -> PreparedModule {
     PreparedModule {
         anchors: prepared.anchors.clone(),
+        scoped_anchors: prepared.scoped_anchors.clone(),
         rust_modules: prepared.rust_modules.clone(),
+        rust_package_roots: prepared.rust_package_roots.clone(),
+        rust_packages: Arc::clone(&prepared.rust_packages),
+        rust_replaced_scopes: prepared
+            .rust_replaced_scopes
+            .iter()
+            .map(|(path, scopes)| (path.clone(), scopes.inherited()))
+            .filter(|(_, scopes)| !scopes.is_empty())
+            .collect(),
         outside_modules: prepared.outside_modules.clone(),
         rust_crates: prepared.rust_crates.clone(),
         shared_rust_modules: prepared.shared_rust_modules.clone(),
@@ -302,8 +363,9 @@ fn reuse_preparation(
     previous: &Arc<RustModuleCache>,
     inventory: &Arc<Inventory>,
     documents: &[&IndexedFile],
+    input: &ModulePlacementInput<'_>,
 ) -> Result<Arc<RustModuleCache>, &'static str> {
-    if previous.inventory != *inventory {
+    if previous.inventory != *inventory && !previous.keeps_walk(inventory, input) {
         return Err("inventory");
     }
     let checked = || {

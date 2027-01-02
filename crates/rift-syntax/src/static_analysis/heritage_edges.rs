@@ -125,7 +125,12 @@ impl EdgeHeritageKinds {
                 .value_type
                 .and_then(|field| syntax_element.child_by_field_id(field));
             if let Some((from, target)) = from.zip(syntax_element.child_by_field_id(trait_field)) {
-                self.edge_push(from, target, EdgeKind::Implements, facts)?;
+                self.edge_push(
+                    crate::rust::implemented_type(from),
+                    target,
+                    EdgeKind::Implements,
+                    facts,
+                )?;
             }
             return Ok(());
         }

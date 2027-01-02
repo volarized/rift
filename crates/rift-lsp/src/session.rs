@@ -121,6 +121,16 @@ pub struct EngineLaunch {
     pub stderr_capture_bytes: usize,
 }
 
+impl EngineLaunch {
+    fn failure(&self, source: std::io::Error) -> RiftError {
+        errors::lsp::engine_launch_failed()
+            .program(self.program.as_str())
+            .reason(source.to_string())
+            .source(source)
+            .error()
+    }
+}
+
 /// Decodes one correlated response using the shared refusal classification.
 fn response_result<R: Request>(
     method: &str,
@@ -491,12 +501,46 @@ impl std::ops::Deref for PulledDiagnostics {
     }
 }
 
+type ValidateInputs = std::sync::Arc<
+    dyn Fn(Option<Vec<Value>>, &dyn Fn() -> bool) -> Result<Vec<String>, RiftError> + Send + Sync,
+>;
+
+struct Internal {
+    validate: ValidateInputs,
+    observed: Vec<Value>,
+    validating: bool,
+}
+
+/// Give the internal process the same local drive spelling as its root URI.
+/// A canonical Windows drive path can stall child startup before initialize.
+/// Keep network shares and the working directories of external engines intact.
+fn child_directory(root: &Path, internal: bool) -> &Path {
+    if internal {
+        rift_core::without_verbatim_prefix(root)
+    } else {
+        root
+    }
+}
+
+/// Dropping this future closes the receiver, even when the blocking task
+/// already started. The validator checks between inputs and directory entries.
+async fn checked_inputs(
+    validate: ValidateInputs,
+    rows: Option<Vec<Value>>,
+) -> Result<Vec<String>, RiftError> {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+    let answer = tokio::task::spawn_blocking(move || validate(rows, &|| sender.is_closed())).await;
+    drop(receiver);
+    answer.map_err(|_| errors::lsp::engine_message_unreadable().error())?
+}
+
 /// One running engine and the conversation state around it.
 ///
 /// `child` is `Some` for a spawned process and `None` for a session started
 /// over an already-connected transport; `EngineSession::end` and
 /// [`EngineSession::shutdown`] only wait on and kill a process that exists.
 pub struct EngineSession {
+    internal_files: Option<Internal>,
     child: Option<ProcessTree>,
     _process: Option<rift_tracing::EngineProcess>,
     stdin: EngineWriter,
@@ -509,7 +553,7 @@ pub struct EngineSession {
     root: TreeRoot,
     request_timeout: Duration,
     settle_delay: Duration,
-    published: BTreeMap<ProjectPath, PublishedReport>,
+    published: BTreeMap<String, PublishedReport>,
     progress: WorkProgress,
     diagnostic_refresh_revision: u64,
     empty_answers: EmptyAnswers,
@@ -555,13 +599,94 @@ impl EngineSession {
     /// reaps its leader in the background.
     pub async fn start(launch: EngineLaunch, workspace_root: &Path) -> Result<Self, RiftError> {
         refuse_program(&launch.program)?;
+        Self::spawn(launch, workspace_root, false, None, None).await
+    }
+
+    /// Starts this executable's internal Python service. Neither the program,
+    /// arguments nor environment overrides come from the project.
+    ///
+    /// # Errors
+    ///
+    /// Returns a launch or handshake error if the child cannot serve.
+    pub async fn start_internal(
+        mut launch: EngineLaunch,
+        workspace_root: &Path,
+        observed: impl Fn(Option<Vec<Value>>, &dyn Fn() -> bool) -> Result<Vec<String>, RiftError>
+        + Send
+        + Sync
+        + 'static,
+        guard: Box<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Self, RiftError> {
+        let executable = std::env::current_exe().map_err(|source| launch.failure(source))?;
+        // Workspace test executables expose the same entry point through libtest.
+        let harness = executable
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "deps")
+            && executable
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    [
+                        "it-",
+                        "rift_server-",
+                        "rift_mcp-",
+                        "external_edges-",
+                        "docs_examples-",
+                        "rift-",
+                    ]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                });
+        launch.program = executable
+            .into_os_string()
+            .into_string()
+            .map_err(|_| launch.failure(std::io::Error::other("executable path is not UTF-8")))?;
+        launch.environment.clear();
+        launch
+            .environment
+            .insert("RAYON_NUM_THREADS".into(), "1".into());
+        launch.arguments = if harness {
+            launch
+                .environment
+                .insert("RIFT_INTERNAL_ENGINE_TEST".into(), "1".into());
+            [
+                "--ignored",
+                "--exact",
+                "internal_python_engine::serve",
+                "--nocapture",
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        } else {
+            vec!["__python-engine".to_owned()]
+        };
+        let internal = Internal {
+            validate: std::sync::Arc::new(observed),
+            validating: false,
+            observed: Vec::new(),
+        };
+        let mut session =
+            Self::spawn(launch, workspace_root, harness, Some(internal), Some(guard)).await?;
+        session.declare_ready();
+        Ok(session)
+    }
+
+    async fn spawn(
+        launch: EngineLaunch,
+        workspace_root: &Path,
+        harness: bool,
+        internal: Option<Internal>,
+        guard: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<Self, RiftError> {
+        let directory = child_directory(workspace_root, internal.is_some());
         #[cfg(not(windows))]
-        let spawned = ProcessTree::spawn(&launch, workspace_root);
+        let spawned = ProcessTree::spawn(&launch, directory);
         #[cfg(windows)]
-        let spawned = ProcessTree::spawn(&launch, workspace_root).await;
-        let (child, stdin, stdout, stderr) = rift_tracing::traced!(
+        let spawned = ProcessTree::spawn(&launch, directory).await;
+        let (child, stdin, mut stdout, stderr) = rift_tracing::traced!(
             "EngineSession::start",
-            spawned.map_err(|source| errors::lsp::engine_launch_failed().source(source).error())
+            spawned.map_err(|source| launch.failure(source))
         )?;
         rift_tracing::info!(
             component = "engine",
@@ -571,13 +696,31 @@ impl EngineSession {
             stderr = "piped",
             "engine child spawned"
         );
+        if let Some(guard) = guard {
+            child
+                .watch_memory(guard)
+                .map_err(|source| launch.failure(source))?;
+        }
         let stderr_drain = stderr::StderrDrain::start(stderr, launch.stderr_capture_bytes);
+        if harness {
+            // The test entry writes a zero byte after libtest's status line.
+            let prefix = async {
+                while stdout.read_u8().await? != 0 {}
+                Ok::<_, std::io::Error>(())
+            };
+            tokio::time::timeout(launch.startup_timeout, prefix)
+                .await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))
+                .and_then(std::convert::identity)
+                .map_err(|source| launch.failure(source))?;
+        }
         Self::assembled(
             Some(child),
             stdin,
             stdout,
             stderr_drain,
             workspace_root,
+            internal,
             launch,
         )
         .await
@@ -612,6 +755,7 @@ impl EngineSession {
             Box::new(read_half),
             stderr_drain,
             workspace_root,
+            None,
             launch,
         )
         .await
@@ -627,14 +771,17 @@ impl EngineSession {
         stdout: EngineReader,
         stderr_drain: stderr::StderrDrain,
         workspace_root: &Path,
+        internal_files: Option<Internal>,
         launch: EngineLaunch,
     ) -> Result<Self, RiftError> {
         let root = TreeRoot::new(workspace_root)?;
         let mut session = Self {
             _process: child
                 .as_ref()
+                .filter(|_| internal_files.is_none())
                 .and_then(ProcessTree::id)
                 .map(rift_tracing::EngineProcess::register),
+            internal_files,
             child,
             stdin,
             stdout,
@@ -710,7 +857,11 @@ impl EngineSession {
     /// repair that.
     #[must_use]
     pub fn is_intact(&self) -> bool {
-        !self.ended && !self.frame_in_flight
+        !self.ended
+            && !self.frame_in_flight
+            && self.internal_files.as_ref().is_none_or(|internal| {
+                !internal.validating && self.correlation.pending_count() == 0
+            })
     }
 
     /// Whether the engine began work-done progress it has not ended.
@@ -1221,7 +1372,7 @@ impl EngineSession {
     #[must_use]
     pub fn published_diagnostics(&self, path: &ProjectPath) -> Option<&[Diagnostic]> {
         self.published
-            .get(path)
+            .get(path.stored_name())
             .map(|report| report.diagnostics.as_slice())
     }
 
@@ -1235,7 +1386,7 @@ impl EngineSession {
     /// never read `None` as proof the document is current.
     #[must_use]
     pub fn published_diagnostics_version(&self, path: &ProjectPath) -> Option<i32> {
-        self.published.get(path)?.version
+        self.published.get(path.stored_name())?.version
     }
 
     /// Sends one classified `workspace/didChangeWatchedFiles` batch.
@@ -1292,7 +1443,7 @@ impl EngineSession {
         };
         self.watched_file_watchers.iter().any(|watcher| {
             watcher.kind.is_none_or(|watched| watched.contains(kind))
-                && glob_pattern_matches(&watcher.glob_pattern, path.as_str())
+                && glob_pattern_matches(&watcher.glob_pattern, path.stored_name())
         })
     }
 
@@ -1418,6 +1569,16 @@ impl EngineSession {
         deadline_cut: bool,
     ) -> RiftError {
         let working = deadline_cut || self.progress.is_working(Instant::now(), timeout);
+        if self.internal_files.is_some() {
+            // A synchronous answer cannot read cancellation. Stop it before
+            // returning the same refusal the caller's deadline would produce.
+            let analyzing = deadline_cut && !self.frame_in_flight && !self.ended;
+            self.ended = true;
+            drop(self.child.take());
+            if analyzing {
+                return errors::lsp::engine_analyzing().attempts(1_u64).error();
+            }
+        }
         if working && !self.frame_in_flight && !self.ended {
             if let Err(error) = self.cancel_pending().await {
                 return error;
@@ -1522,6 +1683,51 @@ impl EngineSession {
         }
     }
 
+    /// Deliver pending changes before a document exchange. Check cached imports
+    /// once when the operation completes, even if it produced many replies.
+    ///
+    /// # Errors
+    /// Returns a retryable refusal for a stale answer, or a timeout or transport failure.
+    pub async fn refresh_internal_inputs(&mut self, completed: bool) -> Result<(), RiftError> {
+        if self.internal_files.is_none() {
+            return Ok(());
+        }
+        let timeout = self.request_timeout;
+        let (end, deadline_cut) = self.wait_end(Instant::now(), timeout);
+        let rows = (!completed).then(Vec::new);
+        match tokio::time::timeout_at(end, self.validate_inputs(rows)).await {
+            Ok(Ok(true)) if completed => errors::lsp::engine_refused_retryable()
+                .method("$/rift/changed")
+                .code(CONTENT_MODIFIED)
+                .message("Python input changed during inference")
+                .fail(),
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => {
+                self.end().await;
+                Err(error)
+            }
+            Err(_) => Err(self
+                .unanswered("$/rift/changed", timeout, deadline_cut)
+                .await),
+        }
+    }
+
+    async fn validate_inputs(&mut self, rows: Option<Vec<Value>>) -> Result<bool, RiftError> {
+        let Some(internal) = &mut self.internal_files else {
+            return Ok(false);
+        };
+        internal.validating = true;
+        let paths = checked_inputs(std::sync::Arc::clone(&internal.validate), rows).await?;
+        for chunk in paths.chunks(128) {
+            let changed = correlation::notification("$/rift/changed", &serde_json::json!(chunk));
+            self.write_payload(changed, "$/rift/changed").await?;
+        }
+        if let Some(internal) = &mut self.internal_files {
+            internal.validating = false;
+        }
+        Ok(!paths.is_empty())
+    }
+
     /// Sends one notification with a bounded write.
     ///
     /// The request timeout bounds the write, so a non-reading engine
@@ -1559,6 +1765,23 @@ impl EngineSession {
     async fn next_payload(&mut self, method: &str) -> Result<Vec<u8>, RiftError> {
         loop {
             if let Some(payload) = self.queue.pop_front() {
+                // A notification only queues its input records. Validate the
+                // entire group once on a worker before accepting the reply.
+                if let Some(internal) = &mut self.internal_files
+                    && !internal.observed.is_empty()
+                    && let Some(reply) = correlation::classify(&payload)
+                    && reply.method.is_none()
+                    && let Some(id) = reply.id
+                {
+                    let rows = std::mem::take(&mut internal.observed);
+                    if self.validate_inputs(Some(rows)).await? {
+                        return Ok(correlation::error_response(
+                            &id,
+                            CONTENT_MODIFIED,
+                            "Python input changed during inference",
+                        ));
+                    }
+                }
                 return Ok(payload);
             }
             let mut chunk = [0_u8; STREAM_READ_BYTES];
@@ -1643,6 +1866,11 @@ impl EngineSession {
     /// other notification is consumed without record.
     fn record_notification(&mut self, method: &str, params: Option<Value>) {
         match method {
+            "$/rift/observed" => {
+                if let Some(internal) = &mut self.internal_files {
+                    internal.observed.push(params.unwrap_or(Value::Null));
+                }
+            }
             PublishDiagnostics::METHOD => self.record_published(params),
             Progress::METHOD => self.record_progress(params),
             _ => {}
@@ -1661,7 +1889,7 @@ impl EngineSession {
         };
         retain_published(
             &mut self.published,
-            path,
+            &path,
             published.diagnostics,
             published.version,
         );
@@ -1787,6 +2015,10 @@ impl EngineSession {
             return;
         }
         self.ended = true;
+        if self.internal_files.is_some() {
+            drop(self.child.take());
+            return;
+        }
         self.end_tree(Duration::from_millis(250)).await;
     }
 }
@@ -1794,13 +2026,13 @@ impl EngineSession {
 /// Retains every document's published diagnostics and named version.
 /// A publish replaces the document's earlier entry, version included.
 fn retain_published(
-    record: &mut BTreeMap<ProjectPath, PublishedReport>,
-    path: ProjectPath,
+    record: &mut BTreeMap<String, PublishedReport>,
+    path: &ProjectPath,
     diagnostics: Vec<Diagnostic>,
     version: Option<i32>,
 ) {
     record.insert(
-        path,
+        path.stored_name().to_owned(),
         PublishedReport {
             diagnostics,
             version,
@@ -2000,6 +2232,46 @@ mod tests {
     use std::time::Duration;
     use tokio::time::Instant;
 
+    #[test]
+    fn python_child_starts_on_the_local_drive_of_a_canonical_workspace() {
+        use std::path::Path;
+
+        let root = Path::new(r"\\?\C:\work space\project");
+        let local = Path::new(r"C:\work space\project");
+        assert_eq!(super::child_directory(root, true), local);
+        assert_eq!(super::child_directory(local, true), local);
+        assert_eq!(super::child_directory(root, false), root);
+        for other in [
+            r"\\?\UNC\server\share\project",
+            r"\\server\share\project",
+            "/work/project",
+        ] {
+            let path = Path::new(other);
+            assert_eq!(super::child_directory(path, true), path);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_validation_tells_the_blocking_worker_to_stop() {
+        let (started, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        let proceed = std::sync::Mutex::new(proceed);
+        let (stopped, mut result) = tokio::sync::mpsc::unbounded_channel();
+        let worker =
+            std::sync::Arc::new(move |_: Option<Vec<Value>>, cancelled: &dyn Fn() -> bool| {
+                started.send(()).expect("entered");
+                proceed.lock().expect("lock").recv().expect("released");
+                stopped.send(cancelled()).expect("observed cancellation");
+                Ok(Vec::new())
+            });
+        let task = tokio::spawn(super::checked_inputs(worker, None));
+        entered.recv().await.expect("started");
+        task.abort();
+        assert!(task.await.expect_err("cancelled").is_cancelled());
+        release.send(()).expect("worker");
+        assert_eq!(result.recv().await, Some(true));
+    }
+
     #[tokio::test]
     async fn drain_stops_counting_at_the_stream_ceiling() {
         let captured = drain(tokio::io::repeat(b'x'), 16).await;
@@ -2054,6 +2326,8 @@ mod tests {
     #[test]
     fn engine_errors_keep_registered_identity_and_sources() {
         let launch = errors::lsp::engine_launch_failed()
+            .program("example-server")
+            .reason("spawn torn down")
             .source(std::io::Error::other("spawn torn down"))
             .error();
         assert_eq!(launch.slug(), errors::lsp::engine_launch_failed::SLUG);
@@ -2114,22 +2388,36 @@ mod tests {
             |index: usize| ProjectPath::new(format!("src/file_{index}.rs")).expect("fixture path");
         let item = Diagnostic::default();
         for index in 0..64 {
-            retain_published(&mut record, path(index), vec![item.clone()], None);
+            retain_published(&mut record, &path(index), vec![item.clone()], None);
         }
         assert_eq!(record.len(), 64);
-        retain_published(&mut record, path(64), vec![item.clone()], None);
+        retain_published(&mut record, &path(64), vec![item.clone()], None);
         assert_eq!(record.len(), 65, "every new document is retained");
-        retain_published(&mut record, path(0), vec![item.clone(); 266], Some(3));
+        retain_published(&mut record, &path(0), vec![item.clone(); 266], Some(3));
         assert_eq!(
-            record.get(&path(0)).map(|report| report.diagnostics.len()),
+            record
+                .get(path(0).stored_name())
+                .map(|report| report.diagnostics.len()),
             Some(266),
             "a retained document is replaced with every diagnostic"
         );
         assert_eq!(
-            record.get(&path(0)).and_then(|report| report.version),
+            record
+                .get(path(0).stored_name())
+                .and_then(|report| report.version),
             Some(3),
             "a retained document keeps the version its publish named"
         );
+        for (stored, version) in [("café.rs", 1), ("cafe\u{301}.rs", 2)] {
+            retain_published(
+                &mut record,
+                &ProjectPath::from_stored(stored).expect("stored path"),
+                Vec::new(),
+                Some(version),
+            );
+        }
+        assert_eq!(record["café.rs"].version, Some(1));
+        assert_eq!(record["cafe\u{301}.rs"].version, Some(2));
     }
 
     /// The settle delay every record test in this module reads against.

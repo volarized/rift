@@ -139,6 +139,8 @@ pub struct ReadService {
     /// The captured uses this snapshot read as edges: at the addresses reads asked for, and
     /// all of them once a read needs every one.
     captured_edges: HeldEdges,
+    /// Distinct unnamed addresses in graph order, shared by reads of this index.
+    blank_names: Arc<canonical::BlankNames>,
     /// The commits this checkout and its main checkout stand on, held over the index this
     /// snapshot reads the unchanged files from. The snapshots of one such index share them.
     commit_trees: Arc<CommitTrees>,
@@ -273,6 +275,7 @@ impl ReadService {
             cancelled,
             content_cache,
         } = build;
+        let limits = limits.with_record_size(dependencies.collection.record_size);
         let span = rift_tracing::info_span!(
             "index.build",
             component = "index",
@@ -326,6 +329,7 @@ impl ReadService {
                 dependency_configuration: dependencies,
                 stored_history: OnceLock::new(),
                 captured_edges: HeldEdges::default(),
+                blank_names: Arc::default(),
                 commit_trees: Arc::default(),
             })
         })
@@ -357,6 +361,7 @@ impl ReadService {
             dependency_configuration: dependencies,
             stored_history: OnceLock::new(),
             captured_edges: HeldEdges::default(),
+            blank_names: Arc::default(),
             commit_trees: Arc::default(),
         }
     }
@@ -395,6 +400,7 @@ impl ReadService {
             dependency_configuration: self.dependency_configuration.clone(),
             stored_history: self.carried_history(),
             captured_edges: HeldEdges::default(),
+            blank_names: Arc::clone(&self.blank_names),
             commit_trees: Arc::clone(&self.commit_trees),
         }
     }
@@ -647,8 +653,17 @@ impl ReadService {
     #[must_use]
     pub fn python_files_revision(&self, engines: &crate::EnginePool) -> Option<u64> {
         let mut files = self.index.files();
-        let root = files.find_map(|file| engines.embedded_root(file.syntax().language()))?;
-        Some(crate::embedded::files_revision(root))
+        let language = files.find_map(|file| {
+            engines
+                .embedded_root(file.syntax().language())
+                .map(|root| (file.syntax().language(), root))
+        })?;
+        Some(
+            engines
+                .engine_for(language.0)?
+                .python_inputs
+                .for_tree(language.1),
+        )
     }
 
     /// The captured static uses of this snapshot as edges between symbols, in both
@@ -672,7 +687,7 @@ impl ReadService {
                     ),
                 )
             })?;
-            let mut edges = CapturedEdges::new(&records)?;
+            let mut edges = CapturedEdges::new(self.index(), &records)?;
             let owners = self
                 .index
                 .external_target_owners()
@@ -942,6 +957,7 @@ impl ReadService {
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
                 captured_edges: HeldEdges::default(),
+                blank_names: Arc::default(),
                 commit_trees,
             }))
         })
@@ -1053,6 +1069,7 @@ impl ReadService {
             dependency_configuration: dependencies,
             stored_history: self.carried_history(),
             captured_edges: HeldEdges::default(),
+            blank_names: Arc::clone(&self.blank_names),
             commit_trees: Arc::clone(&self.commit_trees),
         }
     }
@@ -1118,6 +1135,7 @@ impl ReadService {
             dependency_configuration: self.dependency_configuration.clone(),
             stored_history: self.carried_history(),
             captured_edges: HeldEdges::default(),
+            blank_names: Arc::default(),
             commit_trees,
         }))
     }
@@ -1163,6 +1181,7 @@ impl ReadService {
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
                 captured_edges: HeldEdges::default(),
+                blank_names: Arc::default(),
                 commit_trees,
             })
         })
@@ -1482,52 +1501,19 @@ impl ReadService {
         history: HistoryConfiguration,
         (cache, documentation): (WorkspaceContentCache, rift_index::SnapshotDocumentation),
         (cancelled, file_read): (&(dyn Fn() -> bool + Sync), &(dyn Fn() + Sync)),
-        listing: &dyn Fn(usize) -> Result<(), RiftError>,
+        listing: &(dyn Fn(usize) -> Result<(), RiftError> + Sync),
     ) -> Result<Self, RiftError> {
-        rift_index::validate_project_owner(&owner)?;
-        let repository = Repository::open(root)?;
-        let submodule = selection.submodule.as_deref();
-        let (state, revision) = match &selection.revision {
-            None if !selection.cached => {
-                let Some(child) = submodule else {
-                    return errors::server::read_invalid()
-                        .field("source")
-                        .violation("a source state selects a revision, the index or a submodule")
-                        .fail();
-                };
-                let visible = rift_index::RevisionPaths::build(root, visibility)?.below(child)?;
-                let (repository, state) = repository.child_checkout(child)?;
-                return Self::in_source_state(
-                    (&repository, owner),
-                    (&state, None, selection),
-                    (&visible, limits, text_inclusion, languages),
-                    history,
-                    (cache, documentation),
-                    (cancelled, file_read),
-                    listing,
-                );
-            }
-            Some(rev) => {
-                let resolved = resolved_commit(&repository, rev)?;
-                let commit = RevisionId(resolved.commit_id());
-                (rift_history::GitSourceState::Commit(resolved), Some(commit))
-            }
-            None => (rift_history::GitSourceState::Index, None),
-        };
-        let mut visible = rift_index::RevisionPaths::build(root, visibility)?;
-        if let Some(child) = submodule {
-            visible = visible.below(child)?;
-        }
-        let (repository, state) = repository.selected_state(state, submodule)?;
-        Self::in_source_state(
-            (&repository, owner),
-            (&state, revision, selection),
-            (&visible, limits, text_inclusion, languages),
+        rift_index::repository_generation::complete(Self::source_state_in_turns(
+            (root, owner),
+            selection,
+            limits,
+            visibility,
+            (text_inclusion, languages),
             history,
             (cache, documentation),
-            (cancelled, file_read),
-            listing,
-        )
+            (&cancelled, &file_read),
+            (&listing, &|| false),
+        ))
     }
 
     /// The commit `rev` names now in the workspace at `root`: a branch or `HEAD` names
@@ -1540,42 +1526,74 @@ impl ReadService {
         Ok(RevisionId(resolved_commit(&repository, rev)?.commit_id()))
     }
 
-    /// Builds the snapshot of `state` in `repository`, the workspace's or a child's,
-    /// holding the files `visible` keeps.
-    fn in_source_state(
-        (repository, owner): (&Repository, rift_protocol::identity::SymbolNamespace),
-        (state, revision, selection): (
-            &rift_history::GitSourceState,
-            Option<RevisionId>,
-            &SourceStateSelection,
-        ),
-        (visible, limits, text_inclusion, languages): (
-            &rift_index::RevisionPaths,
-            WorkspaceIndexLimits,
-            &TextFileInclusion,
-            &LanguageFileSelections,
-        ),
+    /// Prepare a shared snapshot in file turns while borrowing a worker.
+    ///
+    /// # Errors
+    /// As for [`Self::at_source_state`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One Git snapshot and its preparation"
+    )]
+    pub async fn source_state_in_turns(
+        (root, owner): (&Path, rift_protocol::identity::SymbolNamespace),
+        selection: &SourceStateSelection,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        languages: (&TextFileInclusion, &LanguageFileSelections),
         history: HistoryConfiguration,
-        (cache, documentation): (WorkspaceContentCache, rift_index::SnapshotDocumentation),
-        (cancelled, file_read): (&(dyn Fn() -> bool + Sync), &(dyn Fn() + Sync)),
-        listing: &dyn Fn(usize) -> Result<(), RiftError>,
+        cache: (WorkspaceContentCache, rift_index::SnapshotDocumentation),
+        signals: (&(impl Fn() -> bool + Sync), &(impl Fn() + Sync)),
+        admission: (
+            &(impl Fn(usize) -> Result<(), RiftError> + Sync),
+            &(impl Fn() -> bool + Sync),
+        ),
     ) -> Result<Self, RiftError> {
-        let index = WorkspaceIndex::at_revision_with_owner_and_cache(
-            (repository, owner),
-            state,
+        rift_index::validate_project_owner(&owner)?;
+        let (root, state, revision, visible) = {
+            let repository = Repository::open(root)?;
+            let submodule = selection.submodule.as_deref();
+            let mut visible = rift_index::RevisionPaths::build(root, visibility)?;
+            if let Some(child) = submodule {
+                visible = visible.below(child)?;
+            }
+            let (repository, state, revision) = match &selection.revision {
+                None if !selection.cached => {
+                    let Some(child) = submodule else {
+                        return errors::server::read_invalid()
+                            .field("source")
+                            .violation(
+                                "a source state selects a revision, the index or a submodule",
+                            )
+                            .fail();
+                    };
+                    let (repository, state) = repository.child_checkout(child)?;
+                    (repository, state, None)
+                }
+                revision => {
+                    let (state, revision) = match revision {
+                        Some(rev) => {
+                            let resolved = resolved_commit(&repository, rev)?;
+                            let commit = RevisionId(resolved.commit_id());
+                            (rift_history::GitSourceState::Commit(resolved), Some(commit))
+                        }
+                        None => (rift_history::GitSourceState::Index, None),
+                    };
+                    let (repository, state) = repository.selected_state(state, submodule)?;
+                    (repository, state, revision)
+                }
+            };
+            (repository.root().to_path_buf(), state, revision, visible)
+        };
+        let index = WorkspaceIndex::revision_in_turns(
+            (&root, owner),
+            (state, &visible),
             limits,
-            visible,
-            (text_inclusion, languages),
-            &|_| true,
-            &mut |file, bytes_max| {
-                let bytes = repository.blob_bytes(file, bytes_max)?;
-                file_read();
-                Ok(Some(bytes))
-            },
-            (cache, documentation),
-            (cancelled, cancelled),
-            listing,
-        )?;
+            languages,
+            cache,
+            signals,
+            admission,
+        )
+        .await?;
         let tree_revision = index.tree_revision();
         Ok(Self {
             index: Arc::new(index),
@@ -1592,6 +1610,7 @@ impl ReadService {
             dependency_configuration: DependenciesConfiguration::default(),
             stored_history: OnceLock::new(),
             captured_edges: HeldEdges::default(),
+            blank_names: Arc::default(),
             commit_trees: Arc::default(),
         })
     }
@@ -1646,31 +1665,41 @@ impl ReadService {
         cache: &WorkspaceContentCache,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<rift_index::HistoryFill, RiftError> {
-        self.fill_commit_history_with_wait(
-            (visibility, policy),
-            derive,
-            cache,
-            rift_index::HistoryFillWait::default(),
-            cancelled,
-        )
+        match cache.repository_view(self.index.namespace(), policy)? {
+            Some(view) => self
+                .index
+                .fill_commit_history(visibility, &view, derive, cancelled),
+            None => Ok(rift_index::HistoryFill::default()),
+        }
     }
 
     /// Fills history with the supplied wait budget and reports when each lock wait starts and ends.
     ///
     /// # Errors
     /// As [`Self::fill_commit_history`].
-    pub fn fill_commit_history_with_wait(
+    pub async fn fill_commit_history_with_wait(
         &self,
         (visibility, policy): (&SourceVisibility, &str),
-        derive: (usize, Option<&rayon::ThreadPool>),
+        (unit_bytes_max, capacity): (
+            usize,
+            Arc<dyn rift_index::repository_generation::WorkCapacity>,
+        ),
         cache: &WorkspaceContentCache,
-        wait: rift_index::HistoryFillWait<'_>,
+        wait: (std::time::Duration, impl Fn(bool)),
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<rift_index::HistoryFill, RiftError> {
         match cache.repository_view(self.index.namespace(), policy)? {
-            Some(view) => self
-                .index
-                .fill_commit_history_with_wait(visibility, &view, derive, wait, cancelled),
+            Some(view) => {
+                self.index
+                    .history_in_turns(
+                        visibility,
+                        &view.with_capacity(capacity),
+                        (unit_bytes_max, None),
+                        wait,
+                        cancelled,
+                    )
+                    .await
+            }
             None => Ok(rift_index::HistoryFill::default()),
         }
     }
@@ -1745,21 +1774,37 @@ impl ReadService {
     ///
     /// # Errors
     /// Returns an error when Git or SQLite cannot complete the import.
-    pub fn seed_repository_generations(
+    pub async fn seed_repository_generations(
         &self,
         visibility: &SourceVisibility,
         commits_max: usize,
         policy: &str,
         cache: &WorkspaceContentCache,
-        (files, cancelled): (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
+        (files, cancelled): (
+            &Arc<rift_index::FileProgress>,
+            impl Fn() -> bool + Send + 'static,
+        ),
     ) -> Result<(), RiftError> {
-        if let Some(view) = cache.repository_view(self.index.namespace(), policy)? {
-            let view = view.with_files(Arc::clone(files), rift_index::WriteStep::Generations);
-            self.index
-                .seed_repository_generations(visibility, commits_max, &view, cancelled)?;
-        }
-        files.grow(rift_index::WriteStep::Generations, 0);
-        Ok(())
+        let index = self.workspace_index_handle();
+        let cache = cache.clone();
+        let visibility = visibility.clone();
+        let policy = policy.to_owned();
+        let files = Arc::clone(files);
+        tokio::task::spawn_blocking(move || {
+            if let Some(view) = cache.repository_view(index.namespace(), &policy)? {
+                let view = view.with_files(Arc::clone(&files), rift_index::WriteStep::Generations);
+                index.seed_repository_generations(&visibility, commits_max, &view, &cancelled)?;
+            }
+            files.grow(rift_index::WriteStep::Generations, 0);
+            Ok(())
+        })
+        .await
+        .map_err(|error| {
+            errors::server::read_task()
+                .operation("seed repository generations")
+                .detail(error.to_string())
+                .error()
+        })?
     }
 
     /// Whether the declaration inventory, the symbol view, and the documentation layer of
@@ -1782,6 +1827,12 @@ impl ReadService {
         limit: usize,
     ) -> Result<Vec<rift_protocol::identity::SymbolAddress>, RiftError> {
         self.index.canonical_examples(limit)
+    }
+
+    /// Relative metadata paths, including absent files and directory listings.
+    #[must_use]
+    pub fn python_inputs(&self) -> &BTreeMap<std::path::PathBuf, Option<rift_core::FileStat>> {
+        self.index.python_inputs()
     }
 
     /// Paths whose captured entry kinds decide the Python import roots.
@@ -3493,7 +3544,7 @@ pub(crate) mod tests {
         let records = independent_index
             .occurrence_records(&service.local_context()?)
             .map_err(|reason| format!("independent occurrences: {reason:?}"))?;
-        let independent = crate::CapturedEdges::new(&records)?;
+        let independent = crate::CapturedEdges::new(service.index(), &records)?;
         assert_eq!(calls(independent.outgoing(&beta)), call);
         Ok(())
     }

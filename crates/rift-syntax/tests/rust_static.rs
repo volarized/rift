@@ -299,6 +299,7 @@ fn test_rust_use_paths_stay_inside_their_recorded_scope() {
             path: vec![ByteRange { start: 0, end: 1 }],
             scope: rift_syntax::ScopeRange::Inner(ByteRange { start: 2, end: 3 }),
             glob: false,
+            shadow: rift_syntax::RustPreludeMacros::NONE,
             visibility: None,
         }],
         ..StaticFactsParts::default()
@@ -343,6 +344,7 @@ fn test_rust_use_path_components_share_the_syntax_bound() {
                 path: vec![range; 3],
                 scope: rift_syntax::ScopeRange::Inner(range),
                 glob: false,
+                shadow: rift_syntax::RustPreludeMacros::NONE,
                 visibility: None,
             };
             3
@@ -1117,4 +1119,143 @@ fn trait_object_and_opaque_receivers_keep_their_bound_ranges() {
         })
         .collect::<Vec<_>>();
     assert_eq!(written, ["dyn Go", "impl Go + Other", "Box"]);
+}
+
+#[test]
+fn test_rust_break_values_keep_their_calls() {
+    use rift_syntax::StaticCallee::{Direct, Qualified};
+
+    let identity = rift_core::FileKey::released(
+        concat!(module_path!(), "::test_rust_break_values_keep_their_calls").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let path = ProjectPath::new("src/lib.rs").expect("path");
+
+    for (expression, expected) in [
+        (
+            "'found: { break 'found &mut list[size()]; }",
+            &[("size()", Direct)][..],
+        ),
+        ("loop { break &mut list[size()]; }", &[("size()", Direct)]),
+        (
+            "'found: { break 'found &raw mut list[size()]; }",
+            &[("size()", Direct)],
+        ),
+        (
+            "'found: { break 'found &mut Item { v: late() }; }",
+            &[("Item { v: late() }", Qualified), ("late()", Direct)],
+        ),
+        (
+            "'found: { break 'found [late(), late()]; }",
+            &[("late()", Direct), ("late()", Direct)],
+        ),
+        (
+            "'found: { break 'found <Item>::build(late()); }",
+            &[("<Item>::build(late())", Qualified), ("late()", Direct)],
+        ),
+        (
+            "'found: { break 'found &mut *make(list); }",
+            &[("make(list)", Direct)],
+        ),
+    ] {
+        let source = format!("fn run() {{ {expression}; following(); }}");
+        let document = RustSyntaxProvider::default()
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: &source,
+                    identity: Some(&identity),
+                },
+                SyntaxLimits::default(),
+            )
+            .expect("syntax");
+        assert!(!document.has_errors(), "{expression}");
+        let mut calls = document
+            .facts()
+            .static_facts()
+            .expect("static facts")
+            .calls()
+            .iter()
+            .collect::<Vec<_>>();
+        calls.sort_unstable_by_key(|call| call.range.start);
+        let actual = calls
+            .iter()
+            .map(|call| {
+                let start = usize::try_from(call.range.start).expect("call start");
+                let end = usize::try_from(call.range.end).expect("call end");
+                (&source[start..end], call.callee)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            [expected, &[("following()", Direct)]].concat(),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn rust_expression_macro_arguments_keep_authored_ranges_and_delimiters() {
+    let identity = rift_core::FileKey::released(
+        concat!(module_path!(), "::rust_expression_macro_arguments").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let path = ProjectPath::new("src/lib.rs").expect("path");
+    let source = r#"
+fn run(p: P) {
+    println!("é {}", dbg!(leaf()));
+    assert_eq!(p.x, other(1, 2));
+    let _ = vec![item(); count()];
+    let _ = matches!(read(), Some(x) if ok(x),);
+    let _ = matches!(pick::<u8, u16>(), true);
+    let _ = format_args!("é {}", shown());
+    custom!(hidden());
+    stringify!(tokens());
+}
+"#;
+    let document = RustSyntaxProvider::default()
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text: source,
+                identity: Some(&identity),
+            },
+            SyntaxLimits::default(),
+        )
+        .expect("syntax");
+    let facts = document.facts().static_facts().expect("static facts");
+    let text = |range: rift_syntax::ByteRange| {
+        &source
+            [usize::try_from(range.start).expect("start")..usize::try_from(range.end).expect("end")]
+    };
+    assert_eq!(
+        facts
+            .calls()
+            .iter()
+            .map(|call| text(call.range))
+            .collect::<Vec<_>>(),
+        [
+            "leaf()",
+            "other(1, 2)",
+            "item()",
+            "count()",
+            "read()",
+            "ok(x)",
+            "pick::<u8, u16>()",
+            "shown()"
+        ]
+    );
+    assert!(
+        facts
+            .references()
+            .iter()
+            .any(|reference| text(reference.target) == "p.x"
+                && reference.role == rift_core::ReferenceRole::Read)
+    );
+    assert_eq!(
+        unsupported(source),
+        ["custom!(hidden())", "stringify!(tokens())"]
+    );
 }

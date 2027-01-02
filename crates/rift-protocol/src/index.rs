@@ -14,6 +14,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 mod artifact;
+mod byte_map;
+pub use byte_map::{SourceByteMap, SourceEncoding};
 mod record_form;
 pub use artifact::{PackageArtifact, WheelTag, python_identifier_is_valid};
 pub use record_form::{
@@ -56,6 +58,12 @@ pub const PACKAGE_IDENTIFIER_TERMS_CEILING: u32 = 65_536;
 pub struct PackagePublication {
     /// The origin and serial of the analyzer build that produced the publication.
     pub analyzer_revision: DerivationRevision,
+    /// The target triple selected for conditional Rust items. Absent without a selected target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The Cargo library name used in Rust paths, when the package declares a library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
     /// Defining package, runtime, or compiler namespace. It names no version: every symbol FQDN
     /// and source unit of the publication carries this namespace across releases.
     pub namespace: SymbolNamespace,
@@ -74,7 +82,7 @@ pub struct PackagePublication {
         length(max = 50_000_000)
     )]
     pub objects: Vec<Symbol>,
-    /// Established source bindings, in symbol, unit and range order.
+    /// Established source bindings, by symbol, with Rust definitions first and other languages in unit and range order.
     #[schemars(length(max = 50_000_000))]
     pub declarations: Vec<PackageSymbol>,
     /// Normalized edges, preserving their source occurrences and derivation, in
@@ -126,6 +134,9 @@ pub struct PackageOccurrence {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageSourceUnit {
+    /// Published ranges count UTF-8 bytes. Absent when they already address original bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utf8_to_original: Option<SourceByteMap>,
     /// The unit this file is filed under.
     pub unit: SourceAddress,
     /// The file's path relative to the package root.
@@ -153,7 +164,8 @@ pub struct PackageSymbol {
     pub origin: SymbolOrigin,
     /// The unit the declaration was read from.
     pub unit: SourceAddress,
-    /// The declaration's byte range inside its unit.
+    /// The declaration's UTF-8 byte range inside its decoded unit.
+    /// See `PackageSourceUnit::original_range`.
     pub range: TextRange,
     /// The grammar kind of the declaration's item syntax element, the syntax element spanning `range`,
     /// as `function_item`. Absent when the syntax provider names no item syntax element for the
@@ -168,6 +180,9 @@ pub struct PackageSymbol {
     pub type_indices: Vec<u64>,
     /// Entries in the logical object's documentation array supplied by this binding.
     pub documentation_indices: Vec<u64>,
+    /// Comments on a Rust implementation that belong only to this declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation_documentation: Option<Box<[crate::read::Documentation]>>,
     /// The declaration's own source, cut at the analyzer's retained-source bound.
     #[schemars(length(max = 67_108_864))]
     pub source: String,
@@ -246,6 +261,13 @@ pub struct PackageDocument {
 )]
 #[schemars(!try_from, transform = crate::schema::pair_identity_unresolved_source)]
 pub enum PackageAnalysisWarning {
+    /// The parser could not read parts of the file. Calls there may be missing.
+    SyntaxError {
+        /// File relative to the package root.
+        path: ProjectPath,
+        /// Byte ranges of errors and positions of missing tokens.
+        places: Vec<TextRange>,
+    },
     /// A retained object has no established identity, so its source binding cannot enter
     /// the exact declaration directory.
     IdentityUnresolved {

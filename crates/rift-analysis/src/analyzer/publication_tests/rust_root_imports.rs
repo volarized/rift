@@ -287,11 +287,26 @@ pub fn unknown() { platform::thread::yield_now(); }
             edge.kinds == [EdgeKind::Calls] && edge.from.as_str().ends_with(caller)
         }));
     }
-    assert!(
-        !publication
-            .edges
-            .iter()
-            .any(|edge| edge.kinds == [EdgeKind::Imports])
+    // The gated declaration itself names std. It does not make the alias
+    // available to the calls above, and untracked has no established target.
+    let imports = publication
+        .edges
+        .iter()
+        .filter(|edge| edge.kinds == [EdgeKind::Imports])
+        .collect::<Vec<_>>();
+    assert_eq!(imports.len(), 1);
+    let import = imports[0];
+    assert_eq!(import.from.as_str(), ROOT);
+    assert_eq!(import.to.as_str(), "rift://symbol/rust/std");
+    let site = import.occurrence.as_ref().expect("written import");
+    let start = u64::try_from(source.find("std as disabled").expect("alias")).expect("offset");
+    assert_eq!(site.unit, publication.units[0].unit);
+    assert_eq!(
+        site.range,
+        TextRange {
+            start,
+            end: start + 3
+        }
     );
 }
 
@@ -732,7 +747,7 @@ fn library_root_requires_a_checked_source_even_when_edges_are_available() {
         // The manifest still identifies the library and the preceding items are complete.
         ("src/lib.rs", malformed, MANIFEST, true),
         ("src/lib.rs", SOURCE, missing.as_str(), false),
-        ("src/main.rs", SOURCE, binary.as_str(), false),
+        ("src/main.rs", SOURCE, binary.as_str(), true),
         ("src/lib.rs", local, MANIFEST, true),
         ("src/lib.rs", unresolved, MANIFEST, true),
     ] {
@@ -1004,7 +1019,9 @@ path='sources/library.rs'
         publication
             .edges
             .iter()
-            .all(|edge| { edge.from.as_str() != ROOT || !edge.to.as_str().ends_with("#main") })
+            .any(|edge| edge.from.as_str() == ROOT
+                && edge.to.as_str() == format!("{ROOT}#main")
+                && edge.kinds == [EdgeKind::Contains])
     );
     publication.validate_facts().expect("covered publication");
 }
@@ -1036,7 +1053,10 @@ pub fn run() { crate::leaf(); imported(); }
         (
             "src/lib.rs",
             LIBRARY,
-            vec![LIBRARY.find("crate::").expect("written qualifier")],
+            LIBRARY
+                .match_indices("crate::")
+                .map(|(offset, _)| offset)
+                .collect::<Vec<_>>(),
         ),
         (
             "src/child.rs",
@@ -1080,12 +1100,13 @@ pub fn run() { crate::leaf(); imported(); }
             && edge.to.as_str().ends_with("#leaf")
             && edge.kinds == [EdgeKind::Calls]
     }));
-    assert!(publication.edges.iter().all(|edge| {
-        edge.to.as_str() != ROOT
-            || edge
+    assert!(publication.edges.iter().any(|edge| {
+        edge.to.as_str() == ROOT
+            && edge.kinds == [EdgeKind::Reads]
+            && edge
                 .occurrence
                 .as_ref()
-                .is_none_or(|span| !span.unit.as_str().ends_with("src/main.rs"))
+                .is_some_and(|span| span.unit.as_str().ends_with("src/main.rs"))
     }));
 }
 
@@ -1789,5 +1810,128 @@ pub fn read(clock: &Clock) -> u8 {{ clock.hour() }}"
         publication
             .validate_facts()
             .expect("valid shadowed methods");
+    }
+}
+
+#[test]
+fn macro_use_module_call_leads_to_the_file_that_declares_the_macro() {
+    let analysis = analyze_rust_root(
+        vec![
+            (
+                "src/lib.rs",
+                "#[macro_use] mod defs; pub fn run() -> u8 { pick!() }",
+            ),
+            ("src/defs.rs", "macro_rules! pick { () => { 1 }; }"),
+        ],
+        MANIFEST,
+    );
+    assert!(analysis.publication().edges.iter().any(|edge| {
+        edge.from.as_str() == format!("{ROOT}#run")
+            && edge.to.as_str() == format!("{ROOT}/defs#pick")
+            && edge.kinds == [EdgeKind::Calls]
+    }));
+}
+
+#[test]
+fn a_package_keeps_both_crate_root_declarations() {
+    let manifest = format!("{MANIFEST}[lib]\nname='engine'\npath='src/root.rs'\n");
+    let analysis = analyze_rust_root(
+        vec![
+            ("src/root.rs", "//! Library docs.\npub fn top() {}"),
+            ("src/main.rs", "//! Binary docs.\nfn main() {}"),
+        ],
+        &manifest,
+    );
+    let publication = analysis.publication();
+    for (name, path, docs) in [
+        ("engine", "root.rs", "Library docs."),
+        ("beacon", "main.rs", "Binary docs."),
+    ] {
+        let root = format!("rift://symbol/rust/{name}");
+        let object = publication
+            .objects
+            .iter()
+            .find(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == root))
+            .expect("root");
+        assert_eq!(object.documentation[0].text, docs);
+        assert!(
+            publication
+                .declarations
+                .iter()
+                .any(|row| row.symbol.as_str() == root && row.unit.as_str().ends_with(path))
+        );
+    }
+}
+
+#[test]
+fn crate_visibility_uses_the_physical_root_of_each_same_named_target() {
+    let analysis = analyze_rust_root(
+        vec![
+            ("src/lib.rs", "pub mod lib_child;"),
+            ("src/main.rs", "mod bin_child; fn main() {}"),
+            ("src/lib_child.rs", "pub(crate) fn from_lib() {}"),
+            ("src/bin_child.rs", "pub(crate) fn from_bin() {}"),
+        ],
+        MANIFEST,
+    );
+    for (child, root) in [
+        ("lib_child.rs", "src/lib.rs"),
+        ("bin_child.rs", "src/main.rs"),
+    ] {
+        assert!(
+            analysis
+                .publication()
+                .occurrences
+                .iter()
+                .any(|row| row.unit.as_str().ends_with(child)
+                    && row.symbol.as_str() == ROOT
+                    && row
+                        .target_source
+                        .as_ref()
+                        .is_some_and(|span| span.unit.as_str().ends_with(root))),
+            "{child}"
+        );
+    }
+}
+
+#[test]
+fn package_rust_inactive_items_leave_the_unix_reexports_and_their_readers() {
+    let root = "
+        mod task;
+        #[cfg(windows)] pub struct Task;
+        pub use crate::task::Task;
+        pub mod api {
+            #[cfg(windows)] pub fn start() {}
+            pub use crate::task::*;
+        }
+        mod reader;
+    ";
+    let analysis = analyze_rust_root(
+        vec![
+            ("src/lib.rs", root),
+            ("src/task.rs", "pub struct Task; pub fn start() {}"),
+            (
+                "src/reader.rs",
+                "use crate::Task; pub fn run(_: Task) { crate::api::start(); }",
+            ),
+        ],
+        MANIFEST,
+    );
+    let publication = analysis.publication();
+    publication.validate_facts().expect("selected reexports");
+    for (kind, from, to) in [
+        (EdgeKind::Aliases, "#Task", "/task#Task"),
+        (EdgeKind::Aliases, "/api#start", "/task#start"),
+        (EdgeKind::Imports, "/reader", "/task#Task"),
+        (EdgeKind::HasType, "/reader#run", "/task#Task"),
+        (EdgeKind::Calls, "/reader#run", "/task#start"),
+    ] {
+        let targets = publication
+            .edges
+            .iter()
+            .filter(|edge| edge.kinds == [kind] && edge.from.as_str() == format!("{ROOT}{from}"))
+            .map(|edge| edge.to.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(targets, [format!("{ROOT}{to}")], "{kind:?} from {from}");
     }
 }

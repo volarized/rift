@@ -28,11 +28,18 @@ pub(super) fn picked(view: Option<i64>) -> String {
          ON p.generation=l.generation AND p.path=l.path WHERE l.view=?1 AND l.path=?2)"
             .to_owned()
     } else {
-        format!(
-            "{ANCESTORS}, picked AS (
-          SELECT p.* FROM ancestors a JOIN repo_paths p ON p.generation=a.id
-          WHERE p.path=?2 ORDER BY depth LIMIT 1)"
-        )
+        // A checkpoint already knows the nearest version of every path,
+        // including a negative answer. Never follow its expired parents.
+        "WITH RECURSIVE chain(id,depth) AS (
+            VALUES(?1,0) UNION ALL SELECT g.parent,a.depth+1 FROM chain a
+            JOIN repo_generations g ON g.id=a.id WHERE g.parent IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM repo_roots WHERE generation=a.id)
+        ), picked AS (
+            SELECT p.* FROM chain a LEFT JOIN repo_roots r ON r.generation=a.id
+            LEFT JOIN repo_root_files b ON b.root=r.id AND b.path=?2
+            CROSS JOIN repo_paths p WHERE p.generation=coalesce(b.generation,a.id) AND p.path=?2
+            ORDER BY a.depth LIMIT 1)"
+            .to_owned()
     }
 }
 
@@ -71,6 +78,7 @@ impl RepositoryView {
                  JOIN repo_generations g ON g.id=p.generation
                  JOIN repo_semantic b ON b.id=p.semantic
                  WHERE p.path=?1 AND p.source=?2 AND p.semantic IS NOT NULL AND g.scope=?3 AND b.context=?4 AND length(b.replay_zstd)<=?5
+                 AND NOT EXISTS(SELECT 1 FROM repo_stages WHERE generation=p.generation)
                  ORDER BY p.generation DESC LIMIT 1",
             )?;
             lookup
@@ -189,27 +197,20 @@ impl RepositoryView {
         self.inventory(generation, usize::MAX)
     }
 
-    /// The files `generation` serves and their source bytes in all, counted in the store.
+    /// The totals the seed already counted, so resuming at a retained parent
+    /// does not walk its entire inventory for the first new commit.
     pub(crate) fn generation_size(&self, generation: i64) -> Result<(usize, usize), RiftError> {
-        self.read("count generation files", |db| {
+        self.read("read commit size", |db| {
             let count = |row: &Row<'_>, column: usize| {
                 usize::try_from(row.get::<_, i64>(column)?)
                     .map_err(|_| rusqlite::Error::InvalidQuery)
             };
-            let tx = db.transaction()?;
-            let view = checkout(&tx, generation)?;
-            let ranked = ranked(view);
-            let size = tx.query_row(
-                &format!(
-                    "{ranked}
-                    SELECT count(*),coalesce(sum(length(b.bytes)),0)
-                    FROM ranked JOIN repo_payloads b ON b.source_key=ranked.source WHERE rank=1"
-                ),
-                [view.unwrap_or(generation)],
+            db.query_row(
+                "SELECT commit_files,commit_bytes FROM repo_generations WHERE id=?1 AND scope=?2
+                 AND NOT EXISTS(SELECT 1 FROM repo_stages WHERE generation=?1)",
+                params![generation, self.scope.as_ref()],
                 |row| Ok((count(row, 0)?, count(row, 1)?)),
-            )?;
-            tx.commit()?;
-            Ok(size)
+            )
         })
     }
 }
@@ -226,7 +227,7 @@ fn replay(frame: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The nearest file at `path` among `generation` and its ancestors.
-fn stored_file(
+pub(super) fn stored_file(
     db: &rusqlite::Connection,
     generation: i64,
     path: &ProjectPath,

@@ -5,6 +5,7 @@ mod edges_of_source;
 mod library;
 mod remote_edges;
 mod retained;
+mod uses;
 
 use super::RiftMcp;
 use super::graph_query::edges::joined::EngineTargets;
@@ -22,6 +23,43 @@ use rift_protocol::read::ReadWarning;
 use rift_protocol::symbol_read::{SymbolReadErrorContext, SymbolUnavailableReason};
 
 pub(super) mod release;
+
+/// Only addresses published for a collision carry a namespace suffix.
+fn rust_alternative(bare: &SymbolAddress, candidate: &SymbolAddress) -> bool {
+    if bare.language().name != "rust" || bare.path().declarations().is_empty() {
+        return false;
+    }
+    candidate
+        .as_str()
+        .strip_prefix(bare.as_str())
+        .and_then(|tail| tail.strip_prefix('@'))
+        .is_some_and(|suffix| {
+            matches!(suffix, "field" | "value" | "type" | "variant" | "macro")
+                || (suffix.starts_with("trait(") && suffix.ends_with(')') && !suffix.contains('/'))
+        })
+}
+
+fn rust_namespace_probes(bare: &SymbolAddress) -> Vec<SymbolAddress> {
+    let path = bare.path();
+    if bare.language().name != "rust"
+        || path
+            .declarations()
+            .last()
+            .is_none_or(|name| name.contains('@'))
+    {
+        return Vec::new();
+    }
+    ["field", "value", "type", "variant", "macro"]
+        .into_iter()
+        .filter_map(|suffix| {
+            let mut members = path.declarations().to_vec();
+            let member = members.last_mut()?;
+            member.push('@');
+            member.push_str(suffix);
+            bare.with_path(&path.with_declarations(members)).ok()
+        })
+        .collect()
+}
 
 /// What a snapshot of a commit holds of the documentation when symbols, their edges or their
 /// flows are read from it: they show the text of the source files alone.
@@ -43,6 +81,11 @@ enum MissingSymbols {
 }
 
 impl MissingSymbols {
+    /// Whether the answer says what an address without a candidate is.
+    fn explains(self) -> bool {
+        matches!(self, Self::Explained | Self::WithLibraries)
+    }
+
     fn accept(
         self,
         fqdn: &SymbolAddress,
@@ -122,12 +165,24 @@ impl RiftMcp {
             });
             let answer = if let Some(selection) = git_state(params.source.as_ref(), git.as_ref()) {
                 self.read_in_source_state(selection, move |reads, ended, _| {
-                    candidate_read(reads, &params, missing, ended)
+                    candidate_read(
+                        reads,
+                        &params,
+                        missing,
+                        |_| ProviderClaims::default(),
+                        ended,
+                    )
                 })
                 .await?
             } else if let Some(git) = git.filter(|_| !remote_source) {
                 self.read_at((git, SNAPSHOT_DOCUMENTATION), move |reads, ended, _| {
-                    candidate_read(reads, &params, missing, ended)
+                    candidate_read(
+                        reads,
+                        &params,
+                        missing,
+                        |_| ProviderClaims::default(),
+                        ended,
+                    )
                 })
                 .await?
             } else {
@@ -139,8 +194,15 @@ impl RiftMcp {
                         crate::server::StoreRead::symbols(&params),
                     )
                     .await?;
+                // Placing a neighbour asks only for declarations in this tree.
+                // A missing path is an answer even while packages are being read.
+                if missing == MissingSymbols::Places {
+                    return self
+                        .symbols_in_publication(&resolved, params, missing)
+                        .await;
+                }
                 if let Some(held) = self
-                    .project_symbols_before_context(&resolved, &params)
+                    .project_symbols_before_context(&resolved, &params, missing)
                     .await
                 {
                     return Ok(held);
@@ -156,14 +218,13 @@ impl RiftMcp {
         .await
     }
 
-    /// The candidates `params` names when the project holds each of them and `resolved` still
-    /// awaits its dependency context: such an answer takes nothing from the context, so it
-    /// does not wait for it. `None` leaves the read to one that waits: a symbol the project
-    /// does not hold can be a library's, whose release the context names.
+    /// The project can answer a misspelling in one of its own modules before the
+    /// compiler reports its version. A missing library address still needs the context.
     async fn project_symbols_before_context(
         &self,
         resolved: &super::super::ResolvedWorkspace,
         params: &SymbolsRequest,
+        missing: MissingSymbols,
     ) -> Option<Json<SymbolCandidateReads>> {
         let project = params.context.is_local()
             && params.source.as_ref().is_none_or(|source| {
@@ -174,15 +235,29 @@ impl RiftMcp {
         if !project || !pending {
             return None;
         }
+        let view = resolved
+            .published
+            .reads
+            .workspace_index()
+            .symbol_view()
+            .ok()?;
+        let local = missing.explains()
+            && params
+                .fqdn
+                .iter()
+                .all(|id| view.declares_module(id).unwrap_or(false));
+        let mode = if local {
+            MissingSymbols::Explained
+        } else {
+            MissingSymbols::Unexplained
+        };
         let answer = self
-            .symbols_in_publication(resolved, params.clone(), MissingSymbols::Unexplained)
+            .symbols_in_publication(resolved, params.clone(), mode)
             .await
             .ok()?;
-        let held = answer
-            .0
-            .symbols
-            .iter()
-            .all(|entry| entry.pagination.total > 0);
+        let held = answer.0.symbols.iter().all(|entry| {
+            entry.pagination.total > 0 || (local && !entry.undeclared && entry.library.is_none())
+        });
         held.then_some(answer)
     }
 
@@ -308,7 +383,7 @@ impl RiftMcp {
             });
         if remote {
             match self.indexed_symbols(resolved, &params).await {
-                Ok(mut answer) => {
+                Ok(Some(mut answer)) => {
                     if answer
                         .symbols
                         .iter()
@@ -319,9 +394,22 @@ impl RiftMcp {
                     }
                     return Ok(Json(answer));
                 }
+                Ok(None) => {
+                    return Err(read_failure(
+                        errors::server::read_unavailable()
+                            .operation("symbols")
+                            .detail(
+                                "ambiguous Rust address requires a namespace or trait qualifier",
+                            )
+                            .error(),
+                    ));
+                }
                 Err(error) => {
                     if let Some(held) = self.kept_symbols(resolved, &params).await
-                        && held.symbols.iter().all(|entry| entry.pagination.total > 0)
+                        && held
+                            .symbols
+                            .iter()
+                            .all(|entry| entry.pagination.total > 0 || entry.undeclared)
                     {
                         return Ok(Json(held));
                     }
@@ -332,7 +420,17 @@ impl RiftMcp {
         let mut answer = self
             .awaited_tree_read(resolved, {
                 let params = params.clone();
-                move |reads, ended| candidate_read(reads, &params, missing, ended)
+                let targets = resolved.published.engine_inventory.targets.clone();
+                let checks = super::graph_query::edges::retained::EngineTargetReads::checks();
+                move |reads, ended| {
+                    candidate_read(
+                        reads,
+                        &params,
+                        missing,
+                        |requests| targets.select(requests).current(&checks).claims(),
+                        ended,
+                    )
+                }
             })
             .await?;
         if missing == MissingSymbols::WithLibraries {
@@ -352,11 +450,13 @@ impl RiftMcp {
         Ok(answer)
     }
 
+    /// A missing bare Rust address with qualified alternatives is ambiguous.
+    /// Return Ok(None) so retained records cannot hide that ambiguity.
     async fn indexed_symbols(
         &self,
         resolved: &crate::server::ResolvedWorkspace,
         params: &SymbolsRequest,
-    ) -> Result<SymbolCandidateReads, super::ToolFailure> {
+    ) -> Result<Option<SymbolCandidateReads>, super::ToolFailure> {
         let configuration = resolved.published.configuration.global_configuration();
         let slot = self
             .global
@@ -377,7 +477,52 @@ impl RiftMcp {
             client.symbols_with_evidence(params),
         )
         .await?;
-        Ok(answer.value)
+        if matches!(params.context, SymbolNamespace::Package { .. })
+            && params.source.is_none()
+            && params.binding.is_none()
+            && params.page == 1
+        {
+            let mut probes = std::collections::BTreeSet::new();
+            for entry in answer
+                .value
+                .symbols
+                .iter()
+                .filter(|entry| entry.candidates.is_empty())
+            {
+                if entry
+                    .closest
+                    .iter()
+                    .any(|other| rust_alternative(&entry.fqdn, other))
+                {
+                    return Ok(None);
+                }
+                probes.extend(rust_namespace_probes(&entry.fqdn));
+            }
+            let probes = probes.into_iter().collect::<Vec<_>>();
+            for group in probes.chunks(rift_protocol::symbol_read::SYMBOL_FQDNS_MAX) {
+                let mut lookup = params.clone();
+                lookup.fqdn = rift_protocol::symbol_read::SymbolFqdns::new(group.to_vec())
+                    .expect("bounded distinct alternatives");
+                lookup.include.clear();
+                lookup.max_results = 1;
+                let alternatives = within_deadline(
+                    &client,
+                    deadline,
+                    "symbols",
+                    client.symbols_with_evidence(&lookup),
+                )
+                .await?;
+                if alternatives
+                    .value
+                    .symbols
+                    .iter()
+                    .any(|row| row.candidates.iter().any(|c| c.symbol.fqdn == row.fqdn))
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(answer.value))
     }
 
     /// Reads edges as [`Self::read_edges_held`] does, without the evidence.
@@ -451,8 +596,8 @@ impl RiftMcp {
                     crate::server::StoreRead::Code,
                 )
                 .await?;
-            // The edges attached to a local symbol need package discovery only
-            // when the publication identifies an outside owner below.
+            // The edges attached to a local symbol use the project's publication.
+            // Only a separate outgoing edges request needs package discovery.
             let outgoing = params
                 .directions()
                 .contains(&rift_protocol::read::TraversalDirection::Out);
@@ -489,11 +634,7 @@ impl RiftMcp {
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_for_answer(
-                super::wire::ErrorPhase::Read,
-                deadline,
-                crate::server::StoreRead::Unread,
-            )
+            .workspace_for_files(&selection, deadline, crate::server::StoreRead::Unread)
             .await?;
         let answer = crate::server::SOURCE_STATE.try_with(Arc::clone).ok();
         let mut held = match &answer {
@@ -506,6 +647,7 @@ impl RiftMcp {
             .filter(|state| {
                 state.root == self.root
                     && state.selection == selection
+                    && state.snapshot.configuration == resolved.published.configuration.file_state
                     && state.snapshot.documentation.serves(SNAPSHOT_DOCUMENTATION)
             })
         {
@@ -551,7 +693,7 @@ impl RiftMcp {
         selection: rift_server::SourceStateSelection,
     ) -> Result<Arc<crate::server::CommitSnapshot>, super::ToolFailure> {
         self.revision_read(&resolved.published)?;
-        let (selection, source_key) = self.edge_selection_key(selection).await?;
+        let (selection, source_key) = self.resolve_source_state(selection).await?;
         let snapshot = crate::server::CommitSnapshot {
             selection,
             source_key,
@@ -561,39 +703,16 @@ impl RiftMcp {
                 .load(std::sync::atomic::Ordering::SeqCst),
             configuration: resolved.published.configuration.file_state.clone(),
             documentation: SNAPSHOT_DOCUMENTATION,
+            store: std::sync::Weak::new(),
             memory_probe: None,
             reads: std::sync::OnceLock::new(),
             changed: tokio::sync::Notify::new(),
             files: Arc::default(),
+            readers: Arc::default(),
             build: std::sync::Mutex::new(None),
             started: std::sync::atomic::AtomicBool::new(false),
         };
         self.commit_snapshots.shared(self, resolved, snapshot)
-    }
-
-    async fn edge_selection_key(
-        &self,
-        mut selection: rift_server::SourceStateSelection,
-    ) -> Result<
-        (
-            rift_server::SourceStateSelection,
-            crate::server::commit_reads::SourceStateKey,
-        ),
-        super::ToolFailure,
-    > {
-        let root = self.root.clone();
-        self.lanes
-            .read
-            .run_while_awaited("edge revision", move |_| {
-                if let Some(revision) = selection.revision.take() {
-                    selection.revision =
-                        Some(rift_server::ReadService::commit_of(&root, &revision)?);
-                }
-                let key = crate::server::commit_reads::source_key(&root, &selection);
-                Ok((selection, key))
-            })
-            .await
-            .map_err(read_failure)
     }
 
     /// Builds the evidence a read of the local edges `params` and `cut` name serves: the
@@ -677,7 +796,9 @@ impl RiftMcp {
             .read_by(deadline, Box::pin(publications))
             .await?
             .map_err(read_failure)?;
-        let resolved = if owners.is_empty() {
+        // A symbol shows the edges of its source, including calls to outside
+        // addresses. Place those in a release only once its version is known.
+        let resolved = if owners.is_empty() || matches!(cut, EdgeCut::Every) {
             resolved
         } else {
             self.with_known_dependency_context(resolved, deadline)
@@ -781,25 +902,36 @@ impl RiftMcp {
     }
 
     /// The engine claims and accepted outside targets a flows read walks.
-    async fn flow_evidence(
+    pub(super) async fn flow_evidence(
         &self,
         resolved: &crate::server::ResolvedWorkspace,
         params: &FlowsToolParams,
         deadline: crate::server::RequestDeadline,
-    ) -> Result<(ProviderClaims, StandardTargets), super::ToolFailure> {
+        open: Option<rift_protocol::read::TraversalDirection>,
+        budget: rift_provider::traversal::FlowBudget,
+    ) -> Result<(ProviderClaims, StandardTargets), RiftError> {
+        let reads = &resolved.published.reads;
+        reads.require_endpoint_syntax(&params.from)?;
+        reads.require_endpoint_syntax(&params.to)?;
         let claims = self
-            .flow_provider_claims(resolved, params, deadline)
-            .await
-            .map_err(read_failure)?;
+            .flow_provider_claims(
+                resolved,
+                params,
+                deadline,
+                open.unwrap_or(rift_protocol::read::TraversalDirection::Out),
+                budget.clone(),
+            )
+            .await?;
         let standard = self
             .standard_targets_of_flows(
                 resolved,
                 params,
                 &claims,
                 deadline.graph_walk_end(resolved.capture_elapsed),
+                open,
+                budget,
             )
-            .await
-            .map_err(read_failure)?;
+            .await?;
         Ok((claims, standard))
     }
 
@@ -852,51 +984,7 @@ impl RiftMcp {
                     })
                 })
             {
-                let deadline = self.request_deadline().await;
-                let resolved = self
-                    .published_workspace(
-                        super::wire::ErrorPhase::Read,
-                        deadline,
-                        crate::server::StoreRead::Code,
-                    )
-                    .await?;
-                let resolved = self
-                    .with_known_dependency_context(resolved, deadline)
-                    .await?;
-                if self.retained_flow_selection(&resolved, &params).await? {
-                    let (claims, standard) =
-                        self.flow_evidence(&resolved, &params, deadline).await?;
-                    let ends_at = deadline.walk_end(resolved.capture_elapsed).into_std();
-                    return self
-                        .current_tree_read(&resolved, move |reads| {
-                            flow_read(reads, &params, &claims, &standard, ends_at)
-                        })
-                        .await;
-                }
-                resolved
-                    .published
-                    .configuration
-                    .accepted_for_tool(super::wire::ErrorPhase::Read)?;
-                let configuration = resolved.published.configuration.global_configuration();
-                let dependencies = resolved.published.reads.dependency_context();
-                release::served_flow(&params, dependencies, &configuration.registries)?;
-                let client = self
-                    .global
-                    .client(&configuration)
-                    .await
-                    .map_err(read_failure)?;
-                let client = crate::global::served_client(
-                    &client,
-                    resolved.published.reads.dependency_context(),
-                    &configuration.registries,
-                )
-                .map_err(read_failure)?;
-                let mut answer =
-                    within_deadline(&client, deadline, "flows", client.flows(&params)).await?;
-                answer.echo(&params);
-                return finish_flow(answer, params.revision.as_ref())
-                    .map(Json)
-                    .map_err(read_failure);
+                return self.nonlocal_flows(params).await;
             }
             if params.revision.is_none() {
                 let from = source_revision(params.from.source()).map_err(read_failure)?;
@@ -923,7 +1011,16 @@ impl RiftMcp {
             let resolved = self
                 .with_known_dependency_context(resolved, deadline)
                 .await?;
-            let (claims, standard) = self.flow_evidence(&resolved, &params, deadline).await?;
+            let (claims, standard) = self
+                .flow_evidence(
+                    &resolved,
+                    &params,
+                    deadline,
+                    None,
+                    rift_provider::traversal::FlowBudget::default(),
+                )
+                .await
+                .map_err(read_failure)?;
             let ends_at = deadline.walk_end(resolved.capture_elapsed).into_std();
             self.current_tree_read(&resolved, move |reads| {
                 flow_read(reads, &params, &claims, &standard, ends_at)
@@ -932,15 +1029,73 @@ impl RiftMcp {
         }))
         .await
     }
+
+    async fn nonlocal_flows(
+        &self,
+        params: FlowsToolParams,
+    ) -> Result<Json<FlowsToolResult>, super::ToolFailure> {
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_workspace(
+                super::wire::ErrorPhase::Read,
+                deadline,
+                crate::server::StoreRead::Code,
+            )
+            .await?;
+        let resolved = self
+            .with_known_dependency_context(resolved, deadline)
+            .await?;
+        if self.retained_flow_selection(&resolved, &params).await? {
+            let (claims, standard) = self
+                .flow_evidence(
+                    &resolved,
+                    &params,
+                    deadline,
+                    None,
+                    rift_provider::traversal::FlowBudget::default(),
+                )
+                .await
+                .map_err(read_failure)?;
+            let ends_at = deadline.walk_end(resolved.capture_elapsed).into_std();
+            return self
+                .current_tree_read(&resolved, move |reads| {
+                    flow_read(reads, &params, &claims, &standard, ends_at)
+                })
+                .await;
+        }
+        resolved
+            .published
+            .configuration
+            .accepted_for_tool(super::wire::ErrorPhase::Read)?;
+        let configuration = resolved.published.configuration.global_configuration();
+        let dependencies = resolved.published.reads.dependency_context();
+        release::served_flow(&params, dependencies, &configuration.registries)?;
+        let client = self
+            .global
+            .client(&configuration)
+            .await
+            .map_err(read_failure)?;
+        let client = crate::global::served_client(
+            &client,
+            resolved.published.reads.dependency_context(),
+            &configuration.registries,
+        )
+        .map_err(read_failure)?;
+        let mut answer = within_deadline(&client, deadline, "flows", client.flows(&params)).await?;
+        answer.echo(&params);
+        finish_flow(answer, params.revision.as_ref())
+            .map(Json)
+            .map_err(read_failure)
+    }
 }
 
 fn fill_kept_symbols(answer: &mut SymbolCandidateReads, held: &SymbolCandidateReads) {
     for entry in &mut answer.symbols {
         if entry.pagination.total == 0
-            && let Some(kept) = held
-                .symbols
-                .iter()
-                .find(|held| held.fqdn == entry.fqdn && held.pagination.total > 0)
+            && entry.unreadable.is_none()
+            && let Some(kept) = held.symbols.iter().find(|held| {
+                held.fqdn == entry.fqdn && (held.pagination.total > 0 || held.undeclared)
+            })
         {
             *entry = kept.clone();
         }
@@ -1134,6 +1289,7 @@ fn candidate_read(
     reads: &rift_server::ReadService,
     params: &SymbolsRequest,
     missing: MissingSymbols,
+    retained: impl FnOnce(&[rift_protocol::symbol_read::SymbolCandidatesParams]) -> ProviderClaims,
     ended: &tokio_util::sync::CancellationToken,
 ) -> Result<SymbolCandidateReads, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
@@ -1143,7 +1299,7 @@ fn candidate_read(
     let mut symbols = params
         .fqdn
         .iter()
-        .zip(requests)
+        .zip(&requests)
         .map(|(fqdn, request)| {
             if ended.is_cancelled() {
                 return errors::server::read_cancelled().fail();
@@ -1152,18 +1308,32 @@ fn candidate_read(
                 match select_source(reads, &served, params.revision.as_ref(), request.clone())? {
                     Ok(request) => reads.held_symbol_candidates(&request, &context),
                     Err(reason) => {
-                        Err(reason.read_error("symbols", &SymbolReadErrorContext::symbol(&request)))
+                        Err(reason.read_error("symbols", &SymbolReadErrorContext::symbol(request)))
                     }
                 };
             missing.accept(fqdn, read)
         })
         .filter_map(Result::transpose)
         .collect::<Result<Vec<_>, RiftError>>()?;
-    if matches!(
-        missing,
-        MissingSymbols::Explained | MissingSymbols::WithLibraries
-    ) {
-        reads.explain_missing_cancellable(&mut symbols, &|| ended.is_cancelled())?;
+    if missing.explains() {
+        let cancelled = || ended.is_cancelled();
+        if params.source.is_none() && params.binding.is_none() {
+            let requests = requests
+                .into_iter()
+                .zip(&symbols)
+                .filter_map(|(request, entry)| (entry.pagination.total == 0).then_some(request))
+                .collect::<Vec<_>>();
+            if !requests.is_empty() {
+                uses::explain(
+                    reads,
+                    params,
+                    &mut symbols,
+                    &retained(&requests),
+                    &cancelled,
+                )?;
+            }
+        }
+        reads.explain_missing_cancellable(&mut symbols, &cancelled)?;
     }
     reads.place_sources(&mut symbols);
     warnings.extend(reads.moving_sources());
@@ -1384,14 +1554,38 @@ fn edge_pages(
             ));
         };
         let include = params.include.unwrap_or_default();
-        symbols.push(match cut {
+        let read = match cut {
             EdgeCut::Answer => {
                 reads.every_placed_edge(publication, request, &directions, include, &context)?
             }
             EdgeCut::Every => {
                 reads.every_published_edge(publication, request, &directions, include, &context)?
             }
+        };
+        symbols.push(read);
+    }
+    let undeclared = symbols.iter().filter(|read| {
+        read.candidates
+            .iter()
+            .any(|candidate| candidate.sources.is_empty())
+    });
+    let claims = held
+        .iter()
+        .flat_map(|(_, publication)| publication.records())
+        .filter(|record| record.provider != rift_protocol::read::EdgeProvider::Static)
+        .map(|record| {
+            (
+                &record.target.candidate.owner,
+                record.target.source.as_ref(),
+                record.target.revision.as_ref(),
+            )
         });
+    let mut found = uses::lookup(reads, undeclared.map(|read| &read.fqdn), claims, cancelled)?;
+    for read in &mut symbols {
+        if let Some(uses) = found.remove(&read.fqdn) {
+            read.library = uses.package();
+            read.unreadable = uses.unreadable;
+        }
     }
     reads.explain_missing_edges(&mut symbols, cancelled)?;
     Ok(EdgesResult {
@@ -1440,13 +1634,7 @@ fn flow_read(
     }
     // The walk ends at the declaration the index names for `to`: a `std` address can be
     // defined in `core` or `alloc`.
-    let defined = match &request.to {
-        FlowEndpoint::Symbol(to) => standard.definition_of(to).cloned(),
-        FlowEndpoint::Selection(_) | FlowEndpoint::Source(_) => None,
-    };
-    if let Some(defined) = &defined {
-        request.to = FlowEndpoint::Symbol(defined.clone());
-    }
+    let written = standard.select_flow_end(&mut request.to);
     let mut answer = reads.flows_in_context(
         &request,
         &context,
@@ -1463,7 +1651,7 @@ fn flow_read(
     );
     answer.echo(params);
     place_outside_hops(&mut answer, standard);
-    if defined.is_some() {
+    if written.is_some() {
         end_at_requested(&mut answer, &params.to);
     }
     finish_flow(answer, params.revision.as_ref())
@@ -1574,6 +1762,56 @@ mod tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+    /// A hundred misses must not build the workspace use directory needed for edge pages.
+    #[test]
+    fn a_hundred_package_misses_only_read_the_usage_index() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n[dependencies]\nanyhow='1'\n",
+        )?;
+        std::fs::write(
+            root.join("lib.rs"),
+            "pub fn load() -> anyhow::Result<()> { Ok(()) }\n",
+        )?;
+        let reads = rift_server::ReadService::build(
+            &root,
+            WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            rift_protocol::configuration::HistoryConfiguration::default(),
+        )?;
+        let addresses = (0..100)
+            .map(|index| format!("rift://symbol/rust/anyhow#Reslut{index}"))
+            .collect::<Vec<_>>();
+        let params = serde_json::from_value(json!({"fqdn": addresses}))?;
+        let read = |params: &SymbolsRequest| {
+            candidate_read(
+                &reads,
+                params,
+                MissingSymbols::Explained,
+                |_| ProviderClaims::default(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+        };
+        assert!(!reads.workspace_index().uses_prepared());
+        let answer = read(&params)?;
+        assert_eq!(answer.symbols.len(), 100);
+        assert!(answer.symbols.iter().all(|entry| !entry.closest.is_empty()));
+        assert!(!reads.workspace_index().uses_prepared());
+        let params = serde_json::from_value(json!({"fqdn": "rift://symbol/rust/anyhow#Result"}))?;
+        let used = read(&params)?;
+        let library = used.symbols[0]
+            .library
+            .as_ref()
+            .ok_or("manifest requirement")?;
+        assert_eq!(library.name, "anyhow");
+        assert_eq!(library.version.as_deref(), Some("1"));
+        assert!(!reads.workspace_index().uses_prepared());
+        Ok(())
+    }
+
     #[test]
     fn exact_reads_use_the_configured_registry_when_unselected() -> TestResult {
         use rift_protocol::configuration::RegistryConfiguration;
@@ -1616,6 +1854,26 @@ mod tests {
             "one requested id answers one entry"
         );
         Ok(answer.symbols.remove(0))
+    }
+
+    #[test]
+    fn release_rust_alternatives_are_siblings_of_the_exact_missing_path() {
+        let parse = |tail: &str| {
+            rift_protocol::identity::SymbolAddress::parse(&format!(
+                "rift://symbol/rust/beacon#A/{tail}"
+            ))
+            .expect("address")
+        };
+        let bare = parse("name");
+        for name in ["name@field", "name@value", "name@trait(P)"] {
+            let other = parse(name);
+            assert!(super::rust_alternative(&bare, &other));
+            assert!(super::rust_namespace_probes(&other).is_empty());
+        }
+        assert!(super::rust_namespace_probes(&bare).contains(&parse("name@value")));
+        for name in ["name", "name2@field", "name@field/child"] {
+            assert!(!super::rust_alternative(&bare, &parse(name)));
+        }
     }
 
     fn request() -> TestResult<SymbolsRequest> {
@@ -2322,6 +2580,7 @@ mod tests {
             &reads,
             &params,
             MissingSymbols::Explained,
+            |_| ProviderClaims::default(),
             &tokio_util::sync::CancellationToken::new(),
         )?;
         let request = params.candidate(&hub);
@@ -2365,6 +2624,7 @@ mod tests {
                     &reads,
                     &params,
                     missing,
+                    |_| ProviderClaims::default(),
                     &tokio_util::sync::CancellationToken::new()
                 )
                 .expect_err("wrong source must fail")
@@ -3757,8 +4017,10 @@ mod tests {
             }
             let read = edges_of_one(&server, json!({"symbol": called})).await?;
             assert!(read.undeclared, "{read:#?}");
-            assert!(
-                read.closest.is_none() && read.library.is_none(),
+            assert!(read.closest.is_none(), "{read:#?}");
+            assert_eq!(
+                read.library.as_ref().map(|library| library.name.as_str()),
+                dependency,
                 "{read:#?}"
             );
             let outgoing = read.edges.outgoing.ok_or("the edges that leave it")?;
@@ -3991,7 +4253,14 @@ mod tests {
         let claims = ProviderClaims::default();
         let now = tokio::time::Instant::now();
         let refusal = server
-            .standard_targets_of_flows(&resolved, &params, &claims, now)
+            .standard_targets_of_flows(
+                &resolved,
+                &params,
+                &claims,
+                now,
+                None,
+                rift_provider::traversal::FlowBudget::default(),
+            )
             .await
             .err()
             .ok_or("the uses of `main` are not read")?;
@@ -4648,7 +4917,7 @@ mod tests {
                 cached,
                 submodule: (!cached).then(|| "child".to_owned()),
             };
-            let mut reading = Box::pin(server.edge_selection_key(selection));
+            let mut reading = Box::pin(server.resolve_source_state(selection));
             assert!(futures_util::poll!(reading.as_mut()).is_pending());
         }
         drop(held);
@@ -4657,7 +4926,7 @@ mod tests {
             cached: true,
             submodule: None,
         };
-        let (_, key) = server.edge_selection_key(selection).await?;
+        let (_, key) = server.resolve_source_state(selection).await?;
         assert!(matches!(
             key,
             crate::server::commit_reads::SourceStateKey::Index(_)

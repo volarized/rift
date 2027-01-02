@@ -97,7 +97,7 @@ impl RankedTraversal {
             }
         }
         for (node, hops) in outgoing {
-            let mut hops = sorted(hops);
+            let mut hops = sorted(hops, &graph.budget)?;
             hops.sort_by_key(|hop| (graph.nodes[hop.to].visit.key(), hop.kind.clone()));
             graph.nodes[node].hops = hops;
         }

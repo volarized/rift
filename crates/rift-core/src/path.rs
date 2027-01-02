@@ -122,8 +122,31 @@ pub enum PathViolation {
 }
 
 /// Validated path below a workspace root.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ProjectPath(Arc<str>);
+#[derive(Debug, Clone)]
+pub struct ProjectPath(Arc<str>, Option<Arc<str>>);
+
+// The directory entry is evidence for disk reads. Only the served address is a key.
+impl PartialEq for ProjectPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for ProjectPath {}
+impl Ord for ProjectPath {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+impl PartialOrd for ProjectPath {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl std::hash::Hash for ProjectPath {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.0, state);
+    }
+}
 
 impl get_size2::GetSize for ProjectPath {
     fn get_size(&self) -> usize {
@@ -137,10 +160,17 @@ impl get_size2::GetSize for ProjectPath {
 
     fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         let (bytes, tracker) = get_size2::GetSize::get_heap_size_with_tracker(&self.0, tracker);
-        (
-            bytes.saturating_add(2 * std::mem::size_of::<usize>()),
-            tracker,
-        )
+        let bytes = bytes.saturating_add(2 * std::mem::size_of::<usize>());
+        if let Some(stored) = &self.1 {
+            let (extra, tracker) = get_size2::GetSize::get_heap_size_with_tracker(stored, tracker);
+            return (
+                bytes
+                    .saturating_add(extra)
+                    .saturating_add(2 * std::mem::size_of::<usize>()),
+                tracker,
+            );
+        }
+        (bytes, tracker)
     }
 }
 
@@ -155,7 +185,34 @@ impl ProjectPath {
     pub fn new(value: impl Into<String>) -> Result<Self, RiftError> {
         let value = value.into();
         validate_project(&value)?;
-        Ok(Self(Arc::from(value)))
+        Ok(Self(Arc::from(value), None))
+    }
+
+    /// The project address of a listed file, retaining the spelling to use on disk.
+    ///
+    /// # Errors
+    /// Refuses unsafe names and characters that normalize to an ASCII alias.
+    pub fn from_stored(value: impl Into<String>) -> Result<Self, RiftError> {
+        let value = value.into();
+        let Some(served) = composed(&value) else {
+            return Self::new(value);
+        };
+        if served
+            .split('/')
+            .zip(value.split('/'))
+            .any(|(a, b)| a != b && a.is_ascii())
+        {
+            return Self::new(value);
+        }
+        let mut path = Self::new(served)?;
+        path.1 = Some(Arc::from(value));
+        Ok(path)
+    }
+
+    /// The directory entry, with slash separators, selected for this address.
+    #[must_use]
+    pub fn stored_name(&self) -> &str {
+        self.1.as_deref().unwrap_or(self.as_str())
     }
 
     /// The text of `name`, the path of a stored file with `/` between its parts, when a

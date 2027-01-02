@@ -1,8 +1,5 @@
 nextest-version = "0.9.145"
 
-[store]
-dir = "target/nextest"
-
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 1, grace-period = "10s" }
 retries = 0
@@ -63,6 +60,12 @@ threads-required = "num-test-threads"
 filter = 'package(=rift-mcp) & test(=repository_http::tests::stored_worktrees_answer_their_first_request)'
 threads-required = "num-test-threads"
 
+# Measure each linked edit and its search within one second, without a
+# competing worktree build from another test.
+[[profile.default.overrides]]
+filter = 'package(=rift-mcp) & test(=worktree_overlay::each_linked_edit_and_its_search_finish_within_one_second)'
+threads-required = "num-test-threads"
+
 # This case starts the builds of eighteen linked worktrees at once and bounds every read
 # by the server's `readiness_timeout`. The builds contend for the cores the other tests
 # of the crate use, so beside them the reads finish at the edge of that bound; the case
@@ -110,6 +113,13 @@ failure-output = "immediate-final"
 # Wait for the other tests to release their cores before building both indexes.
 [[profile.default.overrides]]
 filter = 'package(=rift-mcp) & test(=server::candidates::parts::tests::staged_parts_read_all_rows_once_and_keep_working_edits)'
+threads-required = "num-test-threads"
+
+# These Windows tests start copies of the test executable to run the Python engine.
+# Keep concurrent starts from spending the ten seconds allowed for an edge read.
+[[profile.ci.overrides]]
+platform = { host = "cfg(windows)", target = "cfg(windows)" }
+filter = 'package(=rift-mcp) & (test(/^server::candidates::graph_query::edges::retained::/) | test(/::(graph_query_acquires_complete_local_semantics_for_general_algebra|graph_query_combines_package_and_local_incoming_calls|graph_query_keeps_each_local_usage_and_its_exact_source|an_edge_walk_at_a_commit_reads_the_edges_of_that_commit)$/))'
 threads-required = "num-test-threads"
 
 # The wide syntax cases compare process CPU time. On native Windows,

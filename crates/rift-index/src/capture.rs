@@ -486,7 +486,7 @@ fn capture_path_with(
             CapturedPath {
                 stat,
                 verdict: Verdict::Held,
-                length: record.bytes.len(),
+                length: usize::try_from(stat.length).unwrap_or(usize::MAX),
                 compared: Some(record.state.clone()),
                 boundary: None,
             },
@@ -597,7 +597,7 @@ pub(crate) struct CapturedFile;
 impl CapturedFile {
     /// Reads the file under its open handle's stat and compares with the held bytes.
     /// The file is left out when the index leaves it out: past
-    /// `file_bytes_max`, holding a NUL byte, or not UTF-8.
+    /// `file_bytes_max`, holding a NUL byte, or invalid in its declared encoding.
     fn read(
         path: &Path,
         limits: WorkspaceIndexLimits,
@@ -606,16 +606,20 @@ impl CapturedFile {
     ) -> Result<CapturedPath, RiftError> {
         let (bytes, stat) = Self::read_bytes(path, limits, || after_capture_read(path))?;
         let within_bound = bytes.len() <= limits.file_bytes_max();
-        let verdict = if !within_bound || bytes.contains(&0) || std::str::from_utf8(&bytes).is_err()
-        {
+        let verdict = if !within_bound || bytes.contains(&0) {
             Verdict::LeftOut
-        } else if held
-            .as_ref()
-            .is_some_and(|record| record.holds(stat) && record.bytes == bytes)
-        {
-            Verdict::Held
         } else {
-            Verdict::Differs
+            match rift_core::source_text::decode(path, &bytes) {
+                Err(_) => Verdict::LeftOut,
+                Ok(text)
+                    if held.as_ref().is_some_and(|record| {
+                        record.holds(stat) && record.bytes == text.as_bytes()
+                    }) =>
+                {
+                    Verdict::Held
+                }
+                Ok(_) => Verdict::Differs,
+            }
         };
         let compared = held.map(|record| record.state);
         Ok(CapturedPath {
@@ -917,7 +921,8 @@ pub(crate) fn in_closed_folder(path: &Path) -> bool {
 }
 
 /// Whether `path` is a folder this process has no permission to list.
-pub(crate) fn closed_folder(path: &Path) -> bool {
+#[must_use]
+pub fn closed_folder(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
         && fs::read_dir(path)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)

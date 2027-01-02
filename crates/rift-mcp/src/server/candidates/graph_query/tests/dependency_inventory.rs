@@ -275,7 +275,7 @@ pub(in crate::server::candidates::graph_query) fn recorded_rust_workspace(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn rust_inventory_uses_the_engines_accepted_cache_and_keeps_static_targets() -> TestResult {
+async fn rust_inventory_uses_the_definition_for_both_call_providers() -> TestResult {
     let directory = tempfile::tempdir()?;
     let cache = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
@@ -292,7 +292,7 @@ async fn rust_inventory_uses_the_engines_accepted_cache_and_keeps_static_targets
     );
     let spelled = targets(&server, "calls", "static").await?;
     assert!(
-        spelled.contains("rift://symbol/rust/serde_json#to_string"),
+        spelled.contains("rift://symbol/rust/serde_json/ser#to_string"),
         "{spelled:?}"
     );
     server.engine_pool().await.shutdown().await;
@@ -351,16 +351,26 @@ async fn seeded_call_walk_reads_the_installed_source_of_a_dependency_target() ->
         )),
         "the installed callee's own callee: {bindings:?}"
     );
-    // The re-exported path has no installed source of its own: its calls stay out with a
-    // warning naming calls.
     assert!(
-        result.warnings.iter().any(|warning| matches!(
-            warning,
-            ReadWarning::EdgeCoverageMissing { kinds, .. }
+        !result.warnings.iter().any(|warning| matches!(
+            warning, ReadWarning::EdgeCoverageMissing { kinds, .. }
                 if kinds.contains(&rift_protocol::read::EdgeKind::Calls)
         )),
         "{:?}",
         result.warnings
+    );
+    let direct = query(
+        &server,
+        "SELECT DISTINCT ?target { <rift://symbol/rust/fixture#encode> :calls ?target }".to_owned(),
+    )
+    .await?;
+    let QueryAnswer::Bindings { bindings, .. } = direct.answer else {
+        return Err("direct calls".into());
+    };
+    assert_eq!(
+        bindings.len(),
+        2,
+        "one local and one dependency call: {bindings:?}"
     );
     server.engine_pool().await.shutdown().await;
     Ok(())
@@ -726,14 +736,6 @@ async fn a_language_server_is_asked_again_only_after_an_installed_file_changed()
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
     installed_python_workspace(&root)?;
-    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
-    let ask = async |text: &str| {
-        let asked = Arc::new(AtomicUsize::new(0));
-        let answer = Box::pin(query(&server, text.to_owned()));
-        let result = FILES_ASKED.scope(Arc::clone(&asked), answer).await?;
-        let answer = serde_json::to_value(&result.answer)?;
-        TestResult::Ok((answer, asked.load(Ordering::Relaxed)))
-    };
     let site = if cfg!(windows) {
         ".venv/Lib/site-packages"
     } else {
@@ -743,6 +745,14 @@ async fn a_language_server_is_asked_again_only_after_an_installed_file_changed()
     for place in [".venv/pyvenv.cfg", site] {
         stamp_early(&root.join(place))?;
     }
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let ask = async |text: &str| {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let answer = Box::pin(query(&server, text.to_owned()));
+        let result = FILES_ASKED.scope(Arc::clone(&asked), answer).await?;
+        let answer = serde_json::to_value(&result.answer)?;
+        TestResult::Ok((answer, asked.load(Ordering::Relaxed)))
+    };
     let core = root.join(site).join("greeting/core.py");
     let base = "rift://symbol/python/greeting/core#Base";
     // The second question is about a type of the project, so its answer leaves out the edge

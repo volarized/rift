@@ -189,12 +189,15 @@ fn a_name_a_glob_does_not_settle_reaches_no_item() {
 }
 
 #[test]
-fn a_name_in_a_file_with_too_many_globs_reaches_no_item() {
+fn a_name_with_one_source_survives_repeated_unrelated_globs() {
     let reads = |others: usize| {
         let others = "use crate::other::*; ".repeat(others);
-        glob_reads(&format!("{others}fn f() -> u8 {{ COUNT }}"), "COUNT").len()
+        glob_reads(&format!("{others}fn f() -> u8 {{ COUNT }}"), "COUNT")
     };
-    assert_eq!([reads(63), reads(64)], [1, 0]);
+    // Only model declares COUNT, however often other is imported.
+    for count in [63, 64] {
+        assert_eq!(reads(count), ["rift://symbol/rust/fixture/model#COUNT"]);
+    }
 }
 
 /// The targets of the calls to `site` in `src/f.rs`, whose module `b` has the source `bound`.
@@ -331,7 +334,7 @@ fn a_binding_behind_a_private_module_cannot_hide_its_parent() {
 }
 
 #[test]
-fn exact_exports_end_at_the_same_limit_as_module_exports() {
+fn exact_exports_reach_the_final_module_of_a_long_chain() {
     let mut owned = vec![("src/lib.rs".to_owned(), String::new())];
     for at in 0..34 {
         write!(owned[0].1, "pub mod m{at};").expect("text");
@@ -347,7 +350,11 @@ fn exact_exports_end_at_the_same_limit_as_module_exports() {
         .iter()
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect::<Vec<_>>();
-    assert!(targets(&sources, ("src/lib.rs", ReferenceRole::Call, "m0::go()")).is_empty());
+    // Every intervening export names the same declaration in m33.
+    assert_eq!(
+        targets(&sources, ("src/lib.rs", ReferenceRole::Call, "m0::go()")),
+        ["rift://symbol/rust/fixture/m33#go"]
+    );
 }
 
 #[test]

@@ -376,7 +376,7 @@ fn rust_paths_through_a_trait_cast_name_the_method_of_the_trait_implementation()
     let result = rust(source);
     assert_eq!(
         call(&result, source, "<Item>::name()"),
-        [format!("{ROOT}#Item/name")]
+        [format!("{ROOT}#Item/name@value")]
     );
     assert_eq!(
         called_declarations(&result, source, "<Item>::name()"),
@@ -385,7 +385,7 @@ fn rust_paths_through_a_trait_cast_name_the_method_of_the_trait_implementation()
     // The trait cast selects the implementation of `Named`, not the inherent method.
     assert_eq!(
         call(&result, source, "<Item as Named>::name()"),
-        [format!("{ROOT}#Item/name")]
+        [format!("{ROOT}#Item/name@trait(Named)")]
     );
     assert_eq!(
         called_declarations(&result, source, "<Item as Named>::name()"),
@@ -863,7 +863,38 @@ fn rust_receiver_references_strip_to_their_operand() {
 }
 
 #[test]
-fn rust_conditional_items_supply_no_macro_field_or_value_target() {
+fn rust_conditional_imports_and_macro_names_survive_inactive_items() {
+    let root = r#"
+        #[macro_export] macro_rules! fire { () => {} }
+        mod selected { pub fn direct() {} pub fn via_glob() {} }
+        mod outer { mod inner {
+            #[cfg(feature="off")] fn direct() {}
+            #[cfg(feature="off")] fn via_glob() {}
+            #[cfg(feature="off")] fn absent() {}
+            #[cfg(feature="off")] macro_rules! signal { () => {} }
+            use crate::selected::direct;
+            use crate::selected::*;
+            use crate::fire as signal;
+            fn run() { direct(); via_glob(); signal!(); absent(); }
+        } }
+    "#;
+    let result = rust(root);
+    for (site, member) in [
+        ("direct()", "/selected#direct"),
+        ("via_glob()", "/selected#via_glob"),
+        ("signal!()", "#fire"),
+    ] {
+        assert_eq!(
+            call(&result, root, site),
+            [format!("{ROOT}{member}")],
+            "{site}"
+        );
+    }
+    assert!(call(&result, root, "absent()").is_empty());
+}
+
+#[test]
+fn rust_conditional_sources_use_unconditional_macros_and_fields() {
     let source = "#[macro_export] macro_rules! exported { () => { 0 } }\n\
                   macro_rules! local { () => { 0 } }\n\
                   #[cfg(unknown)] macro_rules! hidden { () => { 0 } }\n\
@@ -876,7 +907,7 @@ fn rust_conditional_items_supply_no_macro_field_or_value_target() {
     let result = rust(source);
     assert_eq!(
         call(&result, source, "crate::exported!()"),
-        [format!("{ROOT}#exported")]
+        [format!("{ROOT}#exported"), format!("{ROOT}#exported")]
     );
     assert_eq!(call(&result, source, "local!()"), [format!("{ROOT}#local")]);
     assert!(call(&result, source, "hidden!()").is_empty());
@@ -885,10 +916,10 @@ fn rust_conditional_items_supply_no_macro_field_or_value_target() {
         [format!("{ROOT}#KNOWN")]
     );
     assert!(targets(&result, source, ReferenceRole::Read, "LIMIT").is_empty());
-    // Only the active literal writes the field; the conditional function's literal does not.
+    // The field is present wherever either literal is written.
     assert_eq!(
         targets(&result, source, ReferenceRole::Write, "x"),
-        [format!("{ROOT}#Point/x")]
+        [format!("{ROOT}#Point/x"), format!("{ROOT}#Point/x")]
     );
 }
 
@@ -1000,7 +1031,7 @@ fn rust_late_passes_keep_only_complete_rows_under_every_budget() {
 }
 
 #[test]
-fn rust_extern_aliases_skip_conditional_and_crate_relative_calls() {
+fn rust_extern_aliases_in_conditional_code_still_exclude_crate_relative_calls() {
     let source = "extern crate std as platform;\n\
                   pub fn active() { platform::thread::yield_now(); crate::missing(); }\n\
                   #[cfg(unknown)] pub fn hidden() { platform::thread::park(); }\n";
@@ -1009,7 +1040,10 @@ fn rust_extern_aliases_skip_conditional_and_crate_relative_calls() {
         external(&result, source, "platform::thread::yield_now()"),
         ["rift://symbol/rust/std/thread#yield_now"]
     );
-    assert!(external(&result, source, "platform::thread::park()").is_empty());
+    assert_eq!(
+        external(&result, source, "platform::thread::park()"),
+        ["rift://symbol/rust/std/thread#park"]
+    );
     assert!(external(&result, source, "crate::missing()").is_empty());
 }
 
@@ -1267,7 +1301,7 @@ fn rust_calls_select_the_function_in_the_value_namespace_beside_a_type_alias() {
     let result = rust(source);
     assert_eq!(
         call(&result, source, "Beacon()"),
-        [format!("{ROOT}#Beacon")]
+        [format!("{ROOT}#Beacon@value")]
     );
     assert_eq!(
         called_declarations(&result, source, "Beacon()"),
@@ -2195,14 +2229,14 @@ impl Read for &K { fn go(self) {} }
             None,
         );
         let replay = result.replay.expect("pointer reader");
-        let reached = |shape: &str, build: &str, member: &str| {
+        let reached = |shape: &str, build: &str, owner: &str, member: &str| {
             let mut rows = ChangedRows::default();
             let key = [
                 shape,
                 build,
                 member,
                 "",
-                "fixture",
+                owner,
                 "src/other.rs",
                 "0",
                 "fixture",
@@ -2217,11 +2251,15 @@ impl Read for &K { fn go(self) {} }
             );
             !replay.askers.of_rows(&rows, |_, _| None).is_empty()
         };
-        assert!(reached("boxed::Box", "0", "go"));
-        assert!(reached("", "0", "go"));
-        assert!(!reached("rc::Rc", "0", "go"));
-        assert!(!reached("boxed::Box", "1", "go"));
-        assert!(!reached("boxed::Box", "0", "other"));
+        // An unguarded call is read twice. In the test build only the
+        // local crate changes, while dependencies use the normal build.
+        assert!(reached("boxed::Box", "0", "fixture", "go"));
+        assert!(reached("", "0", "fixture", "go"));
+        assert!(reached("boxed::Box", "1", "fixture", "go"));
+        assert!(reached("boxed::Box", "0", "dependency", "go"));
+        assert!(!reached("boxed::Box", "1", "dependency", "go"));
+        assert!(!reached("rc::Rc", "0", "fixture", "go"));
+        assert!(!reached("boxed::Box", "0", "fixture", "other"));
     }
 
     #[test]
@@ -2250,5 +2288,578 @@ impl Read for &K { fn go(self) {} }
         let cloneable =
             format!("impl Clone for K {{fn clone(&self) -> Self {{ loop {{}} }} }} {body}");
         assert!(calls(&cloneable, "k.clone()").is_empty());
+    }
+}
+
+#[test]
+fn index_and_deref_calls_follow_the_place() {
+    use super::rust_read_values::{ROOT, calls};
+    let impls="impl J { fn edit(&mut self){} } impl std::ops::Index<usize> for K {type Output=J; fn index(&self,i:usize)->&J{&self.inner}}
+ impl std::ops::IndexMut<usize> for K {fn index_mut(&mut self,i:usize)->&mut J{&mut self.inner}}
+ impl std::ops::Deref for K {type Target=J;fn deref(&self)->&J{&self.inner}}";
+    for (body, token, method) in [
+        ("k[0].go();", "[", "K/index"),
+        ("k[0].go();", "k[0].go()", "J/go"),
+        ("k[0]=J;", "[", "K/index_mut"),
+        ("let _=&mut k[0];", "[", "K/index_mut"),
+        ("let _=& /* note */ mut k[0];", "[", "K/index_mut"),
+        ("let _=& /* note */ k[0];", "[", "K/index"),
+        ("k[0].edit();", "[", "K/index_mut"),
+        ("let _=&*k;", "*", "K/deref"),
+    ] {
+        assert_eq!(
+            calls(&format!("{impls} pub fn run(mut k:K){{{body}}}"), token),
+            [format!("{ROOT}#{method}")],
+            "{body}"
+        );
+    }
+    assert!(calls("pub fn run(k:&K){let _=&*k;}", "*").is_empty());
+}
+
+#[test]
+fn nested_operands_have_the_output_of_the_chosen_implementation() {
+    use super::rust_read_values::{ROOT, TYPES, calls, header_taken};
+    let ops = "impl std::ops::Add<u8> for K {type Output=J;fn add(self,r:u8)->J{J}}
+impl std::ops::Add<u16> for K {type Output=K;fn add(self,r:u16)->K{self}}
+impl std::ops::Neg for J {type Output=J;fn neg(self)->J{self}}";
+    for (suffix, expected) in [("u8", "J"), ("u16", "K")] {
+        let typed = format!("{TYPES}{ops} pub fn run(k:K,rhs:{suffix}){{let _=k+rhs;}}");
+        assert_eq!(
+            header_taken(&typed, "+"),
+            Some(format!("impl std::ops::Add<{suffix}> for K"))
+        );
+        let commented = typed.replace("Add<", "Add /* before */ < /* rhs */ ");
+        assert_eq!(
+            header_taken(&commented, "+"),
+            Some(format!(
+                "impl std::ops::Add /* before */ < /* rhs */ {suffix}> for K"
+            ))
+        );
+        let expression = format!("(k+1{suffix}).go()");
+        let body = format!("{ops} pub fn run(k:K){{{expression};}}");
+        assert_eq!(calls(&body, &expression), [format!("{ROOT}#{expected}/go")]);
+        assert_eq!(
+            header_taken(&format!("{TYPES}{body}"), "+"),
+            Some(format!("impl std::ops::Add<{suffix}> for K"))
+        );
+    }
+    for value in [
+        "(k+1u8)",
+        "(if c {j}else{J})",
+        "(match c {true=>j,false=>J})",
+        "x?",
+    ] {
+        let body =
+            format!("{ops} pub fn run(k:K,j:J,x:Option<J>,c:bool)->Option<J>{{Some(-{value})}}");
+        assert_eq!(calls(&body, "-"), [format!("{ROOT}#J/neg")], "{body}");
+    }
+    assert!(calls(&format!("{ops} pub fn run(k:K){{let _=k+1;}}"), "+").is_empty());
+}
+
+#[test]
+fn rust_field_methods_take_the_head_of_the_annotation() {
+    let source = r"
+pub struct Item;
+impl Item { pub fn len(&self) -> usize { 1 } }
+pub struct Holder<T> {
+    array: [Item; 4], other: [Item; 2], slice: &'static [Item], pair: (Item, u8),
+    pointer: *const Item, callback: fn(Item) -> Item, generic: [T; 4],
+    direct: Item, borrowed: &'static Item, grouped: (Item), boxed: Box<Item>,
+}
+impl<T> Holder<T> {
+    pub fn run(&self) {
+        self.array.len(); self.slice.len(); self.pair.len();
+        self.pointer.len(); self.callback.len(); self.generic.len();
+        self.direct.len(); self.borrowed.len(); self.grouped.len(); self.boxed.len();
+        self.other.iter().for_each(|item| { item.len(); });
+    }
+}
+pub enum State { Named { items: [Item; 2] } }
+pub fn read(state: State) {
+    let State::Named { items } = state;
+    items.len();
+}";
+    let result = rust(source);
+    for field in ["array", "slice", "pair", "pointer", "callback", "generic"] {
+        let read = format!("self.{field}");
+        assert_eq!(
+            targets(&result, source, ReferenceRole::Read, &read),
+            [format!("{ROOT}#Holder/{field}")]
+        );
+        assert!(
+            call(&result, source, &format!("{read}.len()")).is_empty(),
+            "{read}"
+        );
+    }
+    assert!(call(&result, source, "items.len()").is_empty());
+    for receiver in [
+        "self.direct",
+        "self.borrowed",
+        "self.grouped",
+        "self.boxed",
+        "item",
+    ] {
+        assert_eq!(
+            call(&result, source, &format!("{receiver}.len()")),
+            [format!("{ROOT}#Item/len")],
+            "{receiver}"
+        );
+    }
+}
+
+#[test]
+fn rust_numbered_fields_select_the_declared_position() {
+    for (first, second) in [("B", "C"), ("C", "B")] {
+        let source = format!(
+            r"
+pub struct B;
+pub struct C;
+impl B {{ pub fn go(&self) {{}} }}
+impl C {{ pub fn go(&self) {{}} }}
+pub struct A({first}, &'static {second});
+impl A {{
+    pub fn first(&self) {{ self.0.go(); }}
+    pub fn second(&self) {{ self.1.go(); }}
+}}
+pub struct Named {{ pair: ({first}, {second}) }}
+pub fn run(a: A, named: Named) {{
+    a.0.go(); a.1.go(); named.pair.0.go(); named.pair.1.go();
+    a.2.go(); named.pair.go();
+}}
+"
+        );
+        let result = rust(&source);
+        for receiver in ["self", "a", "named.pair"] {
+            for (position, owner) in [first, second].into_iter().enumerate() {
+                let site = format!("{receiver}.{position}.go()");
+                assert_eq!(
+                    call(&result, &source, &site),
+                    [format!("{ROOT}#{owner}/go")],
+                    "{site}"
+                );
+            }
+        }
+        assert!(call(&result, &source, "a.2.go()").is_empty());
+        assert!(call(&result, &source, "named.pair.go()").is_empty());
+    }
+}
+
+#[test]
+fn rust_numbered_fields_keep_their_visibility_and_pointer_rules() {
+    let source = r"
+pub struct B;
+impl B { pub fn go(&self) {} }
+mod inner { pub struct Pair(pub Box<crate::B>, crate::B); }
+pub fn run(a: inner::Pair) { a.0.go(); a.1.go(); }
+";
+    let result = rust(source);
+    assert_eq!(call(&result, source, "a.0.go()"), [format!("{ROOT}#B/go")]);
+    assert!(call(&result, source, "a.1.go()").is_empty());
+}
+
+#[test]
+fn rust_numbered_fields_substitute_arguments_and_keep_visibility_across_comments() {
+    for (argument, other) in [("A", "B"), ("B", "A")] {
+        let source = format!(
+            r"
+pub struct A;
+pub struct B;
+impl A {{ pub fn go(&self) {{}} }}
+impl B {{ pub fn go(&self) {{}} }}
+mod inner {{
+    pub struct Pair<T>(pub /* visible */ T, /* private */ T);
+    pub struct Plain(pub /* comment */ crate::{other}, /* private */ crate::{other});
+}}
+fn run(p: inner::Pair<{argument}>, q: inner::Plain) {{
+    p.0.go(); p.1.go(); q.0.go(); q.1.go();
+}}
+"
+        );
+        let result = rust(&source);
+        assert_eq!(
+            call(&result, &source, "p.0.go()"),
+            [format!("{ROOT}#{argument}/go")]
+        );
+        assert_eq!(
+            call(&result, &source, "q.0.go()"),
+            [format!("{ROOT}#{other}/go")]
+        );
+        assert!(call(&result, &source, "p.1.go()").is_empty());
+        assert!(call(&result, &source, "q.1.go()").is_empty());
+        assert_eq!(
+            result.omitted.get(&rift_protocol::read::EdgeKind::Calls),
+            Some(&2)
+        );
+    }
+}
+
+#[test]
+fn rust_local_trait_edges_share_the_implementation_owner() {
+    use rift_protocol::read::EdgeKind;
+    for (parameters, ty) in [
+        ("", "Own"),
+        ("", "(Own)"),
+        ("", "[u8]"),
+        ("", "[u8; 2]"),
+        ("", "(u8, u8)"),
+        ("", "()"),
+        ("", "&str"),
+        ("<T>", "&T"),
+        ("<T: ?Sized>", "T"),
+        ("<T: Clone>", "T"),
+        ("", "str"),
+        ("", "u32"),
+        ("", "String"),
+        ("<T>", "Vec<T>"),
+        ("<T>", "Box<T>"),
+        ("", "dyn std::fmt::Debug"),
+        ("", "fn()"),
+    ] {
+        let source = format!(
+            "pub struct Own; pub trait Say {{ fn say(&self) -> u8; }}
+             fn leaf() -> u8 {{ 1 }}
+             impl{parameters} Say for {ty} {{ fn say(&self) -> u8 {{ leaf() }} }}"
+        );
+        let result = rust(&source);
+        let source_of_edge = |kind, to: &str| {
+            result
+                .occurrences
+                .iter()
+                .find(|row| row.edge_kind == Some(kind) && target(row) == to)
+                .and_then(|row| row.edge_from.as_ref())
+                .map(|address| address.as_str().to_owned())
+        };
+        let owner = source_of_edge(EdgeKind::Implements, &format!("{ROOT}#Say"))
+            .unwrap_or_else(|| panic!("missing implementation for {ty}"));
+        let method = format!("{owner}/say");
+        assert_eq!(
+            source_of_edge(EdgeKind::Contains, &method),
+            Some(owner),
+            "{ty}"
+        );
+        assert_eq!(
+            source_of_edge(EdgeKind::Overrides, &format!("{ROOT}#Say/say")),
+            Some(method),
+            "{ty}"
+        );
+        assert_eq!(call(&result, &source, "leaf()"), [format!("{ROOT}#leaf")]);
+        assert_eq!(result.omitted.get(&EdgeKind::Implements), None, "{ty}");
+    }
+}
+
+#[test]
+fn rust_primitive_implementations_can_name_a_foreign_trait_or_a_shadowing_type() {
+    use rift_protocol::read::EdgeKind;
+    let result = rust("impl std::fmt::Display for u32 {}");
+    assert!(result.external.iter().any(|row| {
+        row.edge_kind == Some(EdgeKind::Implements)
+            && row.target.as_str() == "rift://symbol/rust/std/fmt#Display"
+            && row
+                .edge_from
+                .as_ref()
+                .is_some_and(|from| from.as_str() == format!("{ROOT}#u32"))
+    }));
+    let result = rust(
+        "pub mod types { pub struct str; } use types::str; pub trait Say {} impl Say for str {}",
+    );
+    assert!(result.occurrences.iter().any(|row| {
+        row.edge_kind == Some(EdgeKind::Implements)
+            && target(row) == format!("{ROOT}#Say")
+            && row
+                .edge_from
+                .as_ref()
+                .is_some_and(|from| from.as_str() == format!("{ROOT}/types#str"))
+    }));
+}
+
+#[test]
+fn rust_standard_expression_macros_resolve_calls_and_field_reads() {
+    let source = r#"
+pub fn leaf() -> u8 { 1 }
+pub struct P { pub x: u8 }
+pub fn b(p: P) {
+    assert_eq!(leaf(), p.x);
+    println!("{}", leaf());
+    let _ = vec![leaf()];
+}
+"#;
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "leaf()"),
+        vec![format!("{ROOT}#leaf"); 3]
+    );
+    assert_eq!(
+        targets(&result, source, ReferenceRole::Read, "p.x"),
+        [format!("{ROOT}#P/x")]
+    );
+}
+
+#[test]
+fn rust_expression_macro_families_parse_their_expression_slots() {
+    for invocation in [
+        "assert!(leaf())",
+        "assert_ne!(false, leaf())",
+        "debug_assert!(leaf())",
+        "debug_assert_eq!(leaf(), true)",
+        "debug_assert_ne!(leaf(), false)",
+        r#"format!("{}", leaf())"#,
+        r#"print!("{}", leaf())"#,
+        r#"eprint!("{}", leaf())"#,
+        r#"eprintln!("{}", leaf())"#,
+        r#"write!(out, "{}", leaf())"#,
+        r#"writeln!(out, "{}", leaf())"#,
+        r#"panic!("{}", leaf())"#,
+        r#"todo!("{}", leaf())"#,
+        r#"unreachable!("{}", leaf())"#,
+        "matches!(leaf(), true)",
+        "matches!(1, x if leaf())",
+        "vec![leaf(); 2]",
+        "dbg!(dbg!(leaf()))",
+        r#"std::println!("{}", leaf())"#,
+    ] {
+        let source = format!("fn leaf() -> bool {{ true }} fn run() {{ let _ = {invocation}; }}");
+        let result = rust(&source);
+        assert_eq!(
+            call(&result, &source, "leaf()"),
+            [format!("{ROOT}#leaf")],
+            "{invocation}"
+        );
+    }
+}
+
+#[test]
+fn rust_opaque_macro_arguments_are_one_cut_per_nonempty_tree() {
+    let source = r"
+macro_rules! custom { ($($t:tt)*) => { 0 }; }
+macro_rules! println { ($($t:tt)*) => { 0 }; }
+fn leaf() {}
+fn run() {
+    let _ = custom!(leaf(), leaf());
+    let _ = custom!();
+    let _ = println!(leaf());
+    let _ = unknown!(leaf());
+    let _ = dbg!(leaf());
+}
+";
+    let result = rust(source);
+    assert_eq!(call(&result, source, "leaf()"), [format!("{ROOT}#leaf")]);
+    assert_eq!(
+        result
+            .omitted
+            .get(&rift_protocol::read::EdgeKind::References),
+        Some(&3)
+    );
+    assert_eq!(
+        result.omitted.get(&rift_protocol::read::EdgeKind::Calls),
+        Some(&2)
+    );
+}
+
+#[test]
+fn rust_macro_arguments_obey_parent_file_shadowing() {
+    let source = "pub fn leaf() {} pub fn run() { let _ = dbg!(leaf()); }";
+    for (prefix, count) in [("", 1), ("macro_rules! dbg { ($e:expr) => { () }; }", 0)] {
+        let root = format!("{prefix} mod child;");
+        let result = resolution(
+            "rust",
+            &[("src/lib.rs", &root), ("src/child.rs", source)],
+            &[MANIFEST],
+        );
+        assert_eq!(
+            super::calls(&result, "src/child.rs")
+                .filter(|edge| source_of(edge, source) == "leaf()")
+                .count(),
+            count,
+            "{prefix}"
+        );
+    }
+}
+
+#[test]
+fn rust_replaced_expression_macros_leave_opaque_arguments() {
+    for source in [
+        "fn leaf() {} fn run() { dbg!(leaf()); } use std::stringify as dbg;",
+        "#![no_implicit_prelude] fn leaf() {} fn run() { dbg!(leaf()); }",
+        "fn leaf() {} fn run() { install!(); dbg!(leaf()); }",
+        "fn leaf() {} fn run() { other::dbg!(leaf()); }",
+    ] {
+        let result = rust(source);
+        assert!(call(&result, source, "leaf()").is_empty(), "{source}");
+        assert_eq!(
+            result
+                .omitted
+                .get(&rift_protocol::read::EdgeKind::References),
+            Some(&1),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn rust_std_macro_qualifier_obeys_module_scope_and_raw_names() {
+    for qualifier in ["std", "r#std"] {
+        let source = format!(
+            r"
+mod inner {{
+    mod {qualifier} {{ pub use ::std::stringify as dbg; }}
+    fn hidden() {{}}
+    fn run() {{ std::dbg!(hidden()); }}
+}}
+fn leaf() {{}}
+fn run() {{ std::dbg!(leaf()); dbg!(leaf()); }}
+"
+        );
+        let result = rust(&source);
+        assert!(call(&result, &source, "hidden()").is_empty());
+        assert_eq!(
+            call(&result, &source, "leaf()"),
+            vec![format!("{ROOT}#leaf"); 2]
+        );
+        assert_eq!(
+            result
+                .omitted
+                .get(&rift_protocol::read::EdgeKind::References),
+            Some(&1)
+        );
+    }
+}
+
+#[test]
+fn rust_macro_definition_shadows_only_the_remaining_textual_scope() {
+    let source = r"
+fn leaf() {}
+fn prior() { dbg!(leaf()); }
+fn sibling() {
+    { macro_rules! dbg { ($e:expr) => { () }; } dbg!(leaf()); }
+    dbg!(leaf());
+}
+macro_rules! dbg { ($e:expr) => { () }; }
+fn later() { dbg!(leaf()); }
+";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "leaf()"),
+        vec![format!("{ROOT}#leaf"); 2]
+    );
+    assert_eq!(
+        result
+            .omitted
+            .get(&rift_protocol::read::EdgeKind::References),
+        Some(&2)
+    );
+    assert_eq!(call(&result, source, "dbg!(leaf())").len(), 2);
+}
+
+#[test]
+fn rust_standard_statement_keeps_nested_and_subsequent_macro_targets() {
+    let source = r#"
+macro_rules! pick { () => { 1 }; }
+fn run() { println!("{}", pick!()); let _ = pick!(); }
+fn opaque() { install!(); let _ = pick!(); }
+"#;
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "pick!()"),
+        vec![format!("{ROOT}#pick"); 2]
+    );
+    assert_eq!(
+        result.omitted.get(&rift_protocol::read::EdgeKind::Calls),
+        Some(&3)
+    );
+}
+
+#[test]
+fn rust_matches_uses_the_complete_scrutinee_and_the_guard_payload() {
+    let source = r"
+struct B;
+impl B { fn ready(&self) -> bool { true } }
+struct C;
+impl C { fn ready(&self) -> bool { false } }
+enum E { V(B), W(C) }
+fn pick<A, D>() -> bool { true }
+fn run(e: E, b: C) {
+    let _ = matches!(pick::<u8, u16>(), true);
+    let _ = matches!(e, E::V(b) if b.ready());
+    let _ = b.ready();
+    let _ = stringify!(pick::<u8, u16>());
+}
+";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "pick::<u8, u16>()"),
+        [format!("{ROOT}#pick")]
+    );
+    let mut owners = call(&result, source, "b.ready()");
+    owners.sort();
+    assert_eq!(
+        owners,
+        [format!("{ROOT}#B/ready"), format!("{ROOT}#C/ready")]
+    );
+    assert_eq!(
+        result
+            .omitted
+            .get(&rift_protocol::read::EdgeKind::References),
+        Some(&1)
+    );
+}
+
+#[test]
+fn rust_format_args_requires_the_standard_macro() {
+    let source = r#"
+fn leaf() -> u8 { 1 }
+fn show() { let _ = format_args!("{}", leaf()); }
+macro_rules! format_args { ($($t:tt)*) => { () }; }
+fn hidden() { let _ = format_args!("{}", leaf()); }
+"#;
+    let result = rust(source);
+    assert_eq!(call(&result, source, "leaf()"), [format!("{ROOT}#leaf")]);
+    assert_eq!(
+        result
+            .omitted
+            .get(&rift_protocol::read::EdgeKind::References),
+        Some(&1)
+    );
+}
+
+#[test]
+fn initializer_block_items_do_not_shadow_reexports() {
+    for block in [
+        "const _: () = { ITEMS };",
+        "const N: u8 = { ITEMS 1 };",
+        "static X: u8 = { ITEMS 1 };",
+        "type A = [u8; { ITEMS 1 }];",
+        "enum E { A = { ITEMS 1 } }",
+    ] {
+        let local = block.replace(
+            "ITEMS",
+            "pub fn leaf() {} pub struct Item; impl Item { pub fn read(&self) {} }",
+        );
+        let facade = format!("pub use crate::other::{{leaf, Item}}; {local}");
+        let result = resolution(
+            "rust",
+            &[
+                ("src/lib.rs", "pub mod other; pub mod facade; pub mod user;"),
+                (
+                    "src/other.rs",
+                    "pub struct Item; impl Item { pub fn read(&self) {} } pub fn leaf() {}",
+                ),
+                ("src/facade.rs", &facade),
+                (
+                    "src/user.rs",
+                    "use crate::facade::{leaf, Item}; pub fn run(x: &Item) { leaf(); x.read(); }",
+                ),
+            ],
+            &[MANIFEST],
+        );
+        for suffix in ["other#leaf", "other#Item/read"] {
+            assert!(
+                result
+                    .occurrences
+                    .iter()
+                    .any(|row| row.role == ReferenceRole::Call
+                        && target(row) == format!("{ROOT}/{suffix}")),
+                "{block}: {suffix}"
+            );
+        }
     }
 }

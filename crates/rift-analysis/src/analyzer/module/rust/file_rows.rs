@@ -83,6 +83,7 @@ struct ModuleFiles {
 /// What a walk reads of a file in one folder under one textual scope.
 #[derive(Debug)]
 pub(super) struct ModuleRows {
+    package: Option<String>,
     directory: String,
     scope: macros::Scope,
     library: bool,
@@ -161,6 +162,7 @@ impl ModuleRows {
             .chain(exports)
             .fold(self.reads.heap_bytes(), usize::saturating_add)
             .saturating_add(self.directory.len())
+            .saturating_add(self.package.as_ref().map_or(0, String::len))
             .saturating_add(self.ordinary.len() * size_of::<ChildModulePath>())
             .saturating_add(size_of_val(self.admission.as_slice()))
             .saturating_add(size_of_val(self.conditioned.as_slice()))
@@ -225,12 +227,14 @@ impl FileModules {
     }
 }
 
+type ByDirectory = BTreeMap<(String, Option<String>), Arc<ModuleFiles>>;
+
 /// The rows of every file by path. A file has several of a kind when several module trees
 /// read it in different folders, scopes or module paths.
 #[derive(Debug, Default)]
 struct Rows {
     /// By the folder the file was read in.
-    module_files: BTreeMap<String, BTreeMap<String, Arc<ModuleFiles>>>,
+    module_files: BTreeMap<String, ByDirectory>,
     modules: BTreeMap<String, FileModules>,
     declarations: BTreeMap<String, Placed<Declarations>>,
     types: BTreeMap<String, Arc<implementations::FileTypes>>,
@@ -243,14 +247,16 @@ struct Rows {
 pub(crate) struct HeldRows {
     files: BTreeMap<String, SourceWitness>,
     manifests: Arc<CargoManifests>,
-    /// Files of other languages a row read the text of.
+    /// Foreign or missing paths a module lookup depended on.
     foreign: BTreeSet<String>,
+    pub(crate) spent: bool,
     rows: Rows,
 }
 
 /// The paths that differ between the held rows and the current files.
 #[derive(Default)]
 struct Changes {
+    packages: BTreeSet<String>,
     /// Files added, removed, edited or configured otherwise.
     content: BTreeSet<String>,
     /// Files added or removed.
@@ -262,7 +268,14 @@ impl Changes {
     #[rift_tracing::timed("analysis.rust_compare_held_rows", component = "analysis")]
     fn between(held: &HeldRows, documents: &[&IndexedFile], manifests: &CargoManifests) -> Self {
         let packages = package_changes(&held.manifests, manifests);
-        let mut changes = Self::default();
+        let mut changes = Self {
+            packages: packages
+                .iter()
+                .filter(|(_, changed)| **changed)
+                .map(|(dir, _)| (*dir).to_owned())
+                .collect(),
+            ..Self::default()
+        };
         let mut present = BTreeSet::new();
         for file in documents {
             let path = file.path().as_str();
@@ -369,7 +382,7 @@ pub(crate) fn witness(file: &IndexedFile) -> SourceWitness {
 }
 
 impl HeldRows {
-    /// Whether a row read the text of the file at `path`, which is of another language.
+    /// Whether a row sought this foreign or missing file.
     pub(crate) fn reads_foreign(&self, path: &str) -> bool {
         self.foreign.contains(path)
     }
@@ -413,7 +426,10 @@ impl HeldRows {
             .saturating_add(self.files.len() * size_of::<SourceWitness>())
             .saturating_add(strings(&self.foreign));
         let rows = &self.rows;
-        for files in rows.module_files.values().flat_map(BTreeMap::values) {
+        for ((directory, package), files) in rows.module_files.values().flat_map(BTreeMap::iter) {
+            bytes = bytes
+                .saturating_add(directory.len())
+                .saturating_add(package.as_ref().map_or(0, String::len));
             let (held, next) =
                 rift_protocol::retained_arc_material(files, tracker, |files, tracker| {
                     let children = files
@@ -501,6 +517,7 @@ pub(crate) struct FileRows<'held> {
     replaced_reads: BTreeSet<String>,
     /// The time each kind of row took to read.
     pub(super) times: WalkSteps,
+    pub(super) spent: bool,
 }
 
 impl<'held> FileRows<'held> {
@@ -536,28 +553,30 @@ impl<'held> FileRows<'held> {
             .modules
             .keys()
             .chain(self.made.module_files.keys());
-        let read = self
+        let modules = self.made.module_files.values().flat_map(BTreeMap::values);
+        let mut read = self
             .made
             .modules
             .values()
             .flat_map(|file| file.placed.values())
             .flatten()
-            .flat_map(|rows| &rows.reads.content)
+            .flat_map(|rows| rows.reads.content.iter().chain(&rows.reads.presence))
+            .chain(modules.flat_map(|row| &row.reads.presence))
             .chain(walked)
             .chain(&self.replaced_reads)
+            .map(String::as_str)
             .collect::<BTreeSet<_>>();
-        let foreign = documents
-            .iter()
-            .filter(|file| {
-                ShippedLanguage::of(file.syntax().language()) != Some(ShippedLanguage::Rust)
-            })
-            .map(|file| file.path().as_str().to_owned())
-            .filter(|path| read.contains(path))
-            .collect();
+        for file in documents {
+            if ShippedLanguage::of(file.syntax().language()) == Some(ShippedLanguage::Rust) {
+                read.remove(file.path().as_str());
+            }
+        }
+        let foreign = read.into_iter().map(str::to_owned).collect();
         HeldRows {
             files,
             manifests: Arc::clone(manifests),
             foreign,
+            spent: self.spent,
             rows: self.made,
         }
     }
@@ -583,14 +602,23 @@ impl<'held> FileRows<'held> {
         configurations: &Configurations<'_>,
     ) -> Arc<ModuleFiles> {
         let path = file.path.as_str();
+        let key = (
+            directory.to_owned(),
+            configurations.package().map(str::to_owned),
+        );
         let made = self.made.module_files.get(path);
-        if let Some(files) = made.and_then(|files| files.get(directory)) {
+        if let Some(files) = made.and_then(|files| files.get(&key)) {
             return Arc::clone(files);
         }
         let held = self
             .held
-            .and_then(|held| held.module_files.get(path)?.get(directory))
-            .filter(|files| self.changes.keep(path, &files.reads))
+            .and_then(|held| held.module_files.get(path)?.get(&key))
+            .filter(|files| {
+                configurations
+                    .package()
+                    .is_none_or(|package| !self.changes.packages.contains(package))
+                    && self.changes.keep(path, &files.reads)
+            })
             .cloned();
         let files = held.unwrap_or_else(|| {
             let reads = RefCell::new(Reads::default());
@@ -613,7 +641,7 @@ impl<'held> FileRows<'held> {
             .module_files
             .entry(path.to_owned())
             .or_default()
-            .insert(directory.to_owned(), Arc::clone(&files));
+            .insert(key, Arc::clone(&files));
         files
     }
 
@@ -633,7 +661,8 @@ impl<'held> FileRows<'held> {
     ) -> Arc<ModuleRows> {
         let path = file.path.as_str();
         let asked = |rows: &ModuleRows| {
-            rows.library == library
+            rows.package.as_deref() == configurations.package()
+                && rows.library == library
                 && rows.outline == outline
                 && rows.directory == directory
                 // A leaf without macro invocations only carries the prelude names.
@@ -656,7 +685,11 @@ impl<'held> FileRows<'held> {
             .and_then(|file| file.last.as_ref().filter(|rows| asked(rows)))
             .or_else(|| {
                 self.held?.modules.get(path)?.find(namespace, |rows| {
-                    asked(rows) && self.changes.keep(path, &rows.reads)
+                    asked(rows)
+                        && configurations
+                            .package()
+                            .is_none_or(|package| !self.changes.packages.contains(package))
+                        && self.changes.keep(path, &rows.reads)
                 })
             })
             .cloned();
@@ -692,6 +725,7 @@ impl<'held> FileRows<'held> {
                 )
             });
             Arc::new(ModuleRows {
+                package: configurations.package().map(str::to_owned),
                 directory: directory.to_owned(),
                 scope: scope.clone(),
                 library,
@@ -710,14 +744,15 @@ impl<'held> FileRows<'held> {
                 admitted,
                 exports,
                 statics,
-                prelude: scope.prelude_macros().union(defined),
+                prelude: scope.prelude_macros().union(defined.attributes_only()),
                 closed: OnceLock::new(),
             })
         });
         let file = self.made.modules.entry(path.to_owned()).or_default();
         if let Some(replaced) = place(&mut file.placed, namespace, &rows) {
-            let reads = replaced.reads.content.iter().cloned();
-            self.replaced_reads.extend(reads);
+            let reads = &replaced.reads;
+            self.replaced_reads
+                .extend(reads.content.iter().chain(&reads.presence).cloned());
         }
         file.last = Some(Arc::clone(&rows));
         rows
@@ -745,15 +780,16 @@ impl<'held> FileRows<'held> {
         let held = self.held.and_then(find);
         let declarations = held.unwrap_or_else(|| {
             WalkSteps::time(&mut self.times.declarations, || {
+                let configuration = configurations.file(path);
                 let (declared, replaced, generated, expansions) = super::file_declarations(
                     (input, file, namespace, (&rows.admitted, prelude)),
                     rows.statics.clone(),
-                    &configurations.file(path),
+                    &configuration,
                 );
                 Arc::new(Declarations {
                     rows: Arc::clone(rows),
                     prelude,
-                    imports: reexports::imports(file, namespace, &declared),
+                    imports: reexports::imports(file, namespace, &declared, &configuration),
                     declared: Arc::new(declared),
                     replaced,
                     generated,
@@ -811,8 +847,12 @@ impl<'held> FileRows<'held> {
         anchors
     }
 
-    /// The [`path_key`] of each of `anchors` that stands outside the module of its file,
-    /// when the rows of the file at `path` say so.
+    /// The declared names and imports already collected for implementation placement.
+    pub(super) fn type_rows(&self) -> &BTreeMap<String, Arc<implementations::FileTypes>> {
+        &self.made.types
+    }
+
+    /// Paths of anchors moved outside the module of this file.
     pub(super) fn moved_paths(&self, path: &str, anchors: &FileAnchors) -> Option<Vec<String>> {
         if let Some(moved) = self.made.moved.get(path) {
             return Arc::ptr_eq(&moved.anchors, anchors)

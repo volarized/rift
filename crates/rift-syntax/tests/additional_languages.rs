@@ -164,6 +164,7 @@ fn native_declarations_keep_names_ranges_and_language_identity() {
             SyntaxLimits::default(),
             SyntaxFactsParts {
                 origin: facts.origin(),
+                places: facts.places().clone(),
                 language: facts.language().clone(),
                 symbols: facts.symbols().to_vec(),
                 left_out_symbols: facts.left_out_symbols().to_vec(),
@@ -287,6 +288,7 @@ fn embedded_signatures_restore_only_registered_host_languages() {
             SyntaxLimits::default(),
             SyntaxFactsParts {
                 origin: original.origin(),
+                places: original.places().clone(),
                 language: original.language().clone(),
                 symbols,
                 left_out_symbols: original.left_out_symbols().to_vec(),

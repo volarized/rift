@@ -610,3 +610,83 @@ fn test_python_external_names_follow_the_same_scopes() {
         ]
     );
 }
+
+fn checked_calls(statement: &str) -> Vec<String> {
+    let source = format!(
+        "class One:\n    def leaf(self): ...\n\nclass Two:\n    def leaf(self): ...\n\n\
+         def run(part):\n    \
+         if not isinstance(part, One):\n        return\n    {statement}\n"
+    );
+    called(&source)
+}
+
+/// Python evaluates the assigned value and the loop iterable before binding the target.
+#[test]
+fn test_python_calls_the_checked_receiver_before_rebinding_it() {
+    for statement in [
+        "part = part.leaf()",
+        "part = [part.leaf()]",
+        "for part in part.leaf(): pass",
+    ] {
+        assert_eq!(checked_calls(statement), ["run -> One/leaf"], "{statement}");
+    }
+}
+
+#[test]
+fn test_python_checked_receiver_in_augmented_assignment() {
+    for statement in ["part += part.leaf()", "part *= part.leaf()"] {
+        assert_eq!(checked_calls(statement), ["run -> One/leaf"], "{statement}");
+    }
+    assert!(checked_calls("part += 1\n    part.leaf()").is_empty());
+}
+
+#[test]
+fn test_python_checked_receiver_in_assignment_expression() {
+    for statement in ["(part := part.leaf())", "(part := [part.leaf()])"] {
+        assert_eq!(checked_calls(statement), ["run -> One/leaf"], "{statement}");
+    }
+    assert!(checked_calls("((part := []), part.leaf())").is_empty());
+    assert!(checked_calls("(part := lambda: part.leaf())").is_empty());
+}
+
+#[test]
+fn test_python_checked_receiver_in_unpacking_assignment() {
+    for statement in ["x, part = part.leaf(), 1", "x, part = part.leaf(), []"] {
+        assert_eq!(checked_calls(statement), ["run -> One/leaf"], "{statement}");
+    }
+    assert!(checked_calls("x, part = 1, []\n    part.leaf()").is_empty());
+    assert!(checked_calls("out = {}\n    part, out[part.leaf()] = [], 0").is_empty());
+}
+
+#[test]
+fn test_python_assignment_order_in_later_targets() {
+    for statement in [
+        "x, part = out[part.leaf()] = (0, Two())",
+        "x, part = other = out[part.leaf()] = (0, Two())",
+        "part, out[part.leaf()] = Two(), 0",
+        "part, part, out[part.leaf()] = [], Two(), 0",
+        "part = out[part.leaf()] = Two()",
+    ] {
+        assert_eq!(
+            checked_calls(&format!("out = {{}}\n    {statement}")),
+            ["run -> Two/leaf", "run -> Two"],
+            "{statement}"
+        );
+    }
+    assert_eq!(
+        checked_calls("out = {}\n    out[part.leaf()], part = 0, Two()"),
+        ["run -> One/leaf", "run -> Two"]
+    );
+}
+
+#[test]
+fn test_python_assignment_order_on_the_right_side() {
+    assert_eq!(
+        checked_calls("out = {}\n    x, part, out[0] = 0, [], part.leaf()"),
+        ["run -> One/leaf"]
+    );
+    assert_eq!(
+        checked_calls("out = {}\n    part, out[part.leaf()] = Two(), part.leaf()"),
+        ["run -> Two/leaf", "run -> Two", "run -> One/leaf"]
+    );
+}

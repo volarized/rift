@@ -12,6 +12,9 @@ use crate::repository::{Repository, ResolvedRevision, main_worktree_root};
 /// Hex digits of a full SHA-1 commit id.
 const FULL_COMMIT_HEX: usize = 40;
 
+/// Registered worktree name and creation time, when Git and the filesystem supply them.
+type WorktreeIdentity = (Option<String>, Option<SystemTime>);
+
 /// One checkout of a repository: its main worktree or a linked worktree, as
 /// `git worktree list` shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +92,38 @@ pub struct NamedRevision {
     revision: ResolvedRevision,
 }
 
+type Names =
+    std::collections::BTreeMap<(PathBuf, PathBuf, String), Result<NamedRevision, RiftError>>;
+
+/// The first meaning of each Git name in a project and checkout during one request.
+#[derive(Clone, Debug, Default)]
+pub struct RevisionNames(std::sync::Arc<std::sync::Mutex<Names>>);
+
+impl RevisionNames {
+    /// Resolves a name once, including when several parts of a request run on different workers.
+    ///
+    /// # Errors
+    /// Returns the first refusal of [`Repository::resolve_named`] for this selection.
+    pub fn resolve(
+        &self,
+        project: &Path,
+        repository: &Repository,
+        name: &str,
+    ) -> Result<NamedRevision, RiftError> {
+        let key = (
+            project.to_owned(),
+            repository.worktree_root().to_owned(),
+            name.to_owned(),
+        );
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_insert_with(|| repository.resolve_named(name))
+            .clone()
+    }
+}
+
 impl NamedRevision {
     /// The full reference name, such as `refs/heads/main` or `refs/remotes/origin/main`;
     /// `None` for a commit id or a parent such as `HEAD~1`.
@@ -138,11 +173,7 @@ impl Repository {
         {
             offline.push(path.to_owned());
         }
-        let linked = self
-            .inner
-            .worktrees()
-            .map_err(|error| storage("list worktrees", &error))?;
-        for proxy in linked {
+        for proxy in self.linked_worktree_registrations()? {
             if let Some(path) = live_root(&proxy) {
                 roots.insert(path);
             } else {
@@ -150,6 +181,32 @@ impl Repository {
             }
         }
         Ok((roots.into_iter().collect(), offline))
+    }
+
+    fn linked_worktree_registrations(&self) -> Result<Vec<gix::worktree::Proxy<'_>>, RiftError> {
+        self.inner
+            .worktrees()
+            .map_err(|error| storage("list worktrees", &error))
+    }
+
+    /// Lists Git's worktree names and creation times, including offline checkouts.
+    ///
+    /// # Errors
+    /// Returns a storage refusal when Git cannot list the registrations.
+    pub fn registered_worktree_identities(&self) -> Result<Vec<WorktreeIdentity>, RiftError> {
+        let main = self
+            .inner
+            .main_repo()
+            .map_err(|error| storage("open the main repository", &error))?;
+        let mut identities = Vec::new();
+        if !main.is_bare() {
+            identities.push((None, None));
+        }
+        for proxy in self.linked_worktree_registrations()? {
+            let name = linked_worktree_name(&proxy)?;
+            identities.push((Some(name), created(proxy.git_dir())));
+        }
+        Ok(identities)
     }
 
     /// The live checkouts of this repository: the main worktree first, unless the
@@ -232,11 +289,7 @@ fn listed_worktrees(repository: &gix::Repository) -> Result<Vec<GitWorktree>, Ri
         .map_err(|error| storage("list worktrees", &error))?;
     let mut named = Vec::new();
     for proxy in linked {
-        let name = proxy
-            .id()
-            .map_err(|error| storage("read a worktree's name", &error))?
-            .to_str_lossy()
-            .into_owned();
+        let name = linked_worktree_name(&proxy)?;
         let created = created(proxy.git_dir());
         let Some(root) = live_root(&proxy) else {
             continue;
@@ -249,6 +302,13 @@ fn listed_worktrees(repository: &gix::Repository) -> Result<Vec<GitWorktree>, Ri
     named.sort_by(|left, right| left.name.cmp(&right.name));
     worktrees.extend(named);
     Ok(worktrees)
+}
+
+fn linked_worktree_name(proxy: &gix::worktree::Proxy<'_>) -> Result<String, RiftError> {
+    let name = proxy
+        .id()
+        .map_err(|error| storage("read a worktree's name", &error))?;
+    Ok(name.to_str_lossy().into_owned())
 }
 
 /// Whether the `.git` file in `root` names `administrative`, the entry this repository keeps

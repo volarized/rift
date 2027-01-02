@@ -55,11 +55,11 @@ mod worktree_indexing;
 
 pub use election::{
     ElectedServer, ElectionGuard, ElectionRecord, RegisteredServer, SERVER_ELECTION_FILE_NAME,
-    ServerPresence, StaleReason, StopMark, claim, claim_with_owner, clear_stop_mark, document_path,
-    election_claim_blocked, election_record, mark_stop, probe, probe_registered_server,
-    probe_state_directory, probe_with_owner, read_server_registration, read_serving, serve_elected,
-    serve_elected_with_storage, serve_elected_with_storage_for_owner, serve_repository_elected,
-    stop_marked, validate_workspace_lock,
+    ServerPresence, StaleReason, StopMark, claim, claim_foreground, claim_with_owner,
+    clear_stop_mark, document_path, election_claim_blocked, election_record, mark_stop, probe,
+    probe_registered_server, probe_state_directory, probe_with_owner, read_server_registration,
+    read_serving, serve_elected, serve_elected_with_storage, serve_elected_with_storage_for_owner,
+    serve_repository_elected, stop_marked, validate_workspace_lock,
 };
 pub use failure::{McpErrorExt, McpErrorFailExt, McpFailure};
 pub use http::WorkspaceRefusal;
@@ -89,3 +89,9 @@ pub use storage::{WorkspaceStorage, workspace_state_directory};
 /// Compile-time marker for MCP-layer ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McpLayer;
+
+#[cfg(test)]
+use rift_server::serve_python_engine;
+#[cfg(test)]
+#[path = "../../rift-server/tests/internal_python_engine.rs"]
+mod internal_python_engine;

@@ -40,7 +40,9 @@ class BuildRunTests(unittest.TestCase):
             with (
                 self.subTest(arguments=arguments),
                 tempfile.TemporaryDirectory() as directory,
-                patch.object(build_run, "BUILD_LOG_DIRECTORY", Path(directory)),
+                patch.object(
+                    build_run, "output_directory", return_value=Path(directory)
+                ),
                 patch.object(build_run, "CargoCommand") as cargo,
             ):
                 cargo.return_value.with_timeout.return_value = cargo.return_value

@@ -38,6 +38,7 @@ fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
 fn parts(facts: &SyntaxFacts) -> SyntaxFactsParts {
     SyntaxFactsParts {
         origin: facts.origin(),
+        places: facts.places().clone(),
         language: facts.language().clone(),
         symbols: facts.symbols().to_vec(),
         left_out_symbols: facts.left_out_symbols().to_vec(),
@@ -309,9 +310,7 @@ fn an_anonymous_default_export_function_restores_with_its_callable() {
     assert_eq!(spelled(text, callable), "function () { return 1; }");
 }
 
-#[test]
-fn rust_rows_of_calls_fields_generics_and_conditions_restore() {
-    let text = "#[cfg(unix)]
+const RUST_ROWS: &str = "#[cfg(unix)]
 fn gated() {}
 struct Point { x: i32 }
 impl Point {
@@ -333,6 +332,10 @@ fn run<T: Clone>(value: T, items: Vec<i32>) -> T {
 }
 type Pointer = fn(input: u8) -> u8;
 ";
+
+#[test]
+fn rust_rows_of_calls_fields_generics_and_conditions_restore() {
+    let text = RUST_ROWS;
     let document = restored(ShippedLanguage::Rust, text);
     let facts = statics(&document);
     assert!(
@@ -347,6 +350,14 @@ type Pointer = fn(input: u8) -> u8;
             .iter()
             .any(|(_, argument)| spelled(text, *argument) == "&mut items.clone()")
     );
+    let apply = facts
+        .calls()
+        .iter()
+        .find(|call| spelled(text, call.callee_range) == "apply")
+        .expect("call");
+    let arguments = facts.rust_list(apply.range).expect("parsed arguments");
+    assert_eq!(spelled(text, arguments[1]), "2");
+    assert_eq!(arguments.len(), 2);
     assert!(facts.closure_calls().iter().any(|(call, arguments)| {
         spelled(text, *call) == "apply(|item: i32| item, 2)" && arguments.len() == 2
     }));
@@ -380,7 +391,19 @@ type Pointer = fn(input: u8) -> u8;
         operators.collect::<Vec<_>>(),
         [
             (">", "x", StaticRustOperand::Literal),
-            ("<", "&x", StaticRustOperand::Unread),
+            (
+                "<",
+                "&x",
+                StaticRustOperand::Value {
+                    value: {
+                        let start = text.find("-x").expect("negated operand") as u64;
+                        ByteRange {
+                            start,
+                            end: start + 2,
+                        }
+                    }
+                }
+            ),
             ("-", "x", StaticRustOperand::Absent),
             ("==", "point", StaticRustOperand::Literal),
         ]

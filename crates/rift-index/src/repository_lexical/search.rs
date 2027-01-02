@@ -209,23 +209,24 @@ const SCOPE: &str = "(SELECT scope FROM repo_generations WHERE id=?1)";
 static HISTORY_QUERY: OnceLock<String> = OnceLock::new();
 
 /// The history query. Matching rows are scored by the history index alone, and the newest
-/// row of each identity stands for it. The served check then runs once per identity: the
-/// served file of each matched path is found through the path index, so no tree is
-/// scanned, and a query that matches no history row reads nothing else.
+/// row of each identity stands for it. Materialize the full-text scores while the
+/// matching cursor is active. With one `max()`, `SQLite` takes the other columns from
+/// the row with that maximum position. Check the served file once per identity.
 ///
 /// For each kept row the query then walks the retained commits that wrote its path, from
 /// the row's own commit on. The newest of them whose version holds the identity is the
 /// last version of the declaration, whether or not that version matches the query. The
-/// first later commit that wrote the path replaced or removed it, and its position is the
-/// last column. That walk reads only the kept rows' paths, through the path and commit
-/// generation indexes.
+/// first later commit that wrote the path replaced or removed it. A missing projection
+/// makes that answer uncertain, unless the file was deleted or the served tree already
+/// supplies that exact version. In those two cases the identity is known to be absent.
+/// Only a missing version needs a second lookup to compare source keys and template interpretations.
 fn history_query() -> String {
     let weights = crate::lexical::rank_weights();
     let mut sql = format!(
         "WITH RECURSIVE ancestors(id,depth) AS (
             VALUES(?1,0) UNION ALL SELECT g.parent,a.depth+1 FROM ancestors a
             JOIN repo_generations g ON g.id=a.id WHERE g.parent IS NOT NULL
-        ), matched AS (
+        ), matched AS MATERIALIZED (
             SELECT d.id,v.path,d.identity,d.kind,d.byte_offset,d.byte_length,
             bm25(repo_history_fts,{weights}) AS rank"
     );
@@ -235,7 +236,7 @@ fn history_query() -> String {
     }
     let _ = write!(
         sql,
-        ",c.position,v.generation,d.language,d.exact_kind,d.name,d.qualified_name,
+        ",c.position,c.generation,d.language,d.exact_kind,d.name,d.qualified_name,
             d.start,d.end,d.line
             FROM repo_history_fts
             CROSS JOIN repo_history_documents d
@@ -243,15 +244,16 @@ fn history_query() -> String {
             CROSS JOIN repo_commits c
             WHERE repo_history_fts MATCH ?2 AND d.id=repo_history_fts.rowid
             AND v.id=d.version AND (?3 IS NULL OR v.path=?3)
-            AND c.generation=v.generation AND c.scope={SCOPE} AND c.selection=?4
+            AND c.generation=coalesce((
+                SELECT r.generation FROM repo_root_files b JOIN repo_roots r ON r.id=b.root
+                WHERE b.generation=v.generation AND b.path=v.path
+                AND r.scope={SCOPE} AND r.selection=?4
+            ),v.generation) AND c.scope={SCOPE} AND c.selection=?4
         ), newest AS MATERIALIZED (
-            SELECT * FROM (
-                SELECT *,row_number() OVER (PARTITION BY identity ORDER BY position DESC) AS ordinal
-                FROM matched
-            ) WHERE ordinal=1
+            SELECT *, max(position) FROM matched GROUP BY identity
         ), served AS MATERIALIZED (
-            SELECT path,lexical FROM (
-                SELECT p.path,p.lexical,
+            SELECT path,lexical,source,angular FROM (
+                SELECT p.path,p.lexical,p.source,p.angular,
                     row_number() OVER (PARTITION BY p.path ORDER BY a.depth) AS nearest
                 FROM (SELECT DISTINCT path FROM newest) n
                 JOIN repo_paths p ON p.path=n.path
@@ -270,23 +272,30 @@ fn history_query() -> String {
                 WHERE s.path=n.path)
             ORDER BY n.rank,n.identity
         ), written AS MATERIALIZED (
-            SELECT k.identity,w.position,EXISTS(
-                SELECT 1 FROM repo_history_versions v
-                JOIN repo_history_documents d ON d.version=v.id
-                WHERE v.generation=p.generation AND v.path=p.path AND d.identity=k.identity
-            ) AS holds
+            SELECT k.identity,w.position,CASE
+                WHEN v.id IS NOT NULL THEN EXISTS(
+                    SELECT 1 FROM repo_history_documents d
+                    WHERE d.version=v.id AND d.identity=k.identity)
+                WHEN EXISTS(
+                    SELECT 1 FROM repo_paths f LEFT JOIN served s ON s.path=f.path
+                    WHERE f.generation=p.generation AND f.path=p.path
+                    AND (f.source IS NULL OR (f.source=s.source AND f.angular=s.angular))) THEN 0
+            END AS holds
             FROM kept k
             JOIN repo_paths p ON p.path=k.path
             JOIN repo_commits w ON w.generation=p.generation
+            LEFT JOIN repo_history_versions v ON v.generation=p.generation AND v.path=p.path
             WHERE w.scope={SCOPE} AND w.selection=?4 AND w.position>k.position
+        ), latest AS (
+            SELECT identity,max(position) FILTER (WHERE holds) AS held,
+                   count(holds)<count(*) AS missing
+            FROM written GROUP BY identity
         )
         SELECT k.*,(
             SELECT min(r.position) FROM written r WHERE r.identity=k.identity
-            AND r.position>coalesce((
-                SELECT max(h.position) FROM written h WHERE h.identity=k.identity AND h.holds
-            ),k.position)
-        ) AS replaced
-        FROM kept k ORDER BY k.rank,k.identity"
+            AND r.position>coalesce(h.held,k.position)
+        ) AS replaced, coalesce(h.missing,0) AS missing
+        FROM kept k LEFT JOIN latest h ON h.identity=k.identity ORDER BY k.rank,k.identity"
     );
     sql
 }
@@ -314,6 +323,9 @@ impl RepositoryRead {
         let sql = HISTORY_QUERY.get_or_init(history_query);
         let rows = self.read("search retained history rows", |db| {
             let mut stmt = db.prepare_cached(sql)?;
+            let missing = stmt.column_count() - 1;
+            let replaced = missing - 1;
+            let mut withheld = 0usize;
             let kept = stmt
                 .query_map(
                     params![
@@ -323,6 +335,10 @@ impl RepositoryRead {
                         self.selection()
                     ],
                     |row| {
+                        if row.get::<_, bool>(missing)? {
+                            withheld += 1;
+                            return Ok(None);
+                        }
                         let mut fields = FieldSet::EMPTY;
                         for (index, field) in SearchableField::ALL.into_iter().enumerate() {
                             if row.get::<_, f64>(7 + index)? != 0.0 {
@@ -330,8 +346,7 @@ impl RepositoryRead {
                             }
                         }
                         let column = 7 + SearchableField::ALL.len();
-                        let replaced = row.as_ref().column_count() - 1;
-                        Ok((
+                        Ok(Some((
                             Hit {
                                 record: metadata(row)?,
                                 rank: row.get(6)?,
@@ -341,10 +356,19 @@ impl RepositoryRead {
                             row.get::<_, Option<i64>>(replaced)?,
                             row.get::<_, i64>(column + 1)?,
                             stored_declaration(row, column + 2)?,
-                        ))
+                        )))
                     },
                 )?
+                .filter_map(Result::transpose)
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            if withheld > 0 {
+                rift_tracing::warn!(
+                    component = "index",
+                    operation = "index.history_search",
+                    withheld,
+                    "withheld history matches until missing file versions are indexed"
+                );
+            }
             if kept.is_empty() {
                 return Ok(Vec::new());
             }
@@ -392,6 +416,33 @@ impl RepositoryRead {
     pub fn history_text(&self, matched: &HistoryMatch) -> Result<Option<String>, RiftError> {
         use rusqlite::OptionalExtension as _;
         let range = matched.declaration().range();
+        let path = std::path::Path::new(matched.lexical().path().as_str());
+        if rift_core::source_text::python_path(path) {
+            let text=self.read("read Python history source",|db|{
+                db.prepare_cached("SELECT CAST(s.bytes AS BLOB) FROM repo_paths p JOIN repo_payloads s ON s.source_key=p.source WHERE p.generation=?1 AND p.path=?2")?
+                    .query_row(params![matched.generation(),matched.lexical().path().as_str()],|row|row.get::<_,Vec<u8>>(0)).optional()
+            })?;
+            let Some(text) = text.and_then(|bytes| String::from_utf8(bytes).ok()) else {
+                return Ok(None);
+            };
+            let mut selected = rift_protocol::read::TextRange {
+                start: range.start,
+                end: range.end,
+            };
+            if let Some(map) = rift_core::source_text::byte_map(path, &text)? {
+                let Some(decoded) = map.decoded_range(&selected) else {
+                    return Ok(None);
+                };
+                selected = decoded;
+            }
+            let (Ok(start), Ok(end)) = (
+                usize::try_from(selected.start),
+                usize::try_from(selected.end),
+            ) else {
+                return Ok(None);
+            };
+            return Ok(text.get(start..end).map(str::to_owned));
+        }
         let offset = |value: u64| i64::try_from(value).map_err(|_| rusqlite::Error::InvalidQuery);
         let bytes = self.read("read history declaration text", |db| {
             db.prepare_cached(

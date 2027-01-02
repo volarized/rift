@@ -33,6 +33,7 @@ pub(super) struct FileTypes {
     /// The paths its `use` declarations bind, with their target when it is known.
     bindings: Vec<(String, Option<Vec<String>>)>,
     written: Vec<Written>,
+    pub(super) repeated: Box<[usize]>,
 }
 
 /// One type declaration of a file.
@@ -58,7 +59,7 @@ struct Written {
 /// Declarations of the captured library modules that a written type path can name, each
 /// path as its [`path_key`].
 #[derive(Default)]
-struct Types<'rows> {
+pub(super) struct Types<'rows> {
     /// Paths of the type declarations of modules that are not inactive.
     declared: BTreeMap<&'rows str, Declared<'rows>>,
     /// Paths of the modules with whether the configuration admits one declaration of each:
@@ -160,6 +161,9 @@ pub(super) fn type_sources(
     if missing.is_empty() {
         return BTreeSet::new();
     }
+    let mut scoped = configurations.clone();
+    scoped.primary = std::sync::Arc::clone(&prepared.rust_packages);
+    let configurations = &scoped;
     let admitted = BTreeMap::new();
     let modules = Modules {
         configurations,
@@ -299,7 +303,7 @@ impl<'source> WrittenOwners<'source> {
     ) -> Option<Vec<String>> {
         let range = symbol.item_range;
         let written = macros::text_range(file.source, *self.implementations.get(&range)?)?;
-        let segments = written
+        let mut segments = written
             .split("::")
             .map(|segment| segment.trim().to_owned())
             .collect::<Vec<_>>();
@@ -315,6 +319,73 @@ impl<'source> WrittenOwners<'source> {
             Some(container) if self.inline_modules.contains(container) => {
                 anchored = anchored_path(anchors, container)?;
                 anchored.as_slice()
+            }
+            Some(container) if container.contains("@block") => {
+                let mut local = container;
+                let facts = file.syntax.static_facts()?;
+                let scopes = ModuleScope::new(file, self.module, anchors);
+                let mut imported_path = None;
+                loop {
+                    if super::is_path_keyword(&segments) || segments[0].is_empty() {
+                        break;
+                    }
+                    let Some(block) = local.rsplit("::").next()?.strip_prefix("@block") else {
+                        break;
+                    };
+                    let start = block.parse::<u64>().ok()?;
+                    let key = format!("{local}::{}", segments[0]);
+                    if file.syntax.symbols().iter().any(|candidate| {
+                        candidate.qualified_name == key && RustSymbolKind::nominal(candidate.kind)
+                    }) {
+                        return anchored_path(anchors, &key);
+                    }
+                    let mut glob = false;
+                    for imported in facts.rust_uses() {
+                        if !matches!(imported.scope, rift_syntax::ScopeRange::Inner(scope) if scope.start == start && scope.encloses(range))
+                        {
+                            continue;
+                        }
+                        glob |= imported.glob;
+                        if scopes.name(file.source, imported).as_ref() == segments.first() {
+                            if imported_path.is_some() {
+                                return None;
+                            }
+                            let mut path = import_segments(file, &imported.path)?;
+                            if path.global && !self.crate_rooted_globals {
+                                return None;
+                            }
+                            if path.global {
+                                path.segments.insert(0, "crate".into());
+                            }
+                            path.segments.extend_from_slice(&segments[1..]);
+                            imported_path = Some(path.segments);
+                        }
+                    }
+                    if imported_path.is_some() {
+                        break;
+                    }
+                    if glob {
+                        return None;
+                    }
+                    let Some((parent, _)) = local.rsplit_once("::") else {
+                        break;
+                    };
+                    local = parent;
+                }
+                if let Some(target) = imported_path {
+                    segments = target;
+                }
+                let mut prefix = container;
+                loop {
+                    if self.inline_modules.contains(prefix) {
+                        anchored = anchored_path(anchors, prefix)?;
+                        break anchored.as_slice();
+                    }
+                    let Some((parent, _)) = prefix.rsplit_once("::") else {
+                        break self.module;
+                    };
+                    prefix = parent;
+                }
             }
             Some(_) => return None,
         };
@@ -346,6 +417,8 @@ impl FileTypes {
             globs: BTreeSet::new(),
             bindings: Vec::new(),
             written: Vec::new(),
+            repeated: super::namespaces::repeated(file.syntax.symbols(), anchors)
+                .into_boxed_slice(),
         };
         types.declare(file, anchors, modules);
         types.import((file, facts), (module, anchors), modules);
@@ -360,7 +433,14 @@ impl FileTypes {
         anchors: &BTreeMap<String, SymbolAddress>,
         modules: &Modules<'_, '_>,
     ) {
-        for symbol in module_items(file) {
+        let locals = file.syntax.symbols().iter().filter(|symbol| {
+            RustSymbolKind::nominal(symbol.kind)
+                && symbol
+                    .container
+                    .as_deref()
+                    .is_some_and(|parent| parent.contains("@block"))
+        });
+        for symbol in module_items(file).chain(locals) {
             let module = RustSymbolKind::Module.matches(symbol.kind);
             if !module
                 && (RustSymbolKind::Impl.matches(symbol.kind)
@@ -373,7 +453,7 @@ impl FileTypes {
             };
             let key = path_key(&identity.qualified_path());
             if module {
-                self.modules.push((key, modules.module(file, symbol)));
+                self.modules.push((key, modules.item(file, symbol)));
                 continue;
             }
             let admitted = modules.declared(file, symbol.item_range);
@@ -450,7 +530,13 @@ impl FileTypes {
         let mut names = BTreeMap::<&str, Option<Vec<Option<Vec<String>>>>>::new();
         for symbol in file.syntax.symbols() {
             let name = symbol.qualified_name.as_str();
-            if !implements(symbol) || !items.contains(&symbol.item_range) {
+            if !implements(symbol)
+                || (!items.contains(&symbol.item_range)
+                    && !symbol
+                        .container
+                        .as_deref()
+                        .is_some_and(|scope| scope.contains("@block")))
+            {
                 // A declaration of the name in this file owns it already, and an
                 // implementation in a block reads the block's own names.
                 names.insert(name, None);
@@ -514,12 +600,25 @@ impl FileTypes {
             .fold(strings(paths), usize::saturating_add)
             .saturating_add(strings(&self.module))
             .saturating_add(symbol_paths)
+            .saturating_add(std::mem::size_of_val(self.repeated.as_ref()))
     }
 }
 
 impl<'rows> Types<'rows> {
-    /// Adds what one file declares and imports to what the files before it do.
-    fn join(&mut self, file: &'rows FileTypes) {
+    /// Resolve a trait from the module of its implementation, following local imports.
+    pub(super) fn trait_name(&self, module: &[String], name: &str) -> Option<String> {
+        let segments = name
+            .split("::")
+            .map(|part| part.trim().to_owned())
+            .collect::<Vec<_>>();
+        let requested = requested_path(module, &segments)?;
+        let followed = self.followed(&requested);
+        let path = followed.last()?;
+        let (_, relative) = path.split_once(super::file_rows::SEPARATOR)?;
+        Some(relative.replace(super::file_rows::SEPARATOR, "::"))
+    }
+
+    pub(super) fn join(&mut self, file: &'rows FileTypes) {
         for (path, admitted) in &file.modules {
             self.declare_module(path, *admitted);
         }

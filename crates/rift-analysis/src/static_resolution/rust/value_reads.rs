@@ -13,10 +13,6 @@ use super::{
 };
 use crate::static_resolution::{Binding, File, Index, StaticResolution, Target, Work};
 
-/// Most glob imports of a file that a name read as a value is looked up in. Every such name
-/// of the file is looked up in each of them.
-const GLOBS_READ_MAX: usize = 64;
-
 impl<'source> Index<'source> {
     pub(in crate::static_resolution) fn rust_value_reads(
         &self,
@@ -63,7 +59,7 @@ impl<'source> Index<'source> {
         for read in reads {
             work.charge();
             let position = read.range.start;
-            if file.conditional(read.range)
+            if file.skip_site(read.range)
                 || file.blocked(position)
                 || replaced_item_use(file, read.range)
             {
@@ -123,28 +119,84 @@ impl<'source> Index<'source> {
                 pattern: pattern_lookup,
                 ..read
             };
-            let ControlFlow::Continue(target) =
-                self.rust_value_target(file, read, &parts, bare, plain_let, work)
-            else {
-                continue;
-            };
-            let occurrence = target.and_then(|target| {
-                let range = value_terminal_range(position, text, parts.last()?)?;
-                let mut occurrence =
-                    self.occurrence(file, range, read.range, ReferenceRole::Read, target)?;
-                if read.pattern
-                    && let Some(parent) = file.enclosing_callable(range)
-                {
-                    occurrence.edge_from = file
-                        .document
-                        .placement
-                        .logical_identity(&parent.symbol.qualified_name)
-                        .cloned();
-                }
-                Some(occurrence)
-            });
-            result.record_unit_kind(file.document.placement.unit(), occurrence, EdgeKind::Reads);
+            self.record_rust_value(file, read, (&parts, text), (bare, plain_let), work, result);
         }
+    }
+
+    fn record_rust_value(
+        &self,
+        file: &File<'source>,
+        read: StaticRustValueRead,
+        (parts, text): (&[&str], &str),
+        (bare, plain_let): (Option<Binding<'source>>, bool),
+        work: &mut Work,
+        result: &mut StaticResolution,
+    ) {
+        let position = read.range.start;
+        let prelude_variant = read.pattern
+            && matches!(bare, Some(Binding::Missing))
+            && text == "None"
+            && !file.rust_imports().glob_applies(position);
+        let pattern_use = match &bare {
+            Some(Binding::Found(binding)) if read.pattern => match binding.kind {
+                StaticBindingKind::RustUse { path } => Some(path),
+                _ => None,
+            },
+            _ => None,
+        };
+        let ControlFlow::Continue(target) =
+            self.rust_value_target(file, read, parts, bare, plain_let, work)
+        else {
+            return;
+        };
+        let Some(range) = parts
+            .last()
+            .and_then(|name| value_terminal_range(position, text, name))
+        else {
+            result.record_unit_kind(file.document.placement.unit(), None, EdgeKind::Reads);
+            return;
+        };
+        let pattern_owner = || {
+            let parent = file.enclosing_callable(range)?;
+            file.document
+                .placement
+                .logical_identity_for_symbol(parent.symbol)
+                .cloned()
+        };
+        let occurrence = target.and_then(|target| {
+            let mut occurrence =
+                self.occurrence(file, range, read.range, ReferenceRole::Read, target)?;
+            if read.pattern {
+                occurrence.edge_from = pattern_owner();
+            }
+            Some(occurrence)
+        });
+        if target.is_none() {
+            // In a pattern the candidate binding itself obscures its import.
+            let foreign = if let Some(path) = pattern_use {
+                self.rust().spelled_use(file, path, work).and_then(|parts| {
+                    self.rust_external_path(file, &parts, ReferenceRole::Read, work)
+                })
+            } else if prelude_variant {
+                self.rust()
+                    .undeclared_root(file, position, vec![text.to_owned()], work)
+                    .and_then(|path| {
+                        self.rust_external_path(file, &path, ReferenceRole::Read, work)
+                    })
+            } else {
+                self.external_rust(file, read.range, position, ReferenceRole::Read, work)
+            };
+            if let Some(mut external) = foreign.and_then(|target| {
+                self.external_occurrence(file, range, read.range, ReferenceRole::Read, target, work)
+            }) {
+                if read.pattern {
+                    external.edge_from = pattern_owner();
+                }
+                result.external.push(external);
+                return;
+            }
+        }
+        result.record_unit_kind(file.document.placement.unit(), occurrence, EdgeKind::Reads);
     }
 
     fn rust_value_target(
@@ -173,8 +225,7 @@ impl<'source> Index<'source> {
                 }
                 let Some(value) = file.target_at(binding.name).filter(|target| {
                     (read.pattern || file.is_module_item(target.symbol))
-                        && self.rust().available(*target)
-                        && !file.conditional(target.symbol.item_range)
+                        && file.admits(target.symbol.item_range, read.range.start)
                 }) else {
                     return ControlFlow::Break(());
                 };
@@ -198,7 +249,8 @@ impl<'source> Index<'source> {
                 }
                 // A bare pattern or plain let name that names no visible constant binds,
                 // so it and the uses of that binding are not reads.
-                if target.is_none() && read.pattern && (missing || plain_let) {
+                if target.is_none() && read.pattern && (plain_let || (missing && parts != ["None"]))
+                {
                     return ControlFlow::Break(());
                 }
                 ControlFlow::Continue(target)
@@ -362,26 +414,7 @@ impl<'source> Namespaces<'source> {
         let [name] = parts else {
             return None;
         };
-        let position = read.range.start;
-        let scope = self.module(file, position, work)?;
-        let relevant = self
-            .imports
-            .globs(file.document.path.as_str())?
-            .iter()
-            .filter(|&&at| {
-                let import = &file.facts.rust_uses()[at];
-                import.scope.contains(position)
-                    && !file.conditional(import.range)
-                    && file.visible_from(import.range, position)
-                    && self
-                        .module(file, import.range.start, &mut Work::new())
-                        .is_some_and(|path| super::test_build::same_module(path, scope))
-            })
-            .count();
-        if relevant > GLOBS_READ_MAX {
-            work.rust_owners.end_walk(file, "glob imports");
-            return None;
-        }
+        self.imports.globs(file.document.path.as_str())?;
         let position = read.range.start;
         let module = self.module(file, position, work)?;
         let mut item = module.to_vec();

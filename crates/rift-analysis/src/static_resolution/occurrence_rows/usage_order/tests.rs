@@ -44,7 +44,7 @@ fn changed_middle_and_fresh_tail_merge_in_cold_order() {
     let _ = sealed(&mut after, vec![hidden, occurrence(11), unresolved]);
     after.append_chunk(right);
     after.push(occurrence(16));
-    let Positions::Chunked { chunks, .. } = &held.positions else {
+    let Some(Positions::Chunked { chunks, .. }) = held.positions.get() else {
         panic!("chunked fixture")
     };
     let layout = Layout::between(chunks, &after).expect("shared rows in monotone order");
@@ -66,7 +66,7 @@ fn exact_chunks_share_the_whole_order_and_reordered_or_duplicate_chunks_fall_bac
     let a = sealed(&mut before, vec![occurrence(1)]);
     let b = sealed(&mut before, vec![occurrence(2)]);
     let held = UsageOrder::build(&before, None);
-    let Positions::Chunked { chunks, .. } = &held.positions else {
+    let Some(Positions::Chunked { chunks, .. }) = held.positions.get() else {
         panic!("chunked fixture")
     };
     let mut same = OccurrenceRows::default();
@@ -126,7 +126,7 @@ fn flat_tail_matches_checked_canonical_order() {
     let wanted = occurrence(0).usage_target().expect("usage").clone();
     let rows = OccurrenceRows::from(vec![occurrence(6), occurrence(3)]);
     let flat = UsageOrder::build(&rows, None);
-    assert!(matches!(flat.positions, Positions::Flat(_)));
+    assert!(matches!(flat.positions.get(), Some(Positions::Flat(_))));
     assert_eq!(index(&rows, &flat, &wanted), [6, 3]);
 }
 

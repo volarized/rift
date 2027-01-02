@@ -345,6 +345,8 @@ struct ModuleScopeKinds {
 /// once per pinned grammar so each walk decision compares integers.
 #[derive(Debug)]
 pub(crate) struct EcmaScriptKinds {
+    /// Public grammar ids include aliases. Several ids can have the same spelling.
+    nodes: Box<[Option<EcmaScriptNodeKind>]>,
     /// Declaration table: the grammar kind id beside the symbol kind it
     /// declares. The two TypeScript grammars extend the JavaScript core.
     declarations: Vec<(u16, EcmaScriptSymbolKind)>,
@@ -506,11 +508,23 @@ impl EcmaScriptKinds {
         ]
     }
 
+    fn node_kinds(language: &tree_sitter::Language) -> Box<[Option<EcmaScriptNodeKind>]> {
+        (0..language.node_kind_count())
+            .map(|index| {
+                let id = u16::try_from(index).expect("grammar ids fit in u16");
+                language
+                    .node_kind_for_id(id)
+                    .and_then(EcmaScriptNodeKind::parse)
+            })
+            .collect()
+    }
+
     /// Resolves the vocabulary every pinned ECMAScript grammar shares.
     fn resolve_core(language: &tree_sitter::Language) -> Self {
         use EcmaScriptNodeKind as Kind;
         let node_id = |kind: Kind| kind_id(language, kind.as_str());
         Self {
+            nodes: Self::node_kinds(language),
             declarations: Self::core_declarations(language),
             lexical_declaration: node_id(Kind::LexicalDeclaration),
             variable_declaration: node_id(Kind::VariableDeclaration),
@@ -751,6 +765,14 @@ impl EcmaScriptKinds {
         } else {
             parent
         }
+    }
+
+    pub(crate) fn node_kind(&self, node: Node<'_>) -> Option<EcmaScriptNodeKind> {
+        let id = node.kind_id();
+        if id == u16::MAX {
+            return Some(EcmaScriptNodeKind::Error);
+        }
+        self.nodes.get(usize::from(id)).copied().flatten()
     }
 
     /// The symbol kind `syntax element` declares; `None` for a kind outside the table.
@@ -1563,18 +1585,6 @@ impl EcmaScriptRules<'_> {
             .unwrap_or_default()
     }
 
-    fn is_type_literal_member(&self, visited: Visited<'_, '_>) -> bool {
-        self.kinds
-            .member_signatures
-            .contains(&visited.syntax_element().kind_id())
-            && (self.enclosing_scope().types == TypeScope::Literal
-                || !visited.parent().is_some_and(|parent| {
-                    self.kinds
-                        .member_bodies
-                        .contains(&parent.syntax_element().kind_id())
-                }))
-    }
-
     /// Whether no documentation comment in or before `statement` can describe a function after
     /// it: the statement ends with a character that parts the two.
     fn parts_documentation(&self, statement: Node<'_>) -> bool {
@@ -1755,6 +1765,23 @@ impl EcmaScriptRules<'_> {
         }))
     }
 
+    fn anonymous_signature(&self, node: Node<'_>) -> Option<ByteRange> {
+        if !self.declaration_file
+            || !EcmaScriptNodeKind::FunctionSignature.matches(node.kind())
+            || !self
+                .text
+                .get(node.byte_range())?
+                .starts_with(DEFAULT_EXPORT_NAME)
+        {
+            return None;
+        }
+        let start = extract::byte_range(node).ok()?.start;
+        Some(ByteRange {
+            start,
+            end: start + DEFAULT_EXPORT_NAME.len() as u64,
+        })
+    }
+
     /// One declaration's export, without dropping later variable declarators.
     fn declaration_binding(
         &self,
@@ -1776,8 +1803,11 @@ impl EcmaScriptRules<'_> {
             })
             .map(extract::byte_range)
             .transpose()?;
-        let is_default = kind != EcmaScriptSymbolKind::Variable
-            && Self::has_token(statement, &[self.kinds.default_token]);
+        let anonymous = self.anonymous_signature(syntax_element);
+        let local = anonymous.or(local);
+        let is_default = anonymous.is_some()
+            || (kind != EcmaScriptSymbolKind::Variable
+                && Self::has_token(statement, &[self.kinds.default_token]));
         if local.is_none() && !is_default {
             return Ok(None);
         }
@@ -1854,6 +1884,9 @@ impl EcmaScriptRules<'_> {
         kind: EcmaScriptSymbolKind,
         text: &str,
     ) -> Option<String> {
+        if self.anonymous_signature(syntax_element).is_some() {
+            return Some(DEFAULT_EXPORT_NAME.to_owned());
+        }
         let name = self.kinds.name_syntax_element(syntax_element)?;
         if kind == EcmaScriptSymbolKind::Variable && name.kind_id() != self.kinds.identifier {
             return None;
@@ -1882,72 +1915,76 @@ impl EcmaScriptRules<'_> {
         &self,
         visited: Visited<'_, 'tree>,
     ) -> Option<(Node<'tree>, &'static str)> {
+        use EcmaScriptNodeKind as NodeKind;
         use EcmaScriptSyntheticKind as Kind;
 
-        type_parameters::declared_name(visited)
-            .map(|name| (name, Kind::TypeParameter.as_str()))
-            .or_else(|| {
-                type_signature_parameters::mapped_parameter_name(visited.syntax_element())
-                    .map(|name| (name, Kind::MappedTypeParameter.as_str()))
-            })
-            .or_else(|| {
-                type_parameters::named_owner(visited, type_parameters::function)
-                    .map(|name| (name, Kind::FunctionTypeParameter.as_str()))
-            })
-            .or_else(|| {
-                type_parameters::named_owner(visited, type_parameters::method)
-                    .map(|name| (name, Kind::MethodTypeParameter.as_str()))
-            })
-            .or_else(|| {
-                type_parameters::named_owner(visited, type_signature_parameters::callable_signature)
+        let node = visited.syntax_element();
+        let typed = !self.kinds.formal_parameter_kinds.is_empty();
+        match self.kinds.node_kind(node)? {
+            NodeKind::TypeParameter => type_parameters::declared_name(visited)
+                .map(|name| (name, Kind::TypeParameter.as_str()))
+                .or_else(|| {
+                    type_parameters::named_owner(visited, type_parameters::function)
+                        .map(|name| (name, Kind::FunctionTypeParameter.as_str()))
+                })
+                .or_else(|| {
+                    type_parameters::named_owner(visited, type_parameters::method)
+                        .map(|name| (name, Kind::MethodTypeParameter.as_str()))
+                })
+                .or_else(|| {
+                    type_parameters::named_owner(
+                        visited,
+                        type_signature_parameters::callable_signature,
+                    )
                     .map(|name| (name, Kind::SignatureTypeParameter.as_str()))
-            })
-            .or_else(|| {
-                type_parameters::named_owner(visited, type_parameters::declared_signature)
-                    .map(|name| (name, Kind::DeclaredSignatureTypeParameter.as_str()))
-            })
-            .or_else(|| {
-                type_parameters::inferred_name_and_branch(visited.syntax_element())
-                    .map(|(name, _)| (name, Kind::InferenceParameter.as_str()))
-            })
-            .or_else(|| {
+                })
+                .or_else(|| {
+                    type_parameters::named_owner(visited, type_parameters::declared_signature)
+                        .map(|name| (name, Kind::DeclaredSignatureTypeParameter.as_str()))
+                }),
+            NodeKind::MappedTypeClause => type_signature_parameters::mapped_parameter_name(node)
+                .map(|name| (name, Kind::MappedTypeParameter.as_str())),
+            NodeKind::InferType => type_parameters::inferred_name_and_branch(node)
+                .map(|(name, _)| (name, Kind::InferenceParameter.as_str())),
+            NodeKind::IndexSignature => type_signature_parameters::index_parameter_name(visited)
+                .map(|name| (name, Kind::IndexSignatureParameter.as_str())),
+            NodeKind::RequiredParameter | NodeKind::OptionalParameter => {
                 type_signature_parameters::callable_parameter_name(visited)
                     .map(|name| (name, Kind::CallableTypeParameter.as_str()))
-            })
-            .or_else(|| {
-                if self.kinds.formal_parameter_kinds.is_empty() {
-                    return None;
-                }
-                type_signature_parameters::callable_rest_parameter_name(visited)
-                    .map(|name| (name, Kind::CallableTypeRestParameter.as_str()))
+                    .or_else(|| self.kinds.ordinary_parameter(visited))
+            }
+            NodeKind::AssignmentPattern | NodeKind::RestPattern if !typed => {
+                wrapped_parameters::declared_name(node)
+                    .map(|name| (name, Kind::WrappedParameter.as_str()))
                     .or_else(|| {
-                        type_signature_parameters::callable_pattern_parameter_name(visited)
-                            .map(|name| (name, Kind::CallableTypePatternParameter.as_str()))
+                        wrapped_parameters::arrow_parameter_name(node)
+                            .map(|name| (name, Kind::ArrowWrappedParameter.as_str()))
                     })
-            })
-            .or_else(|| {
-                type_signature_parameters::index_parameter_name(visited)
-                    .map(|name| (name, Kind::IndexSignatureParameter.as_str()))
-            })
-            .or_else(|| {
-                if self.kinds.formal_parameter_kinds.is_empty() {
-                    let written = visited.syntax_element();
-                    wrapped_parameters::declared_name(written)
-                        .map(|name| (name, Kind::WrappedParameter.as_str()))
-                        .or_else(|| {
-                            wrapped_parameters::arrow_parameter_name(written)
-                                .map(|name| (name, Kind::ArrowWrappedParameter.as_str()))
-                        })
-                        .or_else(|| {
-                            wrapped_parameters::destructured_name(visited, false)
-                                .map(|name| (name, Kind::DestructuredParameter.as_str()))
-                        })
-                } else {
-                    wrapped_parameters::destructured_name(visited, true)
-                        .map(|name| (name, Kind::TypedDestructuredParameter.as_str()))
+            }
+            NodeKind::Identifier | NodeKind::ShorthandPropertyIdentifierPattern => {
+                if typed {
+                    if let Some(name) =
+                        type_signature_parameters::callable_rest_parameter_name(visited)
+                    {
+                        return Some((name, Kind::CallableTypeRestParameter.as_str()));
+                    }
+                    if let Some(name) =
+                        type_signature_parameters::callable_pattern_parameter_name(visited)
+                    {
+                        return Some((name, Kind::CallableTypePatternParameter.as_str()));
+                    }
                 }
-            })
-            .or_else(|| self.kinds.ordinary_parameter(visited))
+                let kind = if typed {
+                    Kind::TypedDestructuredParameter
+                } else {
+                    Kind::DestructuredParameter
+                };
+                wrapped_parameters::destructured_name(visited, typed)
+                    .map(|name| (name, kind.as_str()))
+                    .or_else(|| self.kinds.ordinary_parameter(visited))
+            }
+            _ => None,
+        }
     }
 
     fn parameter_declaration(&self, visited: Visited<'_, '_>, text: &str) -> Option<Declaration> {
@@ -2228,6 +2265,39 @@ impl EcmaScriptRules<'_> {
     }
 }
 
+const TYPE_LITERAL: &str = "$type-literal";
+const OBJECT_LITERAL: &str = "$object-literal";
+const BODY_LITERAL: &str = "$body-literal";
+
+impl crate::SyntaxSymbol {
+    /// The extra path component that keeps a literal member apart from a
+    /// local binding of the same name in the enclosing declaration.
+    #[must_use]
+    pub fn ecmascript_literal_scope(&self) -> Option<&'static str> {
+        if !matches!(
+            EcmaScriptSymbolKind::parse(self.kind),
+            Some(EcmaScriptSymbolKind::Property | EcmaScriptSymbolKind::Method)
+        ) {
+            return None;
+        }
+        let parent = self.container.as_deref().unwrap_or_default();
+        let suffix = self.qualified_name.strip_prefix(parent)?;
+        let suffix = if parent.is_empty() {
+            suffix
+        } else {
+            suffix.strip_prefix('.')?
+        };
+        let (scope, _) = suffix.split_once('.')?;
+        let label = match scope {
+            TYPE_LITERAL => TYPE_LITERAL,
+            OBJECT_LITERAL => OBJECT_LITERAL,
+            BODY_LITERAL => BODY_LITERAL,
+            _ => return None,
+        };
+        (suffix == ecmascript_qualified_name(label, &self.name)).then_some(label)
+    }
+}
+
 impl GrammarRules for EcmaScriptRules<'_> {
     fn continues_binding(&self, parent: Node<'_>, child: Node<'_>) -> bool {
         let id = parent.kind_id();
@@ -2302,6 +2372,9 @@ impl GrammarRules for EcmaScriptRules<'_> {
         if self.exports.objects.contains(&syntax_element.id()) {
             return extract::byte_range(syntax_element).map(Some);
         }
+        if let Some(name) = self.anonymous_signature(syntax_element) {
+            return Ok(Some(name));
+        }
         if let Some(written) = self.default_function_name(syntax_element) {
             return Ok(Some(written));
         }
@@ -2372,14 +2445,15 @@ impl GrammarRules for EcmaScriptRules<'_> {
         let Some(kind) = self.kinds.symbol_kind(syntax_element) else {
             return self.bound_declaration(visited, text);
         };
-        if self.is_type_literal_member(visited)
-            || ([
-                self.kinds.pair,
-                self.kinds.shorthand_property_identifier,
-                self.kinds.method_definition,
-            ]
+        if self
+            .kinds
+            .member_signatures
             .contains(&syntax_element.kind_id())
-                && self.enclosing_scope().in_parameters)
+            && !visited.parent().is_some_and(|parent| {
+                self.kinds
+                    .member_bodies
+                    .contains(&parent.syntax_element().kind_id())
+            })
         {
             return Ok(None);
         }
@@ -2461,7 +2535,36 @@ impl GrammarRules for EcmaScriptRules<'_> {
             let exports = self.qualified_name(parent, EXPORTS_NAME);
             return Some(self.qualified_name(&exports, &name));
         }
-        Some(self.qualified_name(parent, &name))
+        Some(self.declaration_qualified_name(syntax_element, text, parent, &name))
+    }
+
+    // An inline annotation or a parameter default can have named members.
+    // They belong to the literal and introduce no bindings in the function.
+    fn declaration_qualified_name(
+        &self,
+        element: Node<'_>,
+        _text: &str,
+        parent: &str,
+        name: &str,
+    ) -> String {
+        let scope = self.enclosing_scope();
+        let id = element.kind_id();
+        let label =
+            if scope.types == TypeScope::Literal && self.kinds.member_signatures.contains(&id) {
+                TYPE_LITERAL
+            } else if scope.in_parameters
+                && [
+                    self.kinds.pair,
+                    self.kinds.shorthand_property_identifier,
+                    self.kinds.method_definition,
+                ]
+                .contains(&id)
+            {
+                OBJECT_LITERAL
+            } else {
+                return self.qualified_name(parent, name);
+            };
+        self.qualified_name(&self.qualified_name(parent, label), name)
     }
 
     fn container_name(&self, syntax_element: Node<'_>, text: &str) -> Option<String> {
@@ -2687,6 +2790,38 @@ pub(crate) fn analyze_included(
     analyze_ranges(language, grammar, kinds, limits, source, ranges, None)
 }
 
+fn merge_default_signatures(
+    symbols: &mut Vec<crate::SyntaxSymbol>,
+    export_bindings: &mut Vec<SyntaxExportBinding>,
+) {
+    let mut signatures = Vec::new();
+    let mut redundant = BTreeSet::new();
+    symbols.retain(|symbol| {
+        if symbol.qualified_name != DEFAULT_EXPORT_NAME
+            || symbol.syntax_element_kind != Some(EcmaScriptNodeKind::FunctionSignature.as_str())
+        {
+            return true;
+        }
+        let first = signatures.is_empty();
+        signatures.extend(symbol.signatures.iter().cloned());
+        if !first {
+            redundant.extend(symbol.name_range);
+        }
+        first
+    });
+    export_bindings.retain(|binding| {
+        !binding
+            .local
+            .is_some_and(|range| redundant.contains(&range))
+    });
+    if let Some(symbol) = symbols.iter_mut().find(|symbol| {
+        symbol.qualified_name == DEFAULT_EXPORT_NAME
+            && symbol.syntax_element_kind == Some(EcmaScriptNodeKind::FunctionSignature.as_str())
+    }) {
+        symbol.signatures = signatures.into();
+    }
+}
+
 fn analyze_ranges(
     language: &Language,
     grammar: &tree_sitter::Language,
@@ -2708,13 +2843,21 @@ fn analyze_ranges(
     );
     let (tree, recovered) =
         parsed.ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
+    let declaration_file = syntax_cache_path_mode(language, source.path) != 0;
+    let repaired = if declaration_file && ranges.is_empty() && tree.root_node().has_error() {
+        recovery::anonymous_defaults(&mut parser, tree.root_node(), source.text, limits)
+    } else {
+        None
+    };
+    let anonymous = repaired.is_some();
+    if anonymous && let Some(held) = held.as_deref_mut() {
+        held.leave_walk();
+    }
+    let tree = repaired.unwrap_or(tree);
     let mut rules = EcmaScriptRules {
         kinds,
         text: source.text,
-        declaration_file: matches!(
-            syntax_cache_path_mode(language, source.path),
-            DECLARATION_TS | DECLARATION_MTS_CTS
-        ),
+        declaration_file,
         exports: ModuleExports::read(tree.root_node(), source.text, kinds)?,
         scopes: std::cell::RefCell::default(),
         limits,
@@ -2740,7 +2883,7 @@ fn analyze_ranges(
         language,
         rules: &rules,
     };
-    let ((syntax_elements, mut symbols, export_bindings), mut capture, visits) =
+    let ((syntax_elements, mut symbols, mut export_bindings), mut capture, visits) =
         collect(walk, ranges.is_empty(), held)?;
     if let Some(capture) = &mut capture
         && !recovered
@@ -2751,6 +2894,7 @@ fn analyze_ranges(
     let parameters = take_parameters(&mut symbols);
     let mut static_facts = capture.map(crate::static_analysis::Capture::finish);
     if let Some(facts) = &mut static_facts {
+        facts.set_javascript_default_properties(checked_parameters::default_properties(&symbols));
         let aliases = members::record(&rules, source.text, language, facts, &visits, &mut symbols)?;
         facts.set_member_aliases(aliases);
         if !recovered {
@@ -2767,6 +2911,9 @@ fn analyze_ranges(
         &mut symbols,
     );
     symbols.sort_by_key(|symbol| symbol.range.start);
+    if anonymous {
+        merge_default_signatures(&mut symbols, &mut export_bindings);
+    }
     let document = SyntaxDocument::new(
         language.clone(),
         source.path.clone(),
@@ -3020,7 +3167,8 @@ fn append_package_declarations(
     let (root, language) = (walk.root, walk.language);
     if root.has_error() {
         if syntax_cache_path_mode(language, walk.source.path) == DECLARATION_TS {
-            append_parameters(symbols, candidates.values, facts, Some(root));
+            let keys = append_parameters(symbols, candidates.values, facts, Some(root), language);
+            checked_parameters::qualify_literal_keys(symbols, &keys);
         }
         return Ok(());
     }
@@ -3051,7 +3199,7 @@ fn append_package_declarations(
     } else {
         Vec::new()
     };
-    append_parameters(symbols, parameters, facts, None);
+    let keys = append_parameters(symbols, parameters, facts, None, language);
     symbols.extend(scoped);
     symbols.extend(shorthand);
     callback_parameters::append(symbols, facts, source, is_javascript(language));
@@ -3114,6 +3262,7 @@ fn append_package_declarations(
     checked_parameters::append_under_checked_owner(symbols, arrow_wrapped, facts, |owner, name| {
         wrapped_parameters::arrow_binding_scope(root, owner, name)
     });
+    checked_parameters::qualify_literal_keys(symbols, &keys);
     returned_functions::append(walk, facts, visits, symbols)
 }
 
@@ -3173,15 +3322,23 @@ fn take_parameters(symbols: &mut Vec<crate::SyntaxSymbol>) -> ParameterDeclarati
     candidates
 }
 
-/// Retains an ordinary parameter beside declarations in distinct lexical scopes.
+/// Keeps local bindings distinct from keys of object literals in their scope.
 fn append_parameters(
     symbols: &mut Vec<crate::SyntaxSymbol>,
     parameters: Vec<crate::SyntaxSymbol>,
     facts: &crate::StaticFacts,
     incomplete_declaration: Option<Node<'_>>,
-) {
-    if parameters.is_empty() {
-        return;
+    language: &Language,
+) -> checked_parameters::LiteralKeys {
+    let typescript = incomplete_declaration.is_none()
+        && ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_typescript);
+    let is_local = |symbol: &crate::SyntaxSymbol| {
+        typescript
+            && symbol.container.is_some()
+            && EcmaScriptSymbolKind::Variable.matches(symbol.kind)
+    };
+    if parameters.is_empty() && (!typescript || !symbols.iter().any(is_local)) {
+        return checked_parameters::LiteralKeys::default();
     }
     // Declarations of each qualified name, and how many of them are parameters.
     let mut counts = BTreeMap::<&str, (usize, usize)>::new();
@@ -3236,8 +3393,13 @@ fn append_parameters(
         .filter(|symbol| rift_core::is_portable_name(&symbol.name))
         .map(|symbol| symbol.name_range)
         .collect::<BTreeSet<_>>();
-    // A retained parameter names its function's binding; a key of an object literal written in
-    // the function with the same spelling gives way to it rather than sharing its identity.
+    // A shorthand such as `return { d }` declares a key and reads the local
+    // binding. Keep the binding's address and move the key with its members.
+    let locals = symbols
+        .iter()
+        .filter(|symbol| is_local(symbol) && counts[symbol.qualified_name.as_str()].0 > 1)
+        .filter_map(|symbol| Some((symbol.name_range?, symbol.qualified_name.as_str())))
+        .collect::<BTreeMap<_, _>>();
     let held = parameters
         .iter()
         .filter(|symbol| {
@@ -3246,14 +3408,9 @@ fn append_parameters(
                     .get(symbol.qualified_name.as_str())
                     .is_some_and(|&(declarations, _)| declarations > 1)
         })
-        .map(|symbol| symbol.qualified_name.as_str())
+        .map(|symbol| symbol.qualified_name.clone())
         .collect::<BTreeSet<_>>();
-    if !held.is_empty() {
-        symbols.retain(|symbol| {
-            !(checked_parameters::is_literal_key(symbol)
-                && held.contains(symbol.qualified_name.as_str()))
-        });
-    }
+    let locals = checked_parameters::local_scopes(facts, &locals);
     symbols.extend(parameters.into_iter().filter_map(|mut symbol| {
         if !retained.contains(&symbol.name_range) {
             return None;
@@ -3263,6 +3420,10 @@ fn append_parameters(
         }
         Some(symbol)
     }));
+    checked_parameters::LiteralKeys {
+        parameters: held,
+        locals,
+    }
 }
 
 /// A declaration file may have an unrelated parse error. Only a complete named

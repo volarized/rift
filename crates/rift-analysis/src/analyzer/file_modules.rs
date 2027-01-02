@@ -690,6 +690,7 @@ impl Records {
                 signature_indices: Vec::new(),
                 type_indices: Vec::new(),
                 documentation_indices: Vec::new(),
+                implementation_documentation: None,
                 source: retained.text,
                 source_complete: retained.complete,
                 public: file.reached,
@@ -952,14 +953,18 @@ fn file_module_candidates<'file>(
                 }
                 _ => false,
             };
-        let proven = (written || authored_module || supplemental)
+        let shared = file.placement.aliases().iter().any(|alias| {
+            alias.module_target.as_deref() == Some(path)
+                && alias.identity.path().declarations().is_empty()
+        });
+        let proven = (written || authored_module || supplemental || shared)
             && !syntax.has_errors()
             && file_module_declarations_retained(file)
             && complete.contains(file.placement.unit().to_string().as_str());
         modules
             .entry(module)
             .and_modify(|file| *file = None)
-            .or_insert(proven.then_some((file, written || authored_module, previous)));
+            .or_insert(proven.then_some((file, written || authored_module || shared, previous)));
     }
     let mut established = BTreeMap::new();
     let mut supplemental = BTreeMap::new();

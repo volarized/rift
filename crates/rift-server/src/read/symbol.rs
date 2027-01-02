@@ -150,7 +150,9 @@ impl ReadService {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
         let missing = answers.iter_mut();
-        let missing = missing.filter(|answer| answer.pagination.total == 0);
+        let missing = missing.filter(|answer| {
+            answer.pagination.total == 0 && !answer.undeclared && answer.unreadable.is_none()
+        });
         let missing = missing.map(|answer| Unexplained {
             fqdn: &answer.fqdn,
             library: &mut answer.library,
@@ -325,6 +327,9 @@ impl ReadService {
                 continue;
             };
             if let Some(file) = self.index.file(&path) {
+                let Some(range) = file.decoded_range(range) else {
+                    continue;
+                };
                 let text = file.source();
                 source.line = Some(lines.line(path.as_str(), text, range.start));
                 let code = usize::try_from(range.start)
@@ -367,7 +372,7 @@ impl ReadService {
     ///
     /// # Errors
     /// Returns the index read failure.
-    pub(super) fn unreadable_place(
+    pub fn unreadable_place(
         &self,
         id: &SymbolAddress,
     ) -> Result<Option<UnreadablePlace>, RiftError> {

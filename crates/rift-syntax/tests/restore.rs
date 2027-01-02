@@ -38,6 +38,7 @@ fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
 fn parts(facts: &SyntaxFacts) -> SyntaxFactsParts {
     SyntaxFactsParts {
         origin: facts.origin(),
+        places: facts.places().clone(),
         language: facts.language().clone(),
         symbols: facts.symbols().to_vec(),
         left_out_symbols: facts.left_out_symbols().to_vec(),
@@ -563,6 +564,7 @@ fn rust_module_path_facts_restore_exact_source_and_keep_old_facts_unknown() {
     for mutation in 0..4 {
         let mut invalid = captured.clone();
         let symbol = &mut invalid.symbols[0];
+        let item_range = symbol.item_range;
         let Some(rift_syntax::RustModulePath::Literal { path, range }) = &mut symbol.module_path
         else {
             panic!("literal module path");
@@ -570,7 +572,7 @@ fn rust_module_path_facts_restore_exact_source_and_keep_old_facts_unknown() {
         match mutation {
             0 => "other.rs".clone_into(path),
             1 => range.end += 1,
-            2 => *range = symbol.item_range,
+            2 => *range = item_range,
             _ => symbol.kind = "function",
         }
         assert!(SyntaxFacts::from_parts(source, SyntaxLimits::default(), invalid).is_err());
@@ -602,6 +604,7 @@ fn python_overload_import_and_decorator_ranges_restore_without_inventing_old_fac
     for mutation in 0..5 {
         let mut invalid = captured.clone();
         let symbol = &mut invalid.symbols[position];
+        let item_range = symbol.item_range;
         let Some(rift_syntax::PythonOverload::Overload {
             import_statement,
             module,
@@ -615,8 +618,8 @@ fn python_overload_import_and_decorator_ranges_restore_without_inventing_old_fac
         match mutation {
             0 => *module = *binding,
             1 => *imported = Some(*binding),
-            2 => *decorator = symbol.item_range,
-            3 => import_statement.end = symbol.item_range.end,
+            2 => *decorator = item_range,
+            3 => import_statement.end = item_range.end,
             _ => symbol.kind = "class",
         }
         assert!(SyntaxFacts::from_parts(source, SyntaxLimits::default(), invalid).is_err());
@@ -1698,7 +1701,8 @@ fn typescript_global_augmentation_exports_restore_under_their_written_scope() {
 fn retained_source_whitespace_roundtrips_without_portable_identity() {
     for whitespace in ["\n", "\r", "\t", "\u{000c}"] {
         let source = format!(
-            ".first,{whitespace}.second {{ color: red; }}\n.neighbor {{ display: block; }}\n"
+            ".first,{whitespace}.second {{ display: block; }}\n\
+             [title=\"\\41{whitespace}B\"] {{ color: red; }}\n.neighbor {{ display: block; }}\n"
         );
         let document = parsed(ShippedLanguage::Css, &source);
         assert!(!document.has_errors());
@@ -1708,7 +1712,15 @@ fn retained_source_whitespace_roundtrips_without_portable_identity() {
             .iter()
             .find(|symbol| symbol.kind == "selector")
             .expect("original selector with source whitespace");
-        assert!(retained.name.contains(whitespace));
+        // A separator is normalized, while the whitespace terminating a
+        // hexadecimal escape inside a quoted value is part of the spelling.
+        assert!(
+            facts
+                .symbols()
+                .iter()
+                .any(|row| row.name == ".first, .second")
+        );
+        assert_eq!(retained.name, format!("[title=\"\\41{whitespace}B\"]"));
         assert!(!rift_core::is_portable_name(&retained.name));
         assert!(rift_protocol::read::symbol_name_is_retained(
             &retained.name,
@@ -2168,13 +2180,17 @@ fn rust_scope_unknown_and_empty_remain_distinct() {
     let document = parsed(ShippedLanguage::Rust, source);
     assert!(document.has_errors());
     let mut invalid = parts(document.facts());
+    // An error in client need not invalidate its enclosing file. The
+    // file still contains the module and cannot claim an empty range list.
+    let restored = SyntaxFacts::from_parts(source, SyntaxLimits::default(), invalid.clone())
+        .expect("the captured scopes with a damaged child restore");
+    assert_eq!(&restored, document.facts());
     invalid.scope.as_mut().expect("original scopes")[0].1 = Some(Vec::new());
     assert_eq!(
         SyntaxFacts::from_parts(source, SyntaxLimits::default(), invalid)
-            .expect_err("parser errors cannot prove complete scope children")
-            .slug()
-            .as_str(),
-        "rift.syntax.facts_structure_invalid"
+            .expect_err("an empty file scope omits the client module")
+            .slug(),
+        errors::syntax::facts_range_invalid::SLUG
     );
     assert!(
         document
@@ -2184,6 +2200,23 @@ fn rust_scope_unknown_and_empty_remain_distinct() {
             .iter()
             .any(|(_, children)| children.is_none())
     );
+}
+
+#[test]
+fn rust_scope_damaged_import_leaves_the_file_and_sibling_known() {
+    let source = "mod client { use core::; } mod other { use core::fmt; }";
+    let document = parsed(ShippedLanguage::Rust, source);
+    let restored =
+        SyntaxFacts::from_parts(source, SyntaxLimits::default(), parts(document.facts()))
+            .expect("restore scopes beside a damaged import");
+    assert_eq!(&restored, document.facts());
+    let counts = restored
+        .scope()
+        .expect("file and module scopes")
+        .iter()
+        .map(|(_, children)| children.as_ref().map(Vec::len))
+        .collect::<Vec<_>>();
+    assert_eq!(counts, [Some(2), None, Some(1)]);
 }
 
 #[test]

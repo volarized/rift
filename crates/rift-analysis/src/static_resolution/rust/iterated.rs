@@ -11,7 +11,6 @@ use rift_syntax::{
 };
 
 use super::receivers::{split_references, subrange};
-use super::reference_owners::VALUES_FOLLOWED_MAX;
 use super::references::ReceiverOwner;
 use super::value_types::Written;
 use super::{Around, Namespaces, inner_value, is_value_binding};
@@ -19,7 +18,7 @@ use crate::static_resolution::{Binding, File, Work};
 
 /// The standard types whose first type argument is the type of their items, beside slices
 /// and arrays.
-const CONTAINERS: [RustStdName; 4] = [
+pub(super) const CONTAINERS: [RustStdName; 4] = [
     RustStdName::Vec,
     RustStdName::HashSet,
     RustStdName::BTreeSet,
@@ -50,7 +49,7 @@ impl<'source> Namespaces<'source> {
         method.gives_items().then_some(())?;
         let (container, is_iterated) = self.iterated_value(file, receiver, work)?;
         let written = self.written_container(file, container, work)?;
-        if is_iterated {
+        if is_iterated.is_some() {
             return self.item_owner(written, &CONTAINERS, work);
         }
         // `Option` and arrays have a `map` of their own, and `Option` a `filter`.
@@ -62,7 +61,7 @@ impl<'source> Namespaces<'source> {
 
     /// The method `call` names and its receiver, where it is one of the standard library: no
     /// trait of the project in scope declares a method of that name.
-    fn iterator_method(
+    pub(super) fn iterator_method(
         &self,
         file: &File<'source>,
         call: &StaticCall,
@@ -77,14 +76,15 @@ impl<'source> Namespaces<'source> {
     }
 
     /// The container behind the iterator at `value`, and whether an iterator is made of it.
-    fn iterated_value(
+    pub(super) fn iterated_value(
         &self,
         file: &File<'source>,
         mut value: ByteRange,
         work: &mut Work,
-    ) -> Option<(ByteRange, bool)> {
-        let mut is_iterated = false;
-        for _ in 0..VALUES_FOLLOWED_MAX {
+    ) -> Option<(ByteRange, Option<RustIteratorMethod>)> {
+        let mut is_iterated = None;
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(value) {
             work.charge();
             let call = self.initializer(file, value);
             if !matches!(call, StaticCallMatch::Missing) {
@@ -93,7 +93,7 @@ impl<'source> Namespaces<'source> {
                     return Some((value, is_iterated));
                 };
                 if method.iterates() {
-                    is_iterated = true;
+                    is_iterated = Some(method);
                 } else if !method.keeps_items() {
                     return None;
                 }
@@ -116,12 +116,11 @@ impl<'source> Namespaces<'source> {
                 _ => return Some((value, is_iterated)),
             }
         }
-        work.rust_owners.end_walk(file, "values");
         None
     }
 
     /// Where the type of the container at `value` is written.
-    fn written_container<'index>(
+    pub(super) fn written_container<'index>(
         &'index self,
         file: &'index File<'source>,
         value: ByteRange,

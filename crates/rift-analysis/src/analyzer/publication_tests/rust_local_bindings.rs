@@ -15,6 +15,13 @@ fn analyze(source: &str) -> PackagePublication {
 }
 
 fn analyze_with_limits(source: &str, limits: ExactPackageLimits) -> PackagePublication {
+    try_package(source, limits).expect("admitted Rust package")
+}
+
+fn try_package(
+    source: &str,
+    limits: ExactPackageLimits,
+) -> Result<PackagePublication, rift_error::RiftError> {
     let package = fixture::identity();
     let owner = package.namespace().expect("package owner");
     let language = fixture::language(ShippedLanguage::Rust);
@@ -30,10 +37,7 @@ fn analyze_with_limits(source: &str, limits: ExactPackageLimits) -> PackagePubli
         .expect("bounded package input")
         .with_framework_context(&metadata, &[])
         .expect("captured Cargo manifest");
-    PackageAnalyzer::analyze(input, 1)
-        .expect("admitted Rust package")
-        .into_parts()
-        .0
+    Ok(PackageAnalyzer::analyze(input, 1)?.into_parts().0)
 }
 
 fn position(source: &str, text: &str) -> u64 {
@@ -1068,6 +1072,46 @@ fn package_rust_let_does_not_reserve_identity_for_an_inactive_earlier_binding() 
 }
 
 #[test]
+fn rust_charges_only_additional_ordinals_and_written_impl_comments() {
+    let limits = |total| {
+        ExactPackageLimits::new(2, 1 << 20)
+            .with_retained_source_bytes(32, total)
+            .expect("retained source bound")
+    };
+    for comment in ["", "/// Implementation docs.\n"] {
+        let source = format!("pub struct A;\n{comment}impl A {{}}");
+        let primary = analyze_with_limits(&source, limits(u64::MAX));
+        let texts = primary
+            .units
+            .iter()
+            .map(|unit| unit.source.len())
+            .chain(primary.declarations.iter().map(|row| row.source.len()))
+            .chain(primary.documents.iter().flat_map(|doc| {
+                [doc.file_content.as_ref(), doc.declaration_source.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .map(String::len)
+            }))
+            .sum::<usize>();
+        let comments = primary
+            .declarations
+            .iter()
+            .filter_map(|row| row.implementation_documentation.as_deref())
+            .flatten()
+            .map(|doc| std::mem::size_of_val(doc) + doc.text.len())
+            .sum::<usize>();
+        assert_eq!(comments > 0, !comment.is_empty());
+        let exact =
+            u64::try_from(texts + comments + std::mem::size_of::<u32>()).expect("fixture size");
+        assert!(try_package(&source, limits(exact - 1)).is_err());
+        assert_eq!(
+            analyze_with_limits(&source, limits(exact)).declarations,
+            primary.declarations
+        );
+    }
+}
+
+#[test]
 fn package_rust_let_keeps_exact_primary_retained_source_budget() {
     let source = "pub fn leaf() {}\npub fn choose() -> u16 { leaf(); let local = 3; local }\n";
     let record = 64;
@@ -1254,6 +1298,28 @@ impl Counter {
                 && edge.to.as_str().ends_with("#Counter/current")
         }));
     }
+}
+
+#[test]
+fn blanket_impl_uses_its_type_parameter() {
+    let source = "pub trait Mark {} impl<T: Copy> Mark for T {}";
+    let result = analyze(source);
+    let parameter = declaration_at(&result, source, "T: Copy");
+    let owner = result
+        .declarations
+        .iter()
+        .find(|row| row.syntax_element_kind.as_deref() == Some("impl_item"))
+        .expect("blanket implementation");
+    let start = position(source, "T {}");
+    assert!(result.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::HasType]
+            && edge.from == owner.symbol
+            && edge.to == parameter.symbol
+            && edge
+                .occurrence
+                .as_ref()
+                .is_some_and(|site| (site.range.start, site.range.end) == (start, start + 1))
+    }));
 }
 
 #[test]
@@ -1526,12 +1592,16 @@ pub fn inactive() -> u8 { consume(limits::MAXIMUM, leaf) }
             && edge.from.as_str().ends_with("#run")
             && edge.to.as_str().ends_with("#consume")
     }));
+    for suffix in ["/limits#MAXIMUM", "#leaf"] {
+        assert!(full.edges.iter().any(|edge| edge.kinds == [EdgeKind::Reads]
+            && edge.from.as_str().ends_with("#inactive")
+            && edge.to.as_str().ends_with(suffix)));
+    }
     assert!(full.edges.iter().all(|edge| {
         edge.kinds != [EdgeKind::Reads]
-            || !(edge.from.as_str().ends_with("#inactive")
-                || (edge.from.as_str().ends_with("#shadow")
-                    && edge.to.as_str().ends_with("#leaf")
-                    && !edge.to.as_str().contains("#shadow/")))
+            || !(edge.from.as_str().ends_with("#shadow")
+                && edge.to.as_str().ends_with("#leaf")
+                && !edge.to.as_str().contains("#shadow/"))
     }));
 }
 
@@ -1551,6 +1621,14 @@ fn package_rust_grouped_imports_keep_written_qualifiers_and_terminal_imports() {
     let full = analyze(SOURCE);
     let mut expected = std::collections::BTreeSet::new();
     for (path, qualifiers) in [
+        (
+            "crate::serial::{wire::Code as Inactive}",
+            &[
+                ("crate", ""),
+                ("serial", "/serial"),
+                ("wire", "/serial/wire"),
+            ][..],
+        ),
         (
             "crate::serial::{wire::Code, wire::Marker}",
             &[

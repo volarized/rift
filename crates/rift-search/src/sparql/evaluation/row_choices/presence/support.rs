@@ -76,9 +76,9 @@ pub(super) fn union(
     bounded(left.into_iter().chain(right).collect(), facts, checkpoint)
 }
 
-pub(super) fn subtract(
+pub(super) fn subtract<'a>(
     domain: &Support,
-    witnesses: &Support,
+    witnesses: impl IntoIterator<Item = &'a Choice>,
     facts: &ChosenFacts,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Support, Failure> {

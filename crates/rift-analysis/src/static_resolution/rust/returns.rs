@@ -44,7 +44,9 @@ impl<'a, 'source> Opening<'a, 'source> {
         facts: &'source StaticFacts,
         work: &mut Work,
     ) -> Option<File<'source>> {
-        let configuration = self.configurations.file(document.path.as_str());
+        let configuration = self
+            .configurations
+            .for_file(document.path.as_str(), document.placement.rust_package());
         File::new(document, facts, Some(&configuration), &self.admitted, work)
     }
 

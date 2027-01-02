@@ -33,6 +33,7 @@ fn higher_ranked_function_pointer_implementations_resolve() {
 #[test]
 fn raw_pointer_implementations_resolve() {
     assert_structural_implementation("<T>", "*const T");
+    assert_structural_implementation("<T>", "*mut T");
 }
 
 #[test]
@@ -334,10 +335,9 @@ fn a_symbol_reads_as_its_definition_in_every_file_order() {
     }
 }
 
-/// A field and a method of one path share a symbol, and the field reads as it does when the
-/// method is written in the type's own file (#1006).
+/// Both declarations can be read independently in either file order.
 #[test]
-fn a_field_and_a_method_of_one_path_read_as_the_field_in_every_file_order() {
+fn a_field_and_a_method_of_one_path_have_separate_addresses() {
     for module in ["facade", "zfacade"] {
         assert_defined(
             &[
@@ -348,7 +348,7 @@ fn a_field_and_a_method_of_one_path_read_as_the_field_in_every_file_order() {
                 ),
             ],
             &Defined {
-                symbol: "/task#Task/size",
+                symbol: "/task#Task/size@field",
                 kind: "field_declaration",
                 name: "size",
                 visibility: "pub",
@@ -437,6 +437,15 @@ fn assert_defined(modules: &[(&str, &str)], defined: &Defined<'_>) {
     );
     if let Some(documentation) = object.documentation.first() {
         assert_eq!(documentation.text, "The type.", "{modules:?}");
+    }
+    if defined.symbol == "/task#Task" {
+        let first = publication
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str() == id)
+            .expect("type");
+        assert!(first.unit.as_str().ends_with("/task.rs"), "{modules:?}");
+        assert_ne!(first.syntax_element_kind.as_deref(), Some("impl_item"));
     }
     let document = publication
         .documents
@@ -1035,4 +1044,335 @@ fn argument_contribution_generic_impl_alias_stays_unresolved() {
             .any(|edge| edge.kinds == [EdgeKind::Calls]),
         "a generic impl alias must not select either contribution"
     );
+}
+
+#[test]
+fn blanket_implementations_with_different_bounds_own_separate_members() {
+    let source = r"
+pub trait Say<K> { fn say(&self); }
+impl<T: Clone> Say<u8> for T { fn say(&self) {} }
+impl<T> Say<u16> for T where T: std::fmt::Debug { fn say(&self) {} }
+";
+    assert_implementation_owners(source, 2, false);
+}
+
+#[test]
+fn separate_foreign_applications_keep_local_implementations_on_the_type() {
+    assert_implementation_owners(
+        r"
+pub trait Say<K = ()> { fn say(&self); }
+impl Say for Vec</* first */ u8> { fn say(&self) {} }
+impl Say for Vec<u16> { fn say(&self) {} }
+impl Say<u8> for Vec<u8> { fn say(&self) {} }
+impl Say<u16> for Vec<u8> { fn say(&self) {} }
+",
+        4,
+        false,
+    );
+    assert_implementation_owners(
+        r"
+pub struct Local<T>(T);
+pub trait Say { fn say(&self); }
+impl Say for Local<u8> { fn say(&self) {} }
+impl Say for Local<u16> { fn say(&self) {} }
+",
+        1,
+        true,
+    );
+}
+
+fn assert_implementation_owners(source: &str, count: usize, local: bool) {
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::Rust,
+        vec![("src/lib.rs", source)],
+        None,
+        Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+    )
+    .expect("library with disjoint implementations");
+    let publication = analysis.publication();
+    let owners = publication
+        .declarations
+        .iter()
+        .filter(|row| row.syntax_element_kind.as_deref() == Some("impl_item"))
+        .map(|row| row.symbol.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(owners.len(), count);
+    for owner in owners {
+        if local {
+            assert_eq!(owner, format!("{ROOT}#Local"));
+        }
+        let member = format!("{owner}/say");
+        let has = |kind, from: &str, to: &str| {
+            publication.edges.iter().any(|edge| {
+                edge.kinds.contains(&kind) && edge.from.as_str() == from && edge.to.as_str() == to
+            })
+        };
+        assert!(has(EdgeKind::Implements, owner, &format!("{ROOT}#Say")));
+        assert!(has(EdgeKind::Contains, owner, &member));
+        assert!(has(
+            EdgeKind::Overrides,
+            &member,
+            &format!("{ROOT}#Say/say")
+        ));
+    }
+}
+
+#[test]
+fn conditional_type_and_document_start_with_the_public_definition() {
+    for (public, restricted) in [("zunix.rs", "awin.rs"), ("aunix.rs", "zwin.rs")] {
+        let root = format!(
+            "#[cfg(unix)] #[path = \"{public}\"] pub mod imp;\n#[cfg(windows)] #[path = \"{restricted}\"] pub mod imp;"
+        );
+        let analysis = fixture::package_result_with_metadata(
+            ShippedLanguage::Rust,
+            vec![
+                ("src/lib.rs", &root),
+                (
+                    &format!("src/{public}"),
+                    "/// unix type\npub struct Task { pub fd: i32 }",
+                ),
+                (
+                    &format!("src/{restricted}"),
+                    "/// win type\npub(crate) enum Task { Handle }",
+                ),
+            ],
+            None,
+            Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+        )
+        .expect("two conditional definitions");
+        let publication = analysis.publication();
+        let id = format!("{ROOT}/imp#Task");
+        let object = publication
+            .objects
+            .iter()
+            .find(|object| object.fqdn.as_ref().is_some_and(|held| held.as_str() == id))
+            .expect("type");
+        assert_eq!(object.kind.0, "struct");
+        assert_eq!(object.documentation[0].text, "unix type");
+        let first = publication
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str() == id)
+            .expect("definition");
+        assert!(first.unit.as_str().ends_with(public));
+        assert_eq!(
+            publication
+                .documents
+                .iter()
+                .find(|doc| doc.identity == id)
+                .expect("document")
+                .unit,
+            first.unit
+        );
+    }
+}
+
+#[test]
+fn an_unidentified_impl_method_does_not_make_its_module_a_caller() {
+    let source = "pub trait Tr { fn run(&self); } fn leaf() {} impl Tr for ::other::Item { fn run(&self) { leaf(); std::mem::drop(1); } } pub fn known() { leaf(); }";
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::Rust,
+        vec![("src/lib.rs", source)],
+        None,
+        Some((
+            "Cargo.toml",
+            "[package]\nname='beacon'\nversion='1.0.0'\nedition='2021'\n",
+        )),
+    )
+    .expect("unplaced implementation");
+    let calls = analysis
+        .publication()
+        .edges
+        .iter()
+        .filter(|edge| edge.kinds.contains(&EdgeKind::Calls))
+        .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [(
+            "rift://symbol/rust/beacon#known",
+            "rift://symbol/rust/beacon#leaf"
+        )]
+    );
+}
+
+#[test]
+fn rust_impl_comments_belong_to_their_own_declarations() {
+    for module in ["facade", "zfacade"] {
+        for docs in ["", "/// The type.\n"] {
+            let root = format!("pub mod task; pub mod {module};");
+            let task = format!("{docs}pub struct Task;");
+            let path = format!("src/{module}.rs");
+            let analysis = fixture::package_result_with_metadata(
+                ShippedLanguage::Rust,
+                vec![("src/lib.rs", &root), ("src/task.rs", &task),
+                (&path, "use crate::task::Task;\n/// The first block.\nimpl Task {}\n/// The second block.\nimpl Task {}")],
+                None, Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+            ).expect("commented implementations");
+            let publication = analysis.publication();
+            let id = format!("{ROOT}/task#Task");
+            let object = publication
+                .objects
+                .iter()
+                .find(|object| object.fqdn.as_ref().is_some_and(|held| held.as_str() == id))
+                .expect("type");
+            assert_eq!(
+                object.documentation.first().map(|doc| doc.text.as_str()),
+                (!docs.is_empty()).then_some("The type.")
+            );
+            let blocks = publication
+                .declarations
+                .iter()
+                .filter(|row| {
+                    row.symbol.as_str() == id
+                        && row.syntax_element_kind.as_deref() == Some("impl_item")
+                })
+                .map(|row| {
+                    row.implementation_documentation
+                        .as_deref()
+                        .expect("impl docs")[0]
+                        .text
+                        .as_str()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(blocks, ["The first block.", "The second block."]);
+        }
+    }
+}
+
+#[test]
+fn rust_namespaces_separate_the_declarations_and_their_edges() {
+    let source = r"
+        pub struct A { pub name: u8 }
+        pub trait P { fn go(&self); }
+        pub trait Q { fn go(&self); }
+        impl P for A { fn go(&self) { one() } }
+        impl Q for A { fn go(&self) { two() } }
+        impl A { pub fn name(&self) -> u8 { self.name } }
+        pub fn one() {} pub fn two() {}
+        pub mod value { pub fn f() {} }
+        pub fn value() {}
+        pub fn user() { value::f(); value() }
+        macro_rules! item { () => {} }
+        pub fn item() {}
+        pub struct Make {} pub fn Make() {}
+    ";
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::Rust,
+        vec![("src/lib.rs", source)],
+        None,
+        Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+    )
+    .expect("package");
+    let publication = analysis.publication();
+    for suffix in [
+        "#item@macro",
+        "#item@value",
+        "#Make@type",
+        "#Make@value",
+        "/value",
+        "#value",
+    ] {
+        assert!(
+            publication.objects.iter().any(|object| object
+                .fqdn
+                .as_ref()
+                .is_some_and(|id| id.as_str() == format!("{ROOT}{suffix}"))),
+            "{suffix}"
+        );
+    }
+    for (kind, from, to) in [
+        (EdgeKind::Contains, "#A", "#A/name@field"),
+        (EdgeKind::Contains, "#A", "#A/name@value"),
+        (EdgeKind::Reads, "#A/name@value", "#A/name@field"),
+        (EdgeKind::Calls, "#A/go@trait(P)", "#one"),
+        (EdgeKind::Calls, "#A/go@trait(Q)", "#two"),
+        (EdgeKind::Overrides, "#A/go@trait(P)", "#P/go"),
+        (EdgeKind::Overrides, "#A/go@trait(Q)", "#Q/go"),
+        (EdgeKind::Contains, "/value", "/value#f"),
+        (EdgeKind::Calls, "#user", "/value#f"),
+        (EdgeKind::Calls, "#user", "#value"),
+    ] {
+        assert!(
+            publication
+                .edges
+                .iter()
+                .any(|edge| edge.kinds.contains(&kind)
+                    && edge.from.as_str() == format!("{ROOT}{from}")
+                    && edge.to.as_str() == format!("{ROOT}{to}")),
+            "{kind:?} {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn trait_names_use_the_resolved_binding_only_on_collisions() {
+    for different in [false, true] {
+        let (first, second) = if different {
+            (
+                "impl P for A { fn go() { crate::one(); } }",
+                "use crate::Q as P; impl P for A { fn go() { crate::two(); } }",
+            )
+        } else {
+            (
+                "#[cfg(loom)] impl P for A { fn go() {} }",
+                "#[cfg(not(loom))] impl crate::P for A { fn go() {} }",
+            )
+        };
+        let first = format!("use crate::{{A,P}}; {first}");
+        let source = format!("use crate::A; {second}");
+        let analysis = fixture::package_result_with_metadata(
+            ShippedLanguage::Rust,
+            vec![
+                ("src/lib.rs", "pub struct A; pub trait P { fn go(); } pub trait Q { fn go(); } pub fn one() {} pub fn two() {} mod first; mod second;"),
+                ("src/first.rs", first.as_str()),
+                ("src/second.rs", source.as_str()),
+            ],
+            None,
+            Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+        ).expect("package");
+        let mut methods = analysis
+            .publication()
+            .declarations
+            .iter()
+            .filter_map(|row| {
+                row.symbol
+                    .as_str()
+                    .strip_prefix(ROOT)?
+                    .strip_prefix("#A/go")
+            })
+            .collect::<Vec<_>>();
+        methods.sort_unstable();
+        if different {
+            let mut calls = analysis
+                .publication()
+                .edges
+                .iter()
+                .filter(|edge| edge.kinds.contains(&EdgeKind::Calls))
+                .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+                .collect::<Vec<_>>();
+            calls.sort_unstable();
+            assert_eq!(
+                calls,
+                [
+                    (
+                        "rift://symbol/rust/beacon#A/go@trait(P)",
+                        "rift://symbol/rust/beacon#one"
+                    ),
+                    (
+                        "rift://symbol/rust/beacon#A/go@trait(Q)",
+                        "rift://symbol/rust/beacon#two"
+                    ),
+                ]
+            );
+        }
+        assert_eq!(
+            methods,
+            if different {
+                ["@trait(P)", "@trait(Q)"]
+            } else {
+                ["", ""]
+            }
+        );
+    }
 }

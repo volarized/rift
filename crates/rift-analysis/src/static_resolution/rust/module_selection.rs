@@ -40,7 +40,7 @@ struct Pending {
     /// The module paths to select at, the shortest first.
     modules: BTreeSet<(usize, Vec<String>)>,
     /// Whether each file the update decided again was left out, with its earlier crate keys.
-    files: BTreeMap<ProjectPath, (bool, Option<Vec<String>>)>,
+    files: BTreeMap<ProjectPath, (bool, bool, Option<Vec<String>>)>,
 }
 
 /// The files whose crate keys an update changed, each with its earlier ones.
@@ -108,7 +108,7 @@ enum NamedFile {
 impl FileModules {
     fn of(file: &File<'_>) -> Self {
         let base = file.document.placement.module_path();
-        let items = file
+        let mut items: Vec<_> = file
             .document
             .facts
             .symbols()
@@ -137,13 +137,28 @@ impl FileModules {
                 })
             })
             .collect();
+        if !base.is_empty() {
+            for (&name, &active) in &file.chain_modules {
+                if active.admitted() == Some(true) && active.normal != active.test {
+                    let mut module = base.to_vec();
+                    module.push(name.to_owned());
+                    items.push(ModuleItem {
+                        module,
+                        active,
+                        file: NamedFile::Plain(
+                            chained_places(file.document.path.as_str(), name).collect(),
+                        ),
+                    });
+                }
+            }
+        }
         Self {
             base: base.to_vec(),
             items,
             chained: file
                 .chain_modules
                 .iter()
-                .filter(|(_, admitted)| **admitted != Some(true))
+                .filter(|(_, admitted)| admitted.admitted() != Some(true))
                 .map(|(name, _)| (*name).to_owned())
                 .collect(),
         }
@@ -178,7 +193,11 @@ impl NamedFile {
         if file.item_admission(symbol.item_range.start).admitted() != Some(true) {
             return None;
         }
-        let inline = inline_modules(file, symbol)?;
+        Self::written(file, symbol, false)
+    }
+
+    fn written(file: &File<'_>, symbol: &SyntaxSymbol, conditional: bool) -> Option<Self> {
+        let inline = inline_modules(file, symbol, conditional)?;
         let folders = module_folders(file, &inline)?;
         match &symbol.module_path {
             Some(RustModulePath::Literal { path, .. }) => {
@@ -233,12 +252,26 @@ impl NamedFile {
     }
 }
 
+/// The physical file selected by this outline if its predicate holds.
+pub(in crate::static_resolution) fn conditional_file(
+    file: &File<'_>,
+    symbol: &SyntaxSymbol,
+    paths: &[&ProjectPath],
+) -> Option<String> {
+    Some(
+        NamedFile::written(file, symbol, true)?
+            .among(paths)?
+            .to_owned(),
+    )
+}
+
 /// The names of the inline modules around a `mod` item, outermost first. `None` when one
 /// of them has a `#[path]` or a condition, or is no single module of the file: the folder
 /// they name is unknown.
 fn inline_modules<'a, 'source: 'a>(
     file: &File<'source>,
     symbol: &'a SyntaxSymbol,
+    conditional: bool,
 ) -> Option<Vec<&'a str>> {
     let mut names = Vec::new();
     let mut container = symbol.container.as_deref();
@@ -247,7 +280,7 @@ fn inline_modules<'a, 'source: 'a>(
         if !RustSymbolKind::Module.matches(module.kind)
             || module.body_range.is_none()
             || !matches!(module.module_path, None | Some(RustModulePath::Absent))
-            || file.conditional(module.item_range)
+            || (!conditional && file.conditional(module.item_range))
         {
             return None;
         }
@@ -325,6 +358,7 @@ pub(in crate::static_resolution) struct ModuleSelection {
     /// contribute no resolved facts or endpoints. A module an ordinary `mod` item also
     /// declares keeps that item's admission.
     left_out: BTreeSet<ProjectPath>,
+    normal_only: BTreeSet<ProjectPath>,
     /// The crate keys a file is declared under, its own crate first, for the files of a
     /// target that shares its crate name with another crate.
     keys: BTreeMap<ProjectPath, Vec<String>>,
@@ -366,8 +400,10 @@ impl ModuleSelection {
             selection.select(&module, &mut pending);
         }
         let mut reselected = Reselected::default();
-        for (path, (left_out, keys)) in pending.files {
-            if selection.left_out.contains(&path) != left_out {
+        for (path, (left_out, normal_only, keys)) in pending.files {
+            if selection.left_out.contains(&path) != left_out
+                || selection.normal_only.contains(&path) != normal_only
+            {
                 reselected.admission.insert(path.clone());
             }
             if selection.keys.get(&path) != keys.as_ref() {
@@ -406,6 +442,9 @@ impl ModuleSelection {
                         Some([key]) => key,
                         Some(_) => return None,
                     };
+                    if self.normal_only.contains(parent) && item.active.test_only() {
+                        continue;
+                    }
                     let Some(key) = item.key_in(key) else {
                         continue;
                     };
@@ -421,6 +460,10 @@ impl ModuleSelection {
             return selected.filter(|key| key != name);
         }
         None
+    }
+
+    pub(super) fn normal_only(&self) -> impl Iterator<Item = &ProjectPath> {
+        self.normal_only.iter()
     }
 
     pub(super) fn keys(&self) -> impl Iterator<Item = (&ProjectPath, &Vec<String>)> {
@@ -440,7 +483,11 @@ impl ModuleSelection {
         }
         if let Some(held) = held {
             self.files.remove(path);
-            let earlier = (self.left_out.remove(path), self.keys.remove(path));
+            let earlier = (
+                self.left_out.remove(path),
+                self.normal_only.remove(path),
+                self.keys.remove(path),
+            );
             pending.files.entry(path.clone()).or_insert(earlier);
             self.items = self.items.saturating_sub(held.items.len());
             self.bytes = self.bytes.saturating_sub(Self::charge(path, &held));
@@ -550,7 +597,7 @@ impl ModuleSelection {
             .collect::<BTreeSet<_>>();
         for path in unplaced {
             let keys = self.roots.get(&path).cloned();
-            self.settle(&path, false, keys, pending);
+            self.settle(&path, false, false, keys, pending);
         }
     }
 
@@ -564,7 +611,7 @@ impl ModuleSelection {
             .iter()
             .map(|path| {
                 let left_out = at.declarers.is_empty() && self.only_chained(path, module);
-                (path, (left_out, self.roots.get(path).cloned()))
+                (path, (left_out, false, self.roots.get(path).cloned()))
             })
             .collect::<BTreeMap<_, _>>();
         // A crate root is no `mod` item's file: a library and each other target are
@@ -575,23 +622,28 @@ impl ModuleSelection {
             .filter(|path| module.len() > 1 && !self.roots.contains_key(*path))
             .collect::<Vec<_>>();
         if let (Some(library), false) = (module.first().map(String::as_str), paths.is_empty()) {
-            let admitted = self.admitted(module, library, &at.declarers, &paths);
+            let mut tested = BTreeSet::new();
+            let admitted = self.admitted(module, library, &at.declarers, &paths, &mut tested);
             for path in paths {
-                let Some((left_out, keys)) = results.get_mut(path) else {
+                let Some((left_out, normal_only, keys)) = results.get_mut(path) else {
                     continue;
                 };
                 let Some(mut reached) = admitted.get(path).cloned() else {
                     *left_out = true;
                     continue;
                 };
+                *normal_only = !reached.is_empty() && !tested.contains(path.as_str());
+                if reached.contains(library) {
+                    reached.remove(&super::test_build::test_key(library));
+                }
                 if reached.iter().any(|key| key != library) {
                     let own = reached.take(library);
                     *keys = Some(own.into_iter().chain(reached).collect());
                 }
             }
         }
-        for (path, (left_out, keys)) in results {
-            self.settle(path, left_out, keys, pending);
+        for (path, (left_out, normal_only, keys)) in results {
+            self.settle(path, left_out, normal_only, keys, pending);
         }
     }
 
@@ -603,6 +655,7 @@ impl ModuleSelection {
         library: &str,
         declarers: &BTreeSet<ProjectPath>,
         paths: &[&'paths ProjectPath],
+        tested: &mut BTreeSet<String>,
     ) -> BTreeMap<&'paths ProjectPath, BTreeSet<String>> {
         // Each crate key reaching this module, with the files its `mod` items select.
         let mut selections = BTreeMap::<String, Option<BTreeSet<&str>>>::new();
@@ -617,6 +670,16 @@ impl ModuleSelection {
                 .map_or_else(|| vec![library.to_owned()], Clone::clone);
             for item in stated.items.iter().filter(|item| item.module == module) {
                 let selected = item.file.among(paths);
+                if item.active.test != Some(false) && !self.normal_only.contains(declarer) {
+                    if let Some(selected) = selected {
+                        tested.insert(selected.to_owned());
+                    } else {
+                        tested.extend(paths.iter().map(|path| path.as_str().to_owned()));
+                    }
+                }
+                if self.normal_only.contains(declarer) && item.active.test_only() {
+                    continue;
+                }
                 for key in reached.iter().filter_map(|key| item.key_in(key)) {
                     let selection = selections
                         .entry(key)
@@ -671,19 +734,25 @@ impl ModuleSelection {
         &mut self,
         path: &ProjectPath,
         left_out: bool,
+        normal_only: bool,
         keys: Option<Vec<String>>,
         pending: &mut Pending,
     ) {
         let was_left_out = self.left_out.contains(path);
-        if was_left_out == left_out && self.keys.get(path) == keys.as_ref() {
+        let was_normal = self.normal_only.contains(path);
+        if was_normal == normal_only
+            && was_left_out == left_out
+            && self.keys.get(path) == keys.as_ref()
+        {
             return;
         }
         edit(&mut self.left_out, path.clone(), left_out);
+        edit(&mut self.normal_only, path.clone(), normal_only);
         let earlier = match keys {
             Some(keys) => self.keys.insert(path.clone(), keys),
             None => self.keys.remove(path),
         };
-        let earlier = (was_left_out, earlier);
+        let earlier = (was_left_out, was_normal, earlier);
         pending.files.entry(path.clone()).or_insert(earlier);
         if let Some(stated) = self.files.get(path) {
             for item in &stated.items {
@@ -741,6 +810,11 @@ impl ModuleSelection {
             files
                 .saturating_add(modules)
                 .saturating_add(chains)
+                .saturating_add(
+                    self.normal_only
+                        .len()
+                        .saturating_mul(size_of::<ProjectPath>()),
+                )
                 .saturating_add(keys),
             tracker,
         )

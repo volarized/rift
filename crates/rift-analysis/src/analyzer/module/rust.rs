@@ -20,7 +20,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use self::configuration::Admission;
 use self::file_rows::FileRows;
-use self::local_declarations::{LocalDeclaration, LocalDeclarations};
+use self::local_declarations::{Bindings, LocalDeclarations};
 use crate::ModulePlacementInput;
 
 pub(super) mod configuration;
@@ -34,12 +34,13 @@ mod manifest_changes;
 mod manifests;
 mod module_scope;
 mod module_sources;
+mod namespaces;
 mod reexports;
 mod shared;
 mod thread_locals;
 
 pub(crate) use manifest_changes::{CargoTargets, ManifestChanges};
-pub(crate) use manifests::{CargoManifest, CargoManifests};
+pub(crate) use manifests::CargoManifests;
 pub(crate) use shared::SharedRustModule;
 
 pub(crate) use module_scope::file_scope;
@@ -51,29 +52,38 @@ pub(crate) fn chain_modules<'a>(
     source: &'a str,
     syntax: &SyntaxFacts,
     configuration: Option<&configuration::Configuration<'_>>,
-) -> BTreeMap<&'a str, Option<bool>> {
+) -> BTreeMap<&'a str, configuration::Admission> {
     let mut modules = BTreeMap::new();
     let Some(limits) = syntax.syntax_limits() else {
         return modules;
     };
+    let registry = configuration.is_some_and(configuration::Configuration::registry_cfg_if)
+        && macros::allows_registry_path(syntax);
     for (range, _, _) in syntax.macro_invocations().unwrap_or_default() {
         let Some(tokens) = macros::chain::token_texts(source, *range, limits) else {
             continue;
         };
-        let Some(chain) = macros::chain::modules(&tokens, limits.syntax_depth_max()) else {
+        let named = if registry {
+            macros::chain::registry_path(&tokens)
+                .filter(|_| {
+                    tokens.starts_with(&[":", ":"]) || !macros::binds_cfg_if(syntax, source, *range)
+                })
+                .unwrap_or(&tokens)
+        } else {
+            &tokens
+        };
+        let Some(chain) = macros::chain::modules(named, limits.syntax_depth_max()) else {
             continue;
         };
         for (name, condition) in chain {
-            let admitted =
-                configuration.and_then(|configuration| configuration.condition(&condition));
+            let admitted = configuration
+                .map_or_else(configuration::Admission::default, |configuration| {
+                    configuration.conditions(&condition)
+                });
             modules
                 .entry(name)
-                .and_modify(|status| {
-                    *status = match (*status, admitted) {
-                        (Some(true), _) | (_, Some(true)) => Some(true),
-                        (Some(false), Some(false)) => Some(false),
-                        _ => None,
-                    }
+                .and_modify(|status: &mut configuration::Admission| {
+                    *status = status.either(admitted);
                 })
                 .or_insert(admitted);
         }
@@ -107,9 +117,16 @@ pub(super) fn prepare_with(
         return super::PreparedModule::default();
     };
     let originals = original_sources(input);
-    let configurations = configuration::Configurations::new(input);
-    let Some((assigned, pending, targets, root, crate_preludes, walks)) =
-        library_roots_pending(input, &inventory, &configurations)
+    let targets = if input.namespace().is_local()
+        || matches!(input.namespace(), SymbolNamespace::Package { manager, .. } if manager == "cargo")
+    {
+        cargo_targets(input, &inventory)
+    } else {
+        CargoTargets::default()
+    };
+    let mut configurations = configuration::Configurations::new(input);
+    let Some((assigned, pending, targets, crate_preludes, walks)) =
+        library_roots_pending(input, &inventory, &mut configurations, targets)
     else {
         return super::PreparedModule::default();
     };
@@ -138,6 +155,7 @@ pub(super) fn prepare_with(
         (&configurations, &crate_preludes),
         (&mut files, &mut *rows),
     );
+    configurations.primary = std::sync::Arc::new(files.packages);
     let covered = covered(&assigned, &shared_rust_modules);
     let kept = kept_placements(input, &assigned, &shared_rust_modules);
     let rust_modules = place_implementations(
@@ -159,21 +177,29 @@ pub(super) fn prepare_with(
         rust_macro_expansions: files.expansions,
         rust_replaced_scopes: files.replaced,
         rust_modules,
+        rust_packages: std::sync::Arc::clone(&configurations.primary),
         shared_rust_modules,
         ..Default::default()
     };
     thread_locals::retain_public(&mut prepared);
     module_sources::retain(input, &inventory, &declaring, &admitted, &mut prepared);
     macro_methods::retain(input, selected, &configurations, &admitted, &mut prepared);
+    let exports = crate::resolution_budget::Lookup::start();
     local_exports(
         input,
         selected,
         (&files.requested, &files.globs),
-        (&assigned, &admitted),
+        (&assigned, &admitted, &configurations),
         &mut prepared,
         rows,
     );
-    retain_root_anchor(input, root, &inventory, &assigned, &mut prepared);
+    prepared.limited_exports = exports.out_of_memory();
+    for (path, namespace) in &assigned {
+        if namespace.len() == 1 {
+            retain_root_anchor(input, path, &inventory, namespace, &mut prepared);
+        }
+    }
+    namespaces::separate(selected, &mut prepared, rows);
     prepared
 }
 
@@ -264,6 +290,7 @@ fn walked(
             );
             #[cfg(test)]
             WALK_WORK.set((passes, work.steps()));
+            rows.spent = closing;
             return walk;
         }
         targets.retain(|(root, ..)| !walk.refused.contains(root));
@@ -455,6 +482,7 @@ impl ModuleWalk {
                 WalkAdded::Target(in_targets) => self.in_targets = in_targets,
                 WalkAdded::Assigned(path) => {
                     self.assigned.remove(&path);
+                    self.files.packages.remove(&path);
                 }
                 WalkAdded::Projected(path, namespace) => {
                     if let Some(projections) = self.projected.get_mut(&path) {
@@ -534,6 +562,7 @@ impl ModuleWalk {
         namespace: &[String],
         (directory, scope): (&str, &macros::Scope),
         library: bool,
+        walk: usize,
     ) -> bool {
         if self.in_targets
             && self
@@ -547,7 +576,7 @@ impl ModuleWalk {
         if projections.contains_key(namespace) {
             return false;
         }
-        let placed = (directory.to_owned(), scope.clone(), library);
+        let placed = (directory.to_owned(), scope.clone(), library, walk);
         projections.insert(namespace.to_vec(), placed);
         self.journal
             .add(|| WalkAdded::Projected(path.to_owned(), namespace.to_vec()));
@@ -702,6 +731,8 @@ impl ModuleWalk {
                 self.refuse();
                 continue;
             }
+            let scoped = configurations.for_walk(walk);
+            let configurations = &scoped;
             self.routes.enter(walk, &path, &namespace);
             if retraced {
                 if !self.retrace(
@@ -732,7 +763,7 @@ impl ModuleWalk {
                     .syntax_limits()
                     .map_or(0, rift_syntax::SyntaxLimits::syntax_depth_max);
                 if namespace.len() > depth_max
-                    || !self.project(&path, &namespace, (&directory, &scope), library)
+                    || !self.project(&path, &namespace, (&directory, &scope), library, walk)
                 {
                     continue;
                 }
@@ -778,6 +809,9 @@ impl ModuleWalk {
                 ),
                 configurations,
             );
+            if let Some(package) = configurations.package() {
+                self.files.packages.insert(path.clone(), package.to_owned());
+            }
             self.files.retain(&path, &declarations);
             self.depend(&path, &read.children);
             let queued = WalkSteps::time(&mut rows.times.queue, || {
@@ -898,6 +932,7 @@ enum FileAdded {
 
 /// What the module walk collects from each file it reaches.
 struct FileProducts {
+    packages: BTreeMap<String, String>,
     anchors: super::Anchors,
     macro_items: BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
     expansions: BTreeMap<SymbolAddress, super::RustMacroExpansion>,
@@ -912,6 +947,7 @@ impl FileProducts {
     /// The products of a walk that reached no file.
     fn new() -> Self {
         Self {
+            packages: BTreeMap::new(),
             anchors: super::Anchors::new(),
             macro_items: BTreeMap::new(),
             expansions: BTreeMap::new(),
@@ -1377,23 +1413,23 @@ fn module_identity(input: &ModulePlacementInput<'_>, module: &[String]) -> Optio
 /// Retains the accepted Cargo root namespace for package imports.
 fn retain_root_anchor(
     input: &ModulePlacementInput<'_>,
-    root: Option<String>,
+    path: &str,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-    assigned: &BTreeMap<String, Vec<String>>,
+    namespace: &[String],
     prepared: &mut super::PreparedModule,
 ) {
-    if let Some(path) = root
-        && let Some(file) = inventory.get(path.as_str())
+    if let Some(file) = inventory.get(path)
         && file.syntax.left_out_declaration_count() == 0
-        && prepared.anchors.contains_key(&path)
-        && let Some(namespace) = assigned.get(&path)
+        && prepared.anchors.contains_key(path)
         && let Ok(identity) = crate::PackageAnalyzer::symbol_address(
             &(input.namespace().clone()),
             file.syntax.language(),
-            &SymbolPath::from_module(namespace.clone()),
+            &SymbolPath::from_module(namespace.to_vec()),
         )
     {
-        prepared.rust_package_root = Some((path, identity));
+        prepared
+            .rust_package_roots
+            .insert(path.to_owned(), identity);
     }
 }
 
@@ -1698,7 +1734,9 @@ fn target_paths(
     let mut reached = reached_files(
         input,
         (inventory, originals, &configurations),
-        cargo_targets(input, inventory).into_keys(),
+        cargo_targets(input, inventory)
+            .into_iter()
+            .map(|(path, target)| (path, target.package)),
         rows,
     );
     reached.retain(|path| !assigned.contains_key(path));
@@ -1721,22 +1759,22 @@ fn reached_files(
         &Originals<'_>,
         &configuration::Configurations<'_>,
     ),
-    roots: impl IntoIterator<Item = String>,
+    roots: impl IntoIterator<Item = (String, String)>,
     rows: &mut FileRows<'_>,
 ) -> std::collections::BTreeSet<String> {
     let mut read = std::collections::BTreeSet::new();
     let mut pending = roots
         .into_iter()
-        .map(|root| {
+        .map(|(root, package)| {
             let directory = root_directory(&root);
-            (root, directory)
+            (root, directory, package)
         })
         .collect::<VecDeque<_>>();
-    while let Some((path, directory)) = pending.pop_front() {
+    while let Some((path, directory, package)) = pending.pop_front() {
         let Some(file) = inventory.get(path.as_str()) else {
             continue;
         };
-        if !read.insert((path.clone(), directory.clone()))
+        if !read.insert((path.clone(), directory.clone(), package.clone()))
             || !original_source_is_valid(file, originals)
         {
             continue;
@@ -1745,13 +1783,13 @@ fn reached_files(
             (file, &directory),
             inventory,
             input.syntax(),
-            configurations,
+            &configurations.in_package(&package),
         ) {
             let child_directory = child.directory().to_owned();
-            pending.push_back((child.path, child_directory));
+            pending.push_back((child.path, child_directory, package.clone()));
         }
     }
-    read.into_iter().map(|(path, _)| path).collect()
+    read.into_iter().map(|(path, ..)| path).collect()
 }
 
 /// The files the module tree of the target root `root` reaches through `mod` items, read
@@ -1836,13 +1874,13 @@ fn contested_modules(
     rows: &mut FileRows<'_>,
 ) -> Contested {
     let mut modules = Contested::new();
-    targets.retain(|(root, namespace, ..)| {
+    targets.retain(|(root, namespace, _, _, _, walk)| {
         if work.spent() {
             return !work.closing();
         }
         let reached = reached_modules(
             input,
-            (inventory, originals, configurations),
+            (inventory, originals, &configurations.for_walk(*walk)),
             (root, namespace),
             work,
             rows,
@@ -1915,12 +1953,12 @@ fn projections(
             let file = inventory.get(path.as_str())?;
             let placed = scopes
                 .into_iter()
-                .map(|(scope, (directory, textual, library))| {
+                .map(|(scope, (directory, textual, library, walk))| {
                     shared::project(
                         input,
                         (file, &path, &scope, (&directory, textual), library),
                         (inventory, originals),
-                        preludes,
+                        (&preludes.0.for_walk(walk), preludes.1),
                         (&mut *files, &mut *rows),
                     )
                 })
@@ -1932,7 +1970,7 @@ fn projections(
 
 /// The module paths each projected file is reached under, with the folder its `mod` items
 /// are read in, the textual scope and the library flag of the walk that reached it there.
-type Projected = BTreeMap<String, BTreeMap<Vec<String>, (String, macros::Scope, bool)>>;
+type Projected = BTreeMap<String, BTreeMap<Vec<String>, (String, macros::Scope, bool, usize)>>;
 
 /// Kinds of Cargo targets other than a library and the build script: the manifest array
 /// that declares them, the folder Cargo discovers them in, and the package key that turns
@@ -2125,7 +2163,6 @@ type LibraryRoots = (
     BTreeMap<String, Vec<String>>,
     Pending,
     Pending,
-    Option<String>,
     BTreeMap<String, rift_syntax::RustPreludeMacros>,
     PackageWalks,
 );
@@ -2150,16 +2187,32 @@ fn crate_prelude(
 fn library_roots_pending(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-    configurations: &configuration::Configurations<'_>,
+    configurations: &mut configuration::Configurations<'_>,
+    targets: CargoTargets,
 ) -> Option<LibraryRoots> {
     let mut assigned = BTreeMap::new();
     let mut pending = VecDeque::new();
     let mut preludes = BTreeMap::<String, rift_syntax::RustPreludeMacros>::new();
-    let queued = |root: String, name: String, walk: usize, preludes: &mut BTreeMap<_, _>| {
+    let libraries = input
+        .cargo_manifests()
+        .iter()
+        .filter_map(|manifest| {
+            let (_, _, root) = manifest.library()?;
+            Some((root?, manifest.directory().to_owned()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut queued = |root: String,
+                      name: String,
+                      walk: usize,
+                      package: Option<&str>,
+                      preludes: &mut BTreeMap<_, _>| {
+        if let Some(directory) = package {
+            configurations.register(walk, directory);
+        }
         let (namespace, directory, library) = crate_root(input, &root, name)?;
         let file = inventory.get(root.as_str());
         let scope = file.map_or_else(macros::Scope::default, |file| {
-            macros::Scope::crate_root(file, &configurations.file(root.as_str()))
+            macros::Scope::crate_root(file, &configurations.for_walk(walk).file(root.as_str()))
         });
         if let Some(facts) = file.and_then(|file| file.syntax.static_facts())
             && let Some(name) = namespace.first()
@@ -2174,7 +2227,8 @@ fn library_roots_pending(
     let mut walk = 0;
     for (root, name) in selected_libraries(input, inventory) {
         walk += 1;
-        let Some(root) = queued(root, name, walk, &mut preludes) else {
+        let package = libraries.get(&root).map(String::as_str);
+        let Some(root) = queued(root, name, walk, package, &mut preludes) else {
             continue;
         };
         if assigned.insert(root.0.clone(), root.1.clone()).is_some() {
@@ -2182,43 +2236,37 @@ fn library_roots_pending(
         }
         pending.push_back(root);
     }
-    let targets = selected_targets(input, inventory)
-        .into_iter()
-        .filter_map(|(root, name)| {
+    let mut pending_targets = Pending::new();
+    for (root, target) in targets {
+        for name in target.crates {
             walk += 1;
-            queued(root, name, walk, &mut preludes)
-        })
-        .collect();
-    let package_root = pending
-        .front()
-        .filter(|_| matches!(input.namespace(), SymbolNamespace::Package { .. }))
-        .map(|(path, ..)| path.clone());
+            if let Some(entry) = queued(
+                root.clone(),
+                name,
+                walk,
+                Some(&target.package),
+                &mut preludes,
+            ) {
+                pending_targets.push_back(entry);
+            }
+        }
+    }
     let walks = PackageWalks::of(input, &assigned);
-    Some((assigned, pending, targets, package_root, preludes, walks))
+    Some((assigned, pending, pending_targets, preludes, walks))
 }
 
 /// The roots of the Cargo targets other than a library that establish a namespace, with
-/// their crate names: those of a project only, as a dependency and the runtime publish
-/// their libraries.
-fn selected_targets<File>(
-    input: &ModulePlacementInput<'_>,
-    inventory: &BTreeMap<&str, File>,
-) -> Vec<(String, String)> {
-    match input.namespace() {
-        SymbolNamespace::Local
-        | SymbolNamespace::NamedLocal { .. }
-        | SymbolNamespace::ProfileLocal { .. }
-        | SymbolNamespace::NamedProfileLocal { .. } => cargo_targets(input, inventory)
-            .into_iter()
-            .flat_map(|(root, target)| {
-                target
-                    .crates
-                    .into_iter()
-                    .map(move |name| (root.clone(), name))
-            })
-            .collect(),
-        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. } => Vec::new(),
-    }
+/// their crate names: including tests and examples.
+fn selected_targets(targets: CargoTargets) -> Vec<(String, String)> {
+    targets
+        .into_iter()
+        .flat_map(|(root, target)| {
+            target
+                .crates
+                .into_iter()
+                .map(move |name| (root.clone(), name))
+        })
+        .collect()
 }
 
 /// The roots [`selected_targets`] finds in the tree of a request, which holds the files
@@ -2262,7 +2310,7 @@ fn target_roots(
         .iter()
         .map(|path| (path.as_str(), path))
         .collect::<BTreeMap<_, _>>();
-    Ok(selected_targets(input, &inventory))
+    Ok(selected_targets(cargo_targets(input, &inventory)))
 }
 
 fn crate_root(
@@ -2452,7 +2500,9 @@ fn module_paths(
             prefix.push_str(name);
             source_identifier(name).is_none()
                 || !symbols.get(prefix.as_str()).is_some_and(|parent| {
-                    module_has_default_path(parent) && parent.body_range.is_some()
+                    !invalid.contains(&parent.item_range)
+                        && module_has_default_path(parent)
+                        && parent.body_range.is_some()
                 })
         }) {
             continue;
@@ -2469,30 +2519,7 @@ fn module_paths(
             continue;
         };
         let written = path.is_some();
-        let candidates = if let Some(path) = path {
-            let parent = if local.len() == 1 {
-                folder(file.path.as_str()).to_owned()
-            } else {
-                let inline = local[..local.len() - 1].join("/");
-                if directory.is_empty() {
-                    inline
-                } else {
-                    format!("{directory}/{inline}")
-                }
-            };
-            rift_syntax::RustModulePath::source_file(&parent, &path)
-                .map(|path| path.as_str().to_owned())
-                .into_iter()
-                .collect()
-        } else {
-            let relative = local.join("/");
-            let stem = if directory.is_empty() {
-                relative
-            } else {
-                format!("{directory}/{relative}")
-            };
-            vec![format!("{stem}.rs"), format!("{stem}/mod.rs")]
-        };
+        let candidates = module_candidates(file.path.as_str(), directory, &local, path);
         let admitted = candidates
             .iter()
             .filter(|path| ProjectPath::new(path.as_str()).is_ok() && contains(path.as_str()))
@@ -2508,6 +2535,38 @@ fn module_paths(
     children
 }
 
+fn module_candidates(
+    file: &str,
+    directory: &str,
+    local: &[String],
+    path: Option<String>,
+) -> Vec<String> {
+    if let Some(path) = path {
+        let parent = if local.len() == 1 {
+            folder(file).to_owned()
+        } else {
+            let inline = local[..local.len() - 1].join("/");
+            if directory.is_empty() {
+                inline
+            } else {
+                format!("{directory}/{inline}")
+            }
+        };
+        rift_syntax::RustModulePath::source_file(&parent, &path)
+            .map(|path| path.as_str().to_owned())
+            .into_iter()
+            .collect()
+    } else {
+        let relative = local.join("/");
+        let stem = if directory.is_empty() {
+            relative
+        } else {
+            format!("{directory}/{relative}")
+        };
+        vec![format!("{stem}.rs"), format!("{stem}/mod.rs")]
+    }
+}
+
 /// Scopes of `syntax` where an attribute whose prelude macro `prelude` replaces expands
 /// like any other attribute macro.
 fn shadowed_scopes(
@@ -2515,6 +2574,7 @@ fn shadowed_scopes(
     prelude: rift_syntax::RustPreludeMacros,
 ) -> rift_syntax::RustReplacedScopes {
     let facts = syntax.static_facts();
+    let inherited = prelude;
     // The file's own imports and definitions replace a prelude macro like the crate's.
     let prelude = facts.map_or(prelude, |facts| prelude.union(facts.rust_file_prelude()));
     let barriers = facts
@@ -2532,6 +2592,7 @@ fn shadowed_scopes(
         };
         (scope, barrier.block)
     }))
+    .with_prelude(inherited)
 }
 
 /// Whether one of the sorted disjoint `scopes` encloses `range`.
@@ -2667,7 +2728,11 @@ fn file_anchors(
         if symbol.qualified_name != base {
             continue;
         }
-        let structural = symbol.is_rust_structural_impl();
+        // A bound can contain a qualified path. Keep the whole implementation
+        // header in one component, as for a structural self type.
+        let structural = symbol.is_rust_structural_impl()
+            || (RustSymbolKind::Impl.matches(symbol.kind)
+                && (symbol.name.starts_with("impl<") || symbol.name.starts_with("impl ")));
         let names = if structural {
             let mut names = match symbol.container.as_deref() {
                 Some(container) => written_owner(container, &owners),
@@ -2716,6 +2781,17 @@ fn rust_symbol_path(
     SymbolPath::declaration(namespace, names[depth..].to_vec())
 }
 
+fn owner_component(name: &str) -> Option<String> {
+    if name
+        .strip_prefix("@block")
+        .is_some_and(|offset| offset.parse::<u64>().is_ok())
+    {
+        Some(name.to_owned())
+    } else {
+        source_identifier(name)
+    }
+}
+
 fn owner_path(base: &str, owners: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
     let mut prefix = base;
     // Each step removes a path component; structural owners stay one component.
@@ -2726,14 +2802,14 @@ fn owner_path(base: &str, owners: &BTreeMap<String, Vec<String>>) -> Option<Vec<
                 names.extend(
                     suffix
                         .split("::")
-                        .map(source_identifier)
+                        .map(owner_component)
                         .collect::<Option<Vec<_>>>()?,
                 );
             }
             return Some(names);
         }
         let Some((parent, _)) = prefix.rsplit_once("::") else {
-            return base.split("::").map(source_identifier).collect();
+            return base.split("::").map(owner_component).collect();
         };
         prefix = parent;
     }
@@ -2975,23 +3051,22 @@ fn local_exports(
     input: &ModulePlacementInput<'_>,
     selected: &[super::SelectedFile<'_>],
     (requested, globs): (&[(Vec<String>, macros::Export)], &reexports::Globs),
-    (assigned, admitted): (&AssignedModules, &AdmittedModules),
+    (assigned, admitted, configurations): (
+        &AssignedModules,
+        &AdmittedModules,
+        &configuration::Configurations<'_>,
+    ),
     prepared: &mut super::PreparedModule,
     rows: &mut FileRows<'_>,
 ) {
     prepared.unresolved_exports |= !globs.is_empty();
-    let Some(work_max) = reexports::work_max(input.syntax()) else {
-        prepared.unresolved_exports = !requested.is_empty() || !globs.is_empty();
-        return;
-    };
-    let (mut work, mut export_paths) = (0usize, ExportPaths::default());
-    let configurations = configuration::Configurations::new(input);
+    let mut work = 0usize;
     let files = selected
         .iter()
         .map(|file| (file.path.as_str(), file))
         .collect::<BTreeMap<_, _>>();
     let modules = Modules {
-        configurations: &configurations,
+        configurations,
         admitted,
     };
     if requested.is_empty() && globs.is_empty() {
@@ -3002,105 +3077,55 @@ fn local_exports(
         (&prepared.anchors, assigned, &prepared.shared_rust_modules),
         &modules,
         rows,
-        work_max,
     );
-    let mut requested = requested.to_vec();
-    if reexports::expand(globs, &mut declarations, &mut requested, &mut work).is_none() {
-        prepared.unresolved_exports = true;
-        return;
-    }
-    // Each request with the address it gives its name, and its item's admission.
-    let requested = requested
-        .into_iter()
-        .filter_map(|request| {
-            let (namespace, (path, range, name, _, _)) = &request;
-            let identity = export_identity(input, namespace, name)?;
-            let file = files.get(path.as_str()).copied()?;
+    // A later glob can contribute another namespace or invalidate a binding.
+    // Wait until all the requests are known before choosing alias addresses.
+    let mut scratch = crate::resolution_budget::Scratch::new();
+    let mut pending = Vec::<Requested<'_>>::new();
+    let mut refused = std::collections::BTreeSet::new();
+    if reexports::expand(
+        globs,
+        &mut declarations,
+        requested,
+        &mut scratch,
+        |request, fits, glob| {
+            let (namespace, (path, range, name, _, _)) = request;
+            let Some(identity) = export_identity(input, namespace, name) else {
+                return;
+            };
+            let Some(file) = files.get(path.as_str()).copied() else {
+                return;
+            };
             let admitted = modules.admitted(file, *range);
-            Some((request, identity, file, admitted))
-        })
-        .collect::<Vec<_>>();
-    let refused = conflicting_requests(&requested);
+            if admitted != Some(false) && (!fits || admitted.is_none()) {
+                refused.insert(identity.clone());
+            }
+            if fits {
+                pending.push((request.clone(), identity, file, admitted, glob));
+            }
+        },
+        &mut work,
+    )
+    .is_none()
+    {
+        prepared.unresolved_exports = true;
+    }
     #[cfg(test)]
     EXPORT_WORK.set((work, 0));
-    let mut completed = std::collections::BTreeSet::new();
-    // A request that resolves nowhere waits for the first re-export at the path it names:
-    // nothing else it reads changes. A pass takes the requests in order, and the next one
-    // those a later request completed a path for.
-    let mut waiting = BTreeMap::<Vec<String>, Vec<usize>>::new();
-    let mut pass = (0..requested.len()).collect::<std::collections::BTreeSet<_>>();
-    let mut later = std::collections::BTreeSet::new();
-    'passes: while !pass.is_empty() {
-        while let Some(index) = pass.pop_first() {
-            let Some((request, identity, file, admitted)) = requested.get(index) else {
-                continue;
-            };
-            let Some(next) = work.checked_add(1) else {
-                break 'passes;
-            };
-            work = next;
-            if work > work_max {
-                break 'passes;
-            }
-            #[cfg(test)]
-            EXPORT_WORK.set((EXPORT_WORK.get().0, EXPORT_WORK.get().1 + 1));
-            if completed.contains(identity) || refused.contains(identity) || *admitted != Some(true)
-            {
-                continue;
-            }
-            // Captured conditional declarations do not establish export completeness.
-            prepared.unresolved_exports = true;
-            let visibility = request
-                .1
-                .4
-                .and_then(|range| macros::text_range(file.source, range));
-            let target = export_target(
-                input,
-                &mut declarations,
-                (&prepared.exports, &mut export_paths, &completed),
-                (&modules, visibility),
-                request,
-                &mut work,
-                work_max,
-            );
-            let Some((target, target_path, target_qualified_name, target_owner)) = target else {
-                let (namespace, (_, _, _, path, _)) = request;
-                if let Some(path) = requested_path(namespace, path) {
-                    waiting.entry(path).or_default().push(index);
-                }
-                continue;
-            };
-            if *identity == target {
-                continue;
-            }
-            // A module's own declaration, or one the work left unread, keeps the name.
-            if declarations.declares(identity, &mut work) != Some(false) {
-                continue;
-            }
-            if let Some(range) = request.1.4 {
-                let Some(visibility) = macros::text_range(file.source, range) else {
-                    continue;
-                };
-                prepared
-                    .alias_visibilities
-                    .insert(identity.clone(), visibility.to_owned());
-            }
-            completed.insert(identity.clone());
-            prepared.exports.push(export_binding(
-                request,
-                identity.clone(),
-                (target, target_path, target_qualified_name, target_owner),
-            ));
-            let resolved = waiting.remove(&identity.qualified_path());
-            for woken in resolved.into_iter().flatten() {
-                if woken > index {
-                    pass.insert(woken);
-                } else {
-                    later.insert(woken);
-                }
-            }
-        }
-        pass = std::mem::take(&mut later);
+    prepared.unresolved_exports |= pending.iter().any(|row| row.3 == Some(true));
+    let mut paths = ExportRequests::default();
+    if paths
+        .resolve(
+            input,
+            &mut declarations,
+            &modules,
+            (&pending, &refused),
+            &mut scratch,
+            &mut work,
+        )
+        .is_some()
+    {
+        paths.publish(&pending, prepared, &mut work);
     }
     let conflicts = super::typescript::conflicting_export_identities(&prepared.exports);
     prepared
@@ -3122,7 +3147,15 @@ const fn first(range: rift_syntax::ByteRange) -> rift_syntax::ByteRange {
     }
 }
 
-impl Modules<'_, '_> {
+impl<'configuration> Modules<'configuration, '_> {
+    fn configuration(
+        &self,
+        file: &super::SelectedFile<'_>,
+    ) -> configuration::Configuration<'configuration> {
+        let path = file.path.as_str();
+        self.configurations.file(path)
+    }
+
     /// The admission of the declarations that reach the module file at `path`; a file no
     /// ordinary item declares is admitted.
     fn reached(&self, path: &str) -> Admission {
@@ -3137,17 +3170,20 @@ impl Modules<'_, '_> {
         self.admitted(file, first(file_scope(file.source)?))
     }
 
-    /// The admission of a module item: its own attributes and, for an inline module, the
-    /// inner attributes of its body.
-    fn module(
+    /// Inner attributes on a function or inline module apply to the item.
+    /// A conditional statement or field starts after the opening brace.
+    fn item(
         &self,
         file: &super::SelectedFile<'_>,
         symbol: &rift_syntax::SyntaxSymbol,
     ) -> Option<bool> {
-        let configuration = self.configurations.file(file.path.as_str());
+        let configuration = self.configuration(file);
         let declared = |range| configuration.admission(file.syntax, file.source, first(range));
         let mut item = declared(symbol.item_range).inside(self.reached(file.path.as_str()));
-        if let Some(body) = symbol.body_range {
+        if (RustSymbolKind::Module.matches(symbol.kind)
+            || RustSymbolKind::Function.matches(symbol.kind))
+            && let Some(body) = symbol.body_range
+        {
             item = item.inside(declared(body));
         }
         item.admitted()
@@ -3167,28 +3203,32 @@ impl Modules<'_, '_> {
         file: &super::SelectedFile<'_>,
         range: rift_syntax::ByteRange,
     ) -> Option<bool> {
-        self.configurations
-            .file(file.path.as_str())
+        self.configuration(file)
             .admission(file.syntax, file.source, range)
             .inside(self.reached(file.path.as_str()))
             .admitted()
     }
 }
 
+/// The target address, file, qualified name, owner and physical declaration ordinal.
+type ExportTarget = (
+    SymbolAddress,
+    String,
+    String,
+    rift_protocol::identity::SymbolAddressNamespace,
+    usize,
+);
+
 fn export_binding(
     request: &(Vec<String>, macros::Export),
     identity: SymbolAddress,
-    target: (
-        SymbolAddress,
-        String,
-        String,
-        rift_protocol::identity::SymbolAddressNamespace,
-    ),
+    target: ExportTarget,
 ) -> super::ExportBinding {
     let (_, (path, range, name, _, _)) = request;
-    let (target, target_path, target_qualified_name, target_owner) = target;
+    let (target, target_path, target_qualified_name, target_owner, target_ordinal) = target;
     super::ExportBinding {
         target_owner,
+        target_ordinal,
         target_range: None,
         path: path.as_str().to_owned(),
         binding: rift_syntax::SyntaxExportBinding {
@@ -3211,9 +3251,8 @@ fn export_binding(
 
 /// The first export binding at each qualified path, in the order the bindings were added.
 ///
-/// Every request of every pass asks which earlier binding its target path names. Reading
-/// each binding's FQDN again for each question made one pass cost the requests times the
-/// bindings. The bindings only grow, so each qualified path is read once, when it joins.
+/// Keep the cost of looking up each published binding in source order without
+/// rescanning the earlier bindings. Only new paths need to join the index.
 #[derive(Default)]
 struct ExportPaths {
     first: BTreeMap<Vec<String>, usize>,
@@ -3229,9 +3268,12 @@ impl ExportPaths {
         path: &[String],
     ) -> (Option<usize>, usize) {
         for (index, export) in exports.iter().enumerate().skip(self.indexed) {
-            self.first
-                .entry(export.identity.qualified_path())
-                .or_insert(index);
+            // Later uses spell the imported name without its namespace suffix.
+            let mut path = export.identity.qualified_path();
+            if let Some(name) = path.last_mut() {
+                name.clone_from(&export.name);
+            }
+            self.first.entry(path).or_insert(index);
         }
         self.indexed = exports.len();
         let found = self.first.get(path).copied();
@@ -3242,65 +3284,165 @@ impl ExportPaths {
     }
 }
 
-fn export_target(
-    input: &ModulePlacementInput<'_>,
-    declarations: &mut LocalDeclarations<'_, '_, '_>,
-    (exports, export_paths, completed): (
-        &[super::ExportBinding],
-        &mut ExportPaths,
-        &std::collections::BTreeSet<SymbolAddress>,
-    ),
-    (modules, visibility): (&Modules<'_, '_>, Option<&str>),
-    request: &(Vec<String>, macros::Export),
-    work: &mut usize,
-    work_max: usize,
-) -> Option<(
-    SymbolAddress,
-    String,
-    String,
-    rift_protocol::identity::SymbolAddressNamespace,
-)> {
-    let (namespace, (_, _, _, target, _)) = request;
-    let local = requested_path(namespace, target).and_then(|target_path| {
-        // The charge is what reading the bindings in order costs, so the bound holds
-        // the same requests as before.
-        let (found, read) = export_paths.first(exports, &target_path);
-        *work = work.checked_add(read)?;
-        if *work > work_max {
-            return None;
+/// Each request reads the declarations of its target once. A later re-export
+/// can add another namespace to that path, even if the request already found
+/// a declaration. Forward only the new binding to the requests waiting for it.
+#[derive(Default)]
+struct ExportRequests {
+    /// Each source binding, in the order it reached its destination.
+    found: Vec<(usize, Bindings, ExportTarget)>,
+    /// Occupied namespaces at the destination, including local declarations.
+    occupied: BTreeMap<SymbolAddress, Bindings>,
+    /// Requests by the spelling of their source (without an address suffix).
+    readers: BTreeMap<Vec<String>, Vec<usize>>,
+}
+
+impl ExportRequests {
+    fn resolve(
+        &mut self,
+        input: &ModulePlacementInput<'_>,
+        declarations: &mut LocalDeclarations<'_, '_, '_>,
+        modules: &Modules<'_, '_>,
+        (requests, refused): (&[Requested<'_>], &std::collections::BTreeSet<SymbolAddress>),
+        scratch: &mut crate::resolution_budget::Scratch,
+        work: &mut usize,
+    ) -> Option<()> {
+        let mut direct = BTreeMap::new();
+        let mut claims = BTreeMap::<_, Bindings>::new();
+        let mut ambiguous = std::collections::BTreeSet::new();
+        for (index, (request, identity, file, admitted, _)) in requests.iter().enumerate() {
+            scratch.ready()?;
+            if refused.contains(identity) || *admitted != Some(true) {
+                continue;
+            }
+            #[cfg(test)]
+            EXPORT_WORK.set((EXPORT_WORK.get().0, EXPORT_WORK.get().1 + 1));
+            let (namespace, (_, _, _, target, restriction)) = request;
+            let visibility = restriction.and_then(|range| macros::text_range(file.source, range));
+            let mut targets = Vec::new();
+            if let Some(path) = requested_path(namespace, target) {
+                targets = local_targets(
+                    input,
+                    declarations,
+                    modules,
+                    (&path, namespace, visibility),
+                    work,
+                );
+                self.readers.entry(path).or_default().push(index);
+            }
+            if targets.is_empty()
+                && !is_path_keyword(target)
+                && !local_export_head(
+                    input,
+                    (namespace, target),
+                    &self.occupied,
+                    declarations,
+                    work,
+                )
+                && let Some(target) = external_target(input, target, work)
+            {
+                targets.push((Bindings::ALL, target));
+            }
+            // An unproved or competing import still rules out a unique answer.
+            let claimed = claims.entry(identity).or_default();
+            if targets.is_empty() {
+                if !claimed.insert(Bindings::ALL) {
+                    ambiguous.insert(identity);
+                }
+            } else {
+                if targets.iter().any(|(names, _)| !claimed.insert(*names)) {
+                    ambiguous.insert(identity);
+                }
+                direct.insert((0, index), targets);
+            }
+            let names = declarations.bindings(identity, work)?;
+            self.occupied.entry(identity.clone()).or_insert(names);
         }
-        if let Some(export) = found.and_then(|found| exports.get(found)) {
-            return Some((
-                export.target.clone(),
-                export.target_path.clone(),
-                export.target_qualified_name.clone(),
-                export.target_owner.clone(),
-            ));
+        // Keep the original request order. A binding reaching a reader whose
+        // turn has passed belongs to the next round, including in a glob cycle.
+        while let Some(((round, index), targets)) = direct.pop_first() {
+            let identity = &requests[index].1;
+            if ambiguous.contains(identity) {
+                continue;
+            }
+            for (names, target) in targets {
+                let taken = self.occupied.get_mut(identity)?;
+                let names = names.available(*taken, requests[index].4);
+                if identity == &target.0 || !taken.insert(names) {
+                    continue;
+                }
+                for &reader in self
+                    .readers
+                    .get(&identity.qualified_path())
+                    .into_iter()
+                    .flatten()
+                {
+                    scratch.ready()?;
+                    if !can_forward(&requests[index], &requests[reader]) {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    EXPORT_WORK.set((EXPORT_WORK.get().0, EXPORT_WORK.get().1 + 1));
+                    let turn = round + usize::from(reader <= index);
+                    direct
+                        .entry((turn, reader))
+                        .or_default()
+                        .push((names, target.clone()));
+                }
+                self.found.push((index, names, target));
+            }
         }
-        local_target(
-            declarations,
-            modules,
-            (&target_path, namespace, visibility),
-            work,
-        )
-        .map(|(file, symbol, target)| {
-            (
-                target.clone(),
-                file.path.as_str().to_owned(),
-                symbol.qualified_name.clone(),
-                input.namespace().address_namespace(),
-            )
-        })
-    });
-    match local {
-        Some(local) => Some(local),
-        None if is_path_keyword(target)
-            || local_export_head(input, (namespace, target), completed, declarations, work) =>
-        {
-            None
-        }
-        None => external_target(input, target, work, work_max),
+        Some(())
     }
+
+    fn publish(
+        self,
+        requests: &[Requested<'_>],
+        prepared: &mut super::PreparedModule,
+        work: &mut usize,
+    ) {
+        let mut paths = ExportPaths::default();
+        for (index, names, target) in self.found {
+            let (request, identity, file, _, _) = &requests[index];
+            // Charge the same prefix of the bindings as a lookup in source order.
+            if let Some(path) = requested_path(&request.0, &request.1.3) {
+                let (_, read) = paths.first(&prepared.exports, &path);
+                *work = work.saturating_add(read);
+            }
+            let alias = if self.occupied[identity] == names {
+                identity.clone()
+            } else if let Some(alias) = names.separate(identity) {
+                alias
+            } else {
+                continue;
+            };
+            if let Some(range) = request.1.4 {
+                let Some(visibility) = macros::text_range(file.source, range) else {
+                    continue;
+                };
+                prepared
+                    .alias_visibilities
+                    .insert(alias.clone(), visibility.to_owned());
+            }
+            prepared
+                .exports
+                .push(export_binding(request, alias, target));
+        }
+    }
+}
+
+/// A second use cannot make a restricted binding more visible.
+fn can_forward(from: &Requested<'_>, to: &Requested<'_>) -> bool {
+    let ((module, (_, _, _, _, restriction)), _, source, ..) = from;
+    let Some(range) = restriction else {
+        return true;
+    };
+    let Some(declared) = macros::text_range(source.source, *range) else {
+        return false;
+    };
+    let ((namespace, (_, _, _, _, visibility)), _, file, ..) = to;
+    let written = visibility.and_then(|range| macros::text_range(file.source, range));
+    reexport_allowed(Some(declared), module, namespace, written)
 }
 
 /// Whether the first name of `target` names a declaration or a re-export of the module at
@@ -3308,7 +3450,7 @@ fn export_target(
 fn local_export_head(
     input: &ModulePlacementInput<'_>,
     (namespace, target): (&[String], &[String]),
-    completed: &std::collections::BTreeSet<SymbolAddress>,
+    completed: &BTreeMap<SymbolAddress, Bindings>,
     declarations: &mut LocalDeclarations<'_, '_, '_>,
     work: &mut usize,
 ) -> bool {
@@ -3318,7 +3460,7 @@ fn local_export_head(
     else {
         return true;
     };
-    completed.contains(&identity) || declarations.declares(&identity, work) != Some(false)
+    completed.contains_key(&identity) || declarations.declares(&identity, work) != Some(false)
 }
 
 fn export_identity(
@@ -3336,51 +3478,31 @@ fn export_identity(
 }
 
 /// A re-export request with the address it gives its name, its file, and whether the
-/// configuration admits its item.
+/// configuration admits its item, and whether it came from a glob.
 type Requested<'input> = (
     (Vec<String>, macros::Export),
     SymbolAddress,
     &'input super::SelectedFile<'input>,
     Option<bool>,
+    bool,
 );
-
-/// The addresses several requests give, or one whose item's condition is unknown.
-fn conflicting_requests(requested: &[Requested<'_>]) -> std::collections::BTreeSet<SymbolAddress> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut refused = std::collections::BTreeSet::new();
-    for (_, identity, _, admitted) in requested {
-        if *admitted == Some(false) {
-            continue;
-        }
-        if admitted.is_none() || !seen.insert(identity) {
-            refused.insert(identity.clone());
-        }
-    }
-    refused
-}
 
 fn external_target(
     input: &ModulePlacementInput<'_>,
     path: &[String],
     work: &mut usize,
-    work_max: usize,
-) -> Option<(
-    SymbolAddress,
-    String,
-    String,
-    rift_protocol::identity::SymbolAddressNamespace,
-)> {
+) -> Option<ExportTarget> {
     let mut found = None;
     for dependency in input.dependencies() {
         *work = work.checked_add(1)?;
-        if *work > work_max {
-            return None;
-        }
-        if dependency.name() != path.first()?.as_str() {
+        let Some((identity, declaration, unit)) = dependency.target(
+            path,
+            &ShippedLanguage::Rust.language(),
+            crate::input::DependencyUse::Import,
+            work,
+        ) else {
             continue;
-        }
-        let (identity, declaration, unit) =
-            dependency.target(path, &ShippedLanguage::Rust.language(), work)?;
+        };
         let name = SymbolAddress::parse(identity.as_str())
             .ok()?
             .qualified_path()
@@ -3392,6 +3514,7 @@ fn external_target(
                 unit.path.0.clone(),
                 name,
                 dependency.publication().namespace.address_namespace(),
+                0,
             ))
             .is_some()
             || declaration.unit != unit.unit
@@ -3441,26 +3564,42 @@ fn is_path_keyword(target: &[String]) -> bool {
     })
 }
 
-/// The one active declaration `path` names with a source range in its file, when the
-/// re-export written in `namespace` at `visibility` (`None` for `pub`) may name it.
-fn local_target<'input>(
-    declarations: &mut LocalDeclarations<'input, '_, '_>,
+/// The visible, active declarations of a name, with their physical ordinals.
+fn local_targets(
+    input: &ModulePlacementInput<'_>,
+    declarations: &mut LocalDeclarations<'_, '_, '_>,
     modules: &Modules<'_, '_>,
     (path, namespace, visibility): (&[String], &[String], Option<&str>),
     work: &mut usize,
-) -> Option<LocalDeclaration<'input>> {
-    declarations.charge(work, 1)?;
-    let (file, symbol, identity) = declarations.only(path, work)?;
-    let admitted = modules.admitted(file, symbol.item_range);
-    let spelled = file
-        .source
-        .get(usize::try_from(symbol.range.start).ok()?..usize::try_from(symbol.range.end).ok()?)
-        .is_some();
-    let (_, module) = path.split_last()?;
-    (admitted == Some(true)
-        && reexport_allowed(symbol.visibility.as_deref(), module, namespace, visibility)
-        && spelled)
-        .then_some((file, symbol, identity))
+) -> Vec<(Bindings, ExportTarget)> {
+    let Some((_, module)) = path.split_last() else {
+        return Vec::new();
+    };
+    let mut targets = Vec::new();
+    let Some(found) = declarations.named(path, work) else {
+        return targets;
+    };
+    for (file, symbol, identity) in found {
+        if LocalDeclarations::charge(work, 1).is_none() {
+            return Vec::new();
+        }
+        if modules.item(file, symbol) == Some(true)
+            && reexport_allowed(symbol.visibility.as_deref(), module, namespace, visibility)
+            && macros::text_range(file.source, symbol.range).is_some()
+        {
+            targets.push((
+                Bindings::of(symbol, file.source),
+                (
+                    identity.clone(),
+                    file.path.as_str().to_owned(),
+                    symbol.qualified_name.clone(),
+                    input.namespace().address_namespace(),
+                    symbol.declaration_ordinal,
+                ),
+            ));
+        }
+    }
+    targets
 }
 
 /// Whether a re-export written in `namespace` at `reexport` (`None` for `pub`) may name an

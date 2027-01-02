@@ -131,6 +131,38 @@ async fn sync_writes_documentation_pages_while_source_preparation_is_held() -> T
     Ok(())
 }
 
+#[test]
+fn offline_sync_rebuilds_history_when_the_declaration_limit_changes() -> TestResult {
+    use crate::validation::tests::{declaration_configuration, declaration_workspace};
+
+    let directory = declaration_workspace()?;
+    let root = directory.path();
+    let head = rift_history::Repository::open(root)?
+        .resolve("HEAD")?
+        .commit_id();
+    let workspace = crate::storage::WorkspaceIdentity::open(root)?;
+    for (count, expected) in [(2, 2), (1, 0), (3, 2)] {
+        let configuration = declaration_configuration(root, count);
+        let written = history::sync(
+            &workspace,
+            &configuration,
+            (SyncMode::Initial, None),
+            &tokio_util::sync::CancellationToken::new(),
+        )?;
+        assert_eq!(written, 2, "both commits under a new limit of {count}");
+        let revision = history::store_revision(&configuration);
+        let store = HistoryStore::open(&StoreLocation::repository(&root.join(".git"), &revision))?;
+        let reads = store.reader().connect()?;
+        let commit = reads.commit(&head)?.ok_or("missing commit")?;
+        assert_eq!(
+            reads.changed_owners(&commit)?.len(),
+            expected,
+            "limit {count}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResult {
     let repository = tempfile::tempdir()?;
@@ -291,6 +323,94 @@ async fn sync_analyzes_every_selected_revision_across_live_worktrees() -> TestRe
                 .commit_id()
         )
     );
+    Ok(())
+}
+
+#[test]
+fn startup_memory_for_offline_sync_comes_from_the_main_worktree() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (directory, root) = linked_worktree_fixture(&["linked"])?;
+    let linked = directory.path().canonicalize()?.join("linked");
+    fs::write(
+        root.join("rift.toml"),
+        "[server.limits]\nmemory = '512mb'\n",
+    )?;
+    let configuration = ConfigurationState::accept(&root);
+    let revision = history::store_revision(&configuration);
+    let location = StoreLocation::repository(&root.join(".git"), &revision);
+    let run = super::SyncRun::over(vec![linked.clone(), root.clone()]);
+    let selection = (SyncMode::Initial, None);
+    let checkout = BuildCheckout::Unversioned;
+    let first = runtime.block_on(super::sync_in(&run, &linked, checkout, selection, &|_| {}))?;
+    assert_eq!(first.revisions_written, 4);
+    assert_eq!(held(&location)?.len(), 4);
+    fs::write(root.join("rift.toml"), "[server.limits]\nmemory = '1gb'\n")?;
+    let second = runtime.block_on(super::sync_in(&run, &root, checkout, selection, &|_| {}))?;
+    assert_eq!(second.revisions_written, 0);
+    Ok(())
+}
+
+#[test]
+fn startup_memory_selects_the_served_prune_store_after_an_edit() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    fixture(&root)?;
+    let configuration = ConfigurationState::accept(&root);
+    let location =
+        StoreLocation::repository(&root.join(".git"), &history::store_revision(&configuration));
+    let workspace = std::sync::Arc::new(crate::storage::WorkspaceIdentity::open(&root)?);
+    history::sync(
+        &workspace,
+        &configuration,
+        (SyncMode::Initial, None),
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
+    assert_eq!(held(&location)?.len(), 4);
+    let lanes = crate::blocking::WorkerLanes::isolated(1);
+    fs::write(
+        root.join("rift.toml"),
+        "[server.limits]\nmemory = '512mb'\n[providers.history]\nmax_revisions = 1\n",
+    )?;
+    let (result, _) = runtime.block_on(super::prune_served(
+        &lanes.read,
+        workspace,
+        tokio_util::sync::CancellationToken::new(),
+        crate::index_prune::PruneJob::for_test(),
+    ))?;
+    assert_eq!(result.revisions, 3);
+    assert_eq!(held(&location)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn startup_memory_groups_the_widest_prune_window() -> TestResult {
+    let (directory, root) = linked_worktree_fixture(&["linked"])?;
+    let linked = directory.path().canonicalize()?.join("linked");
+    for (tree, window) in [(&root, 1), (&linked, 4)] {
+        fs::write(
+            tree.join("rift.toml"),
+            format!(
+                "[server.limits]\nmemory = '512mb'\n[providers.history]\nstrategy = 'everything'\nmax_revisions = {window}\n"
+            ),
+        )?;
+    }
+    let configuration = ConfigurationState::accept(&linked);
+    let location =
+        StoreLocation::repository(&root.join(".git"), &history::store_revision(&configuration));
+    history::sync(
+        &crate::storage::WorkspaceIdentity::open(&linked)?,
+        &configuration,
+        (SyncMode::Initial, None),
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
+    assert_eq!(held(&location)?.len(), 4);
+    assert_eq!(prune(&root, &|_, _| {})?.revisions, 0);
+    assert_eq!(held(&location)?.len(), 4);
     Ok(())
 }
 
@@ -753,6 +873,7 @@ fn a_waiting_prune_cannot_trim_a_changed_window() -> TestResult {
     let before = held(&shared)?;
     let result = super::PruneRun::default().prune_with(
         &root,
+        None,
         &|_, _| {},
         &|_, _| {},
         &tokio_util::sync::CancellationToken::new(),
@@ -787,6 +908,7 @@ fn prune_revalidation_does_not_wait_for_a_configuration_pipe() -> TestResult {
     let before = held(&shared)?;
     let result = super::PruneRun::default().prune_with(
         &root,
+        None,
         &|_, _| {},
         &|_, _| {},
         &tokio_util::sync::CancellationToken::new(),
@@ -1476,7 +1598,64 @@ fn worktree_states_read_back_each_state_newest_first_after_the_main_worktree() -
 }
 
 #[test]
-fn worktree_state_is_read_from_a_linked_worktree_and_a_removed_one_leaves_the_list() -> TestResult {
+fn prune_worktree_records_keeps_an_offline_worktree() -> TestResult {
+    use super::WorktreeState;
+    let (directory, root) = linked_worktree_fixture(&["agent-a"])?;
+    let linked = directory.path().join("agent-a");
+    let offline = directory.path().join("offline");
+    let entry = super::worktree_states(&root)?.remove(1);
+    super::set_worktree_state(
+        &root,
+        (Some("agent-a"), entry.created),
+        WorktreeState::Queued,
+    )?;
+
+    fs::rename(&linked, &offline)?;
+    assert_eq!(super::worktree_states(&root)?.len(), 1);
+    let deleted = super::prune_removed_worktrees(&root)?;
+    fs::rename(&offline, &linked)?;
+
+    assert_eq!(deleted, 0);
+    assert_eq!(
+        super::worktree_states(&root)?[1].state,
+        WorktreeState::Queued
+    );
+    Ok(())
+}
+
+#[test]
+fn prune_worktree_records_keeps_a_worktree_added_after_listing() -> TestResult {
+    use super::WorktreeState;
+    let (directory, root) = linked_worktree_fixture(&[])?;
+    let linked = directory.path().join("agent-a");
+    let deleted = super::worktree_state::prune_worktree_records(&root, || {
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().expect("utf8"),
+            ],
+        );
+        let entry = super::worktree_states(&root)?.remove(1);
+        super::set_worktree_state(
+            &root,
+            (Some("agent-a"), entry.created),
+            WorktreeState::Queued,
+        )
+    })?;
+
+    assert_eq!(deleted, 0);
+    assert_eq!(
+        super::worktree_states(&root)?[1].state,
+        WorktreeState::Queued
+    );
+    Ok(())
+}
+
+#[test]
+fn prune_worktree_records_deletes_a_removed_worktree_record() -> TestResult {
     use super::{WorktreeRecord, WorktreeState};
     let (directory, root) = linked_worktree_fixture(&["agent-a"])?;
     let linked = directory.path().canonicalize()?.join("agent-a");
@@ -1498,11 +1677,12 @@ fn worktree_state_is_read_from_a_linked_worktree_and_a_removed_one_leaves_the_li
         &["worktree", "remove", linked.to_str().expect("utf8")],
     );
     assert_eq!(super::worktree_states(&root)?.len(), 1);
+    assert_eq!(super::prune_removed_worktrees(&root)?, 1);
     Ok(())
 }
 
 #[test]
-fn worktree_recreated_under_the_same_name_does_not_inherit_the_old_record() -> TestResult {
+fn prune_worktree_records_does_not_pass_state_to_a_recreated_worktree() -> TestResult {
     use super::{WorktreeRecord, WorktreeState};
     let (directory, root) = linked_worktree_fixture(&["agent-a"])?;
     let linked = directory.path().canonicalize()?.join("agent-a");
@@ -1536,6 +1716,8 @@ fn worktree_recreated_under_the_same_name_does_not_inherit_the_old_record() -> T
     assert_ne!(new.created, old.created);
     assert_eq!(new.state, WorktreeState::NotIndexed);
     assert_eq!(Some(new.activity), new.created);
+    assert_eq!(super::prune_removed_worktrees(&root)?, 1);
+    assert_eq!(super::worktree_states(&root)?[1], new);
     Ok(())
 }
 

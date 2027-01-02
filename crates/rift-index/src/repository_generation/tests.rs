@@ -41,6 +41,7 @@ fn put_key<'a>(path: &'a ProjectPath, text: &'a str, key: FileKey) -> Generation
             source: text,
             source_key: key,
             executable: false,
+            angular: false,
             lexical: Some(LexicalRows::Encoded(b"[]")),
             lexical_context: Some("[true,false,false,null]".to_owned()),
             semantic: Some((context(), b"shared semantic facts")),
@@ -1307,6 +1308,40 @@ fn rows(db: &Connection, table: &str) -> Result<i64, rusqlite::Error> {
 }
 
 #[test]
+fn file_contents_and_saved_syntax_share_pages_after_rebuild() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().canonicalize()?.join("index.db");
+    let mut db = Connection::open(&path)?;
+    db.execute_batch(
+        "PRAGMA page_size=4096;
+        CREATE TABLE repo_payloads(
+        source_key TEXT PRIMARY KEY, bytes BLOB NOT NULL
+    ) WITHOUT ROWID;
+        CREATE TABLE source_syntax (inputs BLOB PRIMARY KEY, analyzer TEXT NOT NULL, facts_zstd BLOB NOT NULL) WITHOUT ROWID;
+        CREATE INDEX source_syntax_analyzer ON source_syntax(analyzer);",
+    )?;
+    crate::repository_content::RepositoryContent::open(path.clone())?;
+
+    // Two 1536-byte values fit on a page. Leave room for the indexes on the keys.
+    for insert in [
+        "INSERT INTO repo_payloads VALUES(?1, zeroblob(1536))",
+        "INSERT INTO source_syntax VALUES(CAST(?1 AS BLOB), 'current', zeroblob(1536))",
+    ] {
+        let before = pages(&path)?;
+        let tx = db.transaction()?;
+        for key in 0..64 {
+            tx.execute(insert, [key])?;
+        }
+        tx.commit()?;
+        let added = pages(&path)? - before;
+        assert!(added < 48, "{insert} used {added} pages for 64 rows");
+        assert!(db.execute(insert, [0]).is_err());
+        assert!(db.execute(insert, [None::<i32>]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_new_analyzer_revision_retires_earlier_scopes_and_reuses_their_pages() -> TestResult {
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
@@ -1791,6 +1826,7 @@ fn semantic_lookup_shares_committed_candidates_only_within_the_same_project_and_
             source: "source",
             source_key: file_key.clone(),
             executable: false,
+            angular: false,
             lexical: None,
             lexical_context: None,
             semantic: Some((context(), bytes)),
@@ -1921,6 +1957,7 @@ fn matching_checkout_inherits_staged_rows_and_tombstones_and_reports_a_compacted
             source: "text",
             source_key: fixture_file_key_1.clone(),
             executable: true,
+            angular: false,
             lexical: Some(LexicalRows::Encoded(b"[]")),
             lexical_context: None,
             semantic: None,
@@ -2296,6 +2333,16 @@ impl super::WorkCapacity for CountedTurns {
     }
 }
 
+impl crate::WorkspaceWorkers for rayon::ThreadPool {
+    fn pool(&self) -> &rayon::ThreadPool {
+        self
+    }
+
+    fn submit(&self, build: Box<dyn FnOnce() + Send>) {
+        self.spawn(build);
+    }
+}
+
 fn index_with_pressure(
     root: &Path,
     pressure: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -2439,6 +2486,7 @@ mod overlap {
         fn pending(
             &self,
             revision: &crate::WorkspaceRevision,
+            _commit: Option<&str>,
         ) -> Option<(Arc<crate::WorkspaceIndex>, BTreeSet<ProjectPath>)> {
             (self.projected.load(Ordering::Acquire) && revision != self.edit.revision())
                 .then(|| (Arc::clone(&self.edit), BTreeSet::from([self.path.clone()])))
@@ -2528,13 +2576,16 @@ fn the_joined_write_releases_a_replaced_file_before_deriving_it_again() -> TestR
     struct Edit {
         index: Arc<crate::WorkspaceIndex>,
         path: ProjectPath,
+        commit: String,
         turns: Arc<CountedTurns>,
     }
     impl super::PublicationEdits for Edit {
         fn pending(
             &self,
             revision: &crate::WorkspaceRevision,
+            commit: Option<&str>,
         ) -> Option<(Arc<crate::WorkspaceIndex>, BTreeSet<ProjectPath>)> {
+            assert_eq!(commit, Some(self.commit.as_str()));
             if revision == self.index.revision() {
                 return None;
             }
@@ -2558,7 +2609,15 @@ fn the_joined_write_releases_a_replaced_file_before_deriving_it_again() -> TestR
     let first = index_with_pressure(root, &pressure)?;
     let replacement = "fn replacement() {}";
     std::fs::write(root.join("b.rs"), replacement)?;
+    // Import first so the save arrives between the two data writes.
+    // A cold import would offer it a turn before either file was written.
+    let store = view(root, "replace")?;
+    let visibility = SourceVisibility::default();
+    let seeded = first
+        .seed_repository_generations(&visibility, 1, &store, &|| false)?
+        .ok_or("seeded commit")?;
     let edit = Edit {
+        commit: seeded.commit.ok_or("commit id")?,
         index: Arc::new(index_with_pressure(root, &pressure)?),
         path: ProjectPath::new("b.rs")?,
         turns: Arc::new(CountedTurns::default()),
@@ -2585,13 +2644,12 @@ fn the_joined_write_releases_a_replaced_file_before_deriving_it_again() -> TestR
         ),
         true,
         None,
-        (&SourceVisibility::default(), 1),
+        (&visibility, 1),
         (&Arc::default(), &|| false),
     )?;
     assert_eq!(written.as_ref(), Some(edit.index.revision()));
     assert_eq!(RETAINED_BEFORE_EDIT.get(), Some(0));
     assert_eq!(edit.turns.projections.load(Ordering::SeqCst), 3);
-    let store = view(root, "replace")?;
     let head = store.head()?.ok_or("head")?;
     assert_eq!(
         store
@@ -2808,6 +2866,179 @@ fn a_staged_publication_answers_as_one_transaction_does() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn only_the_writer_and_the_exact_edit_can_read_an_unfinished_checkout() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let writer = view(tmp.path(), "p")?;
+    let reader = view(tmp.path(), "p")?;
+    let (a, b) = (ProjectPath::new("a")?, ProjectPath::new("b")?);
+    let wait = super::BusyWait::new(&|| false);
+    let stage = writer
+        .stage((None, None), ("edit", None), 2, &wait)?
+        .ok_or("stage")?;
+    let saved = crate::test_capture("saved");
+    assert!(stage.write(&[put_key(&a, "saved", saved.clone())], &wait)?);
+    assert!(stage.expose_edit(&wait)?);
+
+    // Hand the id to an ordinary reader between the two file transactions.
+    let id = reader.read("find the stage", |db| {
+        db.query_row("SELECT generation FROM repo_stages", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    })?;
+    let edit = reader.pin_edit("edit")?.ok_or("exposed edit")?;
+    assert_eq!(edit.generation(), id);
+    assert!(reader.file(id, &a).is_err());
+    assert!(reader.inventory(id, 2).is_err());
+    assert!(edit.second()?.is_none());
+    assert!(reader.generation_size(id).is_err());
+    assert!(reader.served_keys(id).is_err());
+    assert!(reader.history_gaps(id, &["a".to_owned()]).is_err());
+    assert!(reader.semantic_candidate(&a, &saved, context())?.is_none());
+    assert_eq!(
+        reader.publish(None, Some(id), "child", None, &[])?,
+        PublishResult::Conflict
+    );
+    assert!(
+        reader
+            .stage((None, Some(id)), ("child", None), 1, &wait)?
+            .is_none()
+    );
+    assert!(reader.publish_commit("child", Some(id), &[]).is_err());
+
+    assert!(stage.write(&[put(&b, "rest")], &wait)?);
+    let head = published(stage.publish(&wait, crate::repository_lexical::mark_ready)?);
+    assert_eq!(head.id, id);
+    assert_eq!(reader.inventory(id, 2)?.len(), 2);
+    assert_eq!(reader.file(id, &a)?.ok_or("saved file")?.source, "saved");
+    assert!(reader.semantic_candidate(&a, &saved, context())?.is_some());
+    reader.publish_commit("child", Some(id), &[])?;
+    Ok(())
+}
+
+#[test]
+fn a_second_snapshot_of_an_edit_cannot_open_its_replacement() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    std::fs::write(tmp.path().join("edited.rs"), "pub fn first() {}")?;
+    commit_all(tmp.path(), "first");
+    let index = crate::WorkspaceIndex::build(
+        tmp.path(),
+        crate::WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+    )?;
+    let view = view(tmp.path(), "p")?;
+    let path = ProjectPath::new("edited.rs")?;
+    let wait = super::BusyWait::new(&|| false);
+    let mut stage = view
+        .stage((None, None), ("start", None), 1, &wait)?
+        .ok_or("stage")?;
+    let first = index.revision();
+    assert!(stage.replace(&[put(&path, "first")], first, &wait)?);
+    assert!(stage.expose_edit(&wait)?);
+    let pin = view.pin_edit(&first.to_string())?.ok_or("first edit")?;
+
+    let next = first.successor();
+    assert!(stage.replace(&[put(&path, "second")], &next, &wait)?);
+    assert!(stage.expose_edit(&wait)?);
+    let head = published(stage.publish(&wait, crate::repository_lexical::mark_ready)?);
+    assert_eq!(pin.generation(), head.id);
+    assert_eq!(
+        view.file(head.id, &path)?.ok_or("published")?.source,
+        "second"
+    );
+    assert!(pin.second()?.is_none());
+    let published = view.pin_revision(&next.to_string())?.ok_or("second edit")?;
+    assert_eq!(
+        published.second()?.ok_or("second snapshot")?.generation(),
+        head.id
+    );
+    Ok(())
+}
+
+#[test]
+fn a_save_runs_between_batches_of_an_abandoned_import() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    std::fs::write(tmp.path().join("saved.rs"), "pub fn saved() {}")?;
+    commit_all(tmp.path(), "current");
+    let visibility = SourceVisibility::default();
+    let index = crate::WorkspaceIndex::build(
+        tmp.path(),
+        crate::WorkspaceIndexLimits::default(),
+        &visibility,
+        &TextFileInclusion::default(),
+    )?;
+    let view = view(tmp.path(), "p")?;
+    let wait = super::BusyWait::new(&|| false);
+    let total = 300_i64;
+    let paths = (0..total)
+        .map(|n| ProjectPath::new(format!("file{n}.rs")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = crate::test_capture("shared");
+    let files = paths
+        .iter()
+        .map(|path| GenerationChange {
+            path,
+            file: Some(GenerationFile::source("shared", key.clone(), false)),
+        })
+        .collect::<Vec<_>>();
+    let mut import = super::CommitWindow::new(&view);
+    let templates = super::CommitTemplates::default();
+    let size = (files.len(), files.len() * "shared".len());
+    let root = import.prepare("root", None, &files, &templates, size, &wait)?;
+    let child = import.prepare("child", Some(root.id), &[], &templates, size, &wait)?;
+    drop(import);
+
+    let mut checkout = view
+        .stage((None, None), ("start", None), 1, &wait)?
+        .ok_or("stage")?;
+    let db = Connection::open(&view.store.path)?;
+    assert_eq!(
+        rows(&db, "repo_stages")?,
+        3,
+        "opening a checkout must not reap the import"
+    );
+    let saved = ProjectPath::new("saved.rs")?;
+    let mut visible = false;
+    super::complete(
+        index.seed_in_turns(&visibility, 1, &view, || false, &mut || {
+            let (remaining, child_held) = view.read("check cleanup progress", |db| {
+                db.query_row(
+                    "SELECT count(*),EXISTS(SELECT 1 FROM repo_stages WHERE generation=?2)
+                     FROM repo_paths WHERE generation=?1",
+                    [root.id, child.id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+                )
+            })?;
+            // Queue the save only after cleanup has started, while the root still has files.
+            if !visible && remaining > 0 && remaining < total {
+                assert!(!child_held);
+                assert!(checkout.replace(
+                    &[put_key(&saved, "shared", key.clone())],
+                    index.revision(),
+                    &wait
+                )?);
+                assert!(checkout.expose_edit(&wait)?);
+                assert!(view.pin_edit(&index.tree_revision())?.is_some());
+                visible = true;
+                return Ok(true);
+            }
+            Ok(false)
+        }),
+    )?;
+    assert!(visible);
+    assert_eq!(rows(&db, "repo_stages")?, 1);
+    let head = published(checkout.publish(&wait, crate::repository_lexical::mark_ready)?);
+    assert_eq!(
+        view.file(head.id, &saved)?.ok_or("saved file")?.source,
+        "shared"
+    );
+    Ok(())
+}
+
 /// Compaction between two transactions of a staged generation keeps its rows and its base;
 /// a generation its writer left is deleted.
 #[test]
@@ -3006,7 +3237,7 @@ fn a_full_rewrite_leaves_out_the_paths_a_later_commit_wrote() -> TestResult {
 /// Two staged generations fill at once, over the rows a third writer left behind. The next
 /// stage deletes the abandoned rows, full-text rows included, and both others publish.
 #[test]
-fn a_stage_deletes_abandoned_rows_and_leaves_a_running_stage() -> TestResult {
+fn cleanup_deletes_abandoned_rows_and_leaves_a_running_stage() -> TestResult {
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let (left, running, next) = (
@@ -3017,9 +3248,12 @@ fn a_stage_deletes_abandoned_rows_and_leaves_a_running_stage() -> TestResult {
     let (a, b) = (ProjectPath::new("a")?, ProjectPath::new("b")?);
     let (first, second) = (lexical_payload(&a, 2)?, lexical_payload(&b, 3)?);
     let wait = super::BusyWait::new(&|| false);
-    let start = |view: &RepositoryView| {
-        view.stage((None, None), ("tree", None), 2, &wait)
-            .map(|stage| stage.expect("the checkout has no head yet"))
+    let start = |view: &RepositoryView| -> Result<_, rift_error::RiftError> {
+        let stage = view
+            .stage((None, None), ("tree", None), 2, &wait)?
+            .expect("the checkout has no head yet");
+        super::complete(view.reap_abandoned(|| false, &mut || Ok(false)))?;
+        Ok(stage)
     };
     let abandoned = start(&left)?;
     assert!(abandoned.write(&[change(&a, "a0", &first)], &wait)?);
@@ -3305,6 +3539,34 @@ fn a_cancelled_checkout_cannot_publish_on_its_last_retry() -> TestResult {
         rift_error::errors::index::workspace_cancelled::SLUG
     );
     assert!(writer.is_autocommit());
+    assert!(store.head()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn cancellation_inside_the_writer_rolls_back_publication() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let store = view(tmp.path(), "p")?;
+    let stopped = std::cell::Cell::new(false);
+    let cancel = |_: &rusqlite::Transaction<'_>, _| {
+        stopped.set(true);
+        Ok(())
+    };
+    let error = store
+        .publish_with_wait(
+            (None, None),
+            "tree",
+            None,
+            &[],
+            &super::BusyWait::new(&|| stopped.get()),
+            cancel,
+        )
+        .expect_err("the writer was cancelled before commit");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::index::workspace_cancelled::SLUG
+    );
     assert!(store.head()?.is_none());
     Ok(())
 }

@@ -246,6 +246,7 @@ fn context_facts(
         limits,
         rift_syntax::SyntaxFactsParts {
             origin: facts.origin(),
+            places: facts.places().clone(),
             language: facts.language().clone(),
             symbols,
             left_out_symbols: facts.left_out_symbols().to_vec(),
@@ -3053,6 +3054,20 @@ fn external_alias_analysis(
     manifest: &str,
     include_target: bool,
 ) -> crate::PackageAnalysis {
+    external_crate_analysis(
+        target,
+        selected,
+        manifest,
+        include_target.then_some("serde_core"),
+    )
+}
+
+fn external_crate_analysis(
+    target: &rift_protocol::index::PackagePublication,
+    selected: &[(&str, &str)],
+    manifest: &str,
+    binding: Option<&str>,
+) -> crate::PackageAnalysis {
     let package = PackageIdentity {
         manager: "cargo".to_owned(),
         registry: "crates.io".to_owned(),
@@ -3126,12 +3141,8 @@ fn external_alias_analysis(
                 .expect("original target source")
         })
         .collect::<Vec<_>>();
-    let dependencies = [crate::PackageDependency::new(
-        "serde_core",
-        metadata,
-        target,
-        &target_sources,
-    )];
+    let dependency =
+        binding.map(|name| crate::PackageDependency::new(name, metadata, target, &target_sources));
     let input = ExactPackageInput::new(
         &owner,
         &language,
@@ -3144,13 +3155,9 @@ fn external_alias_analysis(
     .expect("source manifest")
     .with_library(&owner, metadata, root)
     .expect("source library");
-    let input = if include_target {
-        input
-            .with_dependencies(&dependencies)
-            .expect("admitted dependency")
-    } else {
-        input
-    };
+    let input = input
+        .with_dependencies(dependency.as_slice())
+        .expect("admitted dependencies");
     crate::PackageAnalyzer::analyze(input, 1).expect("checked external binding")
 }
 
@@ -3418,6 +3425,61 @@ fn public_reexports_remain_when_an_external_crate_is_declared() {
             .ends_with("/serde_core#Round")
             && edge.to.as_str().ends_with("/serde_core/shapes#Circle"))
     );
+}
+
+#[test]
+fn dependency_library_names_and_explicit_renames_choose_the_same_export() {
+    use rift_protocol::read::{EdgeDerivation, EdgeKind};
+
+    let target = local_alias_analysis(
+        &[("src/lib.rs", "pub fn run() {}")],
+        "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\nname='engine'\npath='src/lib.rs'\n",
+    );
+    for (key, selector, binding) in [
+        ("serde_core", "'=1.0.228'", "engine"),
+        (
+            "my-api",
+            "{package='serde_core',version='=1.0.228'}",
+            "my_api",
+        ),
+    ] {
+        let manifest = format!(
+            "[package]\nname='serde'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n[dependencies]\n{key}={selector}\n"
+        );
+        let text = format!(
+            "pub use {binding}::run as exported; pub fn consumer() {{ {binding}::run(); }}"
+        );
+        let analysis = external_crate_analysis(
+            target.publication(),
+            &[("src/lib.rs", &text)],
+            &manifest,
+            Some(key),
+        );
+        let edges = &analysis.publication().edges;
+        let run = "rift://symbol/rust/engine#run";
+        let call = edges
+            .iter()
+            .find(|edge| {
+                edge.kinds.contains(&EdgeKind::Calls)
+                    && edge.from.as_str() == "rift://symbol/rust/serde#consumer"
+            })
+            .expect("dependency call");
+        assert_eq!(call.to.as_str(), run);
+        assert_eq!(call.derivation, EdgeDerivation::Resolution);
+        assert!(call.target_source.is_some());
+        assert_eq!(
+            call.target_revision.as_ref(),
+            Some(&target.publication().revision)
+        );
+        assert!(
+            edges.iter().any(|edge| {
+                edge.kinds.contains(&EdgeKind::Aliases)
+                    && edge.from.as_str() == "rift://symbol/rust/serde#exported"
+                    && edge.to.as_str() == run
+            }),
+            "{binding} re-export"
+        );
+    }
 }
 
 /// A package's calls, heritage, and type uses into a dependency and the standard library
@@ -5068,21 +5130,48 @@ fn non_library_targets_remain_exempt_when_the_library_walk_is_not_closed() {
         ("build_helper.rs", "pub fn generate() {}"),
         ("fixtures/orphan.rs", "pub struct Orphan;"),
     ]);
+    // Each discovered target has its own module tree even though the
+    // library includes an unknown item. Only the build script stays outside.
     assert_eq!(
-        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
-        [
-            "benches/helper.rs",
-            "benches/measure.rs",
-            "build.rs",
-            "build_helper.rs",
-            "examples/helper.rs",
-            "examples/show.rs",
-            "src/cli.rs",
-            "src/main.rs",
-            "tests/check.rs",
-            "tests/helper.rs",
-        ]
+        prepared
+            .outside_modules
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["build.rs", "build_helper.rs"]
     );
+    for (root, name, child) in [
+        ("benches/measure.rs", "measure", "benches/helper.rs"),
+        ("examples/show.rs", "show", "examples/helper.rs"),
+        ("src/main.rs", "crate_root", "src/cli.rs"),
+        ("tests/check.rs", "check", "tests/helper.rs"),
+    ] {
+        assert_eq!(
+            prepared.rust_package_roots[root].as_str(),
+            format!("rift://symbol/rust/{name}")
+        );
+        let module = if child == "src/cli.rs" {
+            "cli"
+        } else {
+            "helper"
+        };
+        let placements = prepared.rust_modules.get(child).into_iter().chain(
+            prepared
+                .shared_rust_modules
+                .get(child)
+                .into_iter()
+                .flatten()
+                .map(super::SharedRustModule::module),
+        );
+        let expected = format!("rift://symbol/rust/{name}/{module}");
+        assert_eq!(
+            placements
+                .filter(|address| address.as_str() == expected)
+                .count(),
+            1,
+            "{child}"
+        );
+    }
 }
 
 #[test]
@@ -5522,6 +5611,7 @@ fn export_at(identity: &str) -> super::super::ExportBinding {
         identity: identity.clone(),
         target: identity,
         target_path: "src/lib.rs".to_owned(),
+        target_ordinal: 0,
         target_qualified_name: "Item".to_owned(),
         name: "Item".to_owned(),
         qualified_name: "Item".to_owned(),
@@ -5999,6 +6089,24 @@ fn assert_task_owner(cases: &[(Vec<(&str, &str)>, &str)]) {
 
 #[test]
 fn implementations_refuse_competing_names_and_blocks() {
+    // An explicit import in an initializer selects its own Task before the file import.
+    for user in [
+        "use crate::Task; const _: () = { use crate::other::Task; impl Task { fn a(&self) {} } };",
+        "use crate::Task; static VALUE: u8 = { use crate::other::Task; impl Task { fn a(&self) {} } 1 };",
+        "use crate::Task; enum Kind { One = { use crate::other::Task; impl Task { fn a(&self) {} } 1 } }",
+    ] {
+        let found = placed(&[("src/lib.rs", TWO_TASKS), ("src/user.rs", user)]);
+        let moved = found
+            .iter()
+            .filter(|((path, _), owner)| path == "src/user.rs" && !owner.starts_with("user/"))
+            .map(|(_, owner)| owner.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            moved,
+            ["other/Task", "other/Task/a", "other/Task/a/self#parameter0"],
+            "{user}: {found:?}"
+        );
+    }
     for (library, user) in [
         // Beside a declaration with an unknown condition the import can be the type.
         (
@@ -6039,19 +6147,7 @@ fn implementations_refuse_competing_names_and_blocks() {
         // A block reads its own names, whatever the file imports.
         (
             TWO_TASKS,
-            "use crate::Task; const _: () = { use crate::other::Task; impl Task { fn a(&self) {} } };",
-        ),
-        (
-            TWO_TASKS,
             "use crate::Task; const _: () = { use crate::other::*; impl Task { fn a(&self) {} } };",
-        ),
-        (
-            TWO_TASKS,
-            "use crate::Task; static VALUE: u8 = { use crate::other::Task; impl Task { fn a(&self) {} } 1 };",
-        ),
-        (
-            TWO_TASKS,
-            "use crate::Task; enum Kind { One = { use crate::other::Task; impl Task { fn a(&self) {} } 1 } }",
         ),
         (
             TWO_TASKS,
@@ -7510,7 +7606,7 @@ fn export_pairs(prepared: &super::super::PreparedModule) -> Vec<(&str, &str)> {
 const PACKAGE_ROOT: &str = "rift://symbol/rust/crate_root";
 
 #[test]
-fn a_module_two_integration_tests_declare_stays_outside_every_namespace_once() {
+fn a_module_two_integration_tests_declare_has_both_package_paths() {
     let prepared = prepared_package(&[
         ("src/lib.rs", "pub fn library() {}"),
         (
@@ -7523,10 +7619,22 @@ fn a_module_two_integration_tests_declare_stays_outside_every_namespace_once() {
         ),
         ("tests/common/mod.rs", "pub fn helper() {}"),
     ]);
-    for path in ["tests/first.rs", "tests/second.rs", "tests/common/mod.rs"] {
-        assert!(prepared.outside_modules.contains(path), "{path}");
-    }
-    assert!(!prepared.outside_modules.contains("src/lib.rs"));
+    // Cargo compiles the helper once in each test crate.
+    assert!(prepared.outside_modules.is_empty());
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/lib.rs", "library", "crate_root#library"),
+            ("tests/first.rs", "first", "first#first"),
+            ("tests/second.rs", "second", "second#second"),
+        ],
+    );
+    assert_projected(
+        &prepared,
+        "tests/common/mod.rs",
+        "helper",
+        &["first/common#helper", "second/common#helper"],
+    );
 }
 
 #[test]
@@ -7549,6 +7657,77 @@ fn a_file_module_inside_nested_inline_modules_keeps_every_enclosing_name() {
         identity.qualified_path(),
         ["crate_root", "outer", "inner", "leaf", "reached"]
     );
+}
+
+#[test]
+fn inactive_declarations_leave_each_reexported_name_available() {
+    let mut exports = library_exports(
+        r"
+        mod source {
+            pub struct Task { #[cfg(any())] platform: usize }
+            pub fn start() { #[cfg(any())] let unused = 0; }
+            pub const LIMIT: usize = 1;
+            pub static COUNT: usize = 2;
+            pub fn notify() {}
+        }
+        #[cfg(any())] pub struct Task;
+        pub use crate::source::Task;
+        pub mod outer {
+            pub mod inner {
+                #[cfg(any())] pub fn start() {}
+                #[cfg(any())] pub const LIMIT: usize = 0;
+                #[cfg(any())] pub static COUNT: usize = 0;
+                #[cfg(any())] macro_rules! notify { () => {} }
+                pub use crate::source::{start, LIMIT, COUNT, notify};
+            }
+        }
+        ",
+    );
+    exports.sort();
+    let expected = [
+        ("app#Task", "Task"),
+        ("app/outer/inner#COUNT", "COUNT"),
+        ("app/outer/inner#LIMIT", "LIMIT"),
+        ("app/outer/inner#notify", "notify"),
+        ("app/outer/inner#start", "start"),
+    ]
+    .map(|(alias, name)| (alias.to_owned(), format!("app/source#{name}")));
+    assert_eq!(exports, expected);
+}
+
+#[test]
+fn inactive_named_imports_do_not_reserve_glob_members() {
+    for visibility in ["", "pub "] {
+        let exports = library_exports(&format!(
+            "mod selected {{ pub struct Task; }}
+             mod other {{ pub struct Task; }}
+             pub mod outer {{ pub mod inner {{
+                 #[cfg(any())] {visibility}use crate::other::Task;
+                 pub use crate::selected::*;
+             }} }}"
+        ));
+        assert_eq!(
+            exports,
+            [(
+                "app/outer/inner#Task".to_owned(),
+                "app/selected#Task".to_owned()
+            )],
+            "visibility {visibility:?}"
+        );
+    }
+}
+
+#[test]
+fn an_active_or_unknown_declaration_still_shadows_a_glob() {
+    for condition in ["", "#[cfg(unknown)]"] {
+        let exports = library_exports(&format!(
+            "mod other {{ pub fn start() {{}} }}
+             #[cfg(any())] pub fn start() {{}}
+             {condition} pub fn start() {{ #[cfg(any())] let unused = 0; }}
+             pub use crate::other::*;"
+        ));
+        assert!(exports.is_empty(), "{condition}: {exports:?}");
+    }
 }
 
 #[test]
@@ -7916,4 +8095,597 @@ fn a_child_module_must_be_enabled_in_the_same_build_as_its_parent() {
     let admitted = super::module_admission(&declaring, &std::collections::BTreeSet::new(), 2);
     assert_eq!(admitted["parent"], tests);
     assert_eq!(admitted["child"], Admission::both(Some(false)));
+}
+
+#[test]
+fn unnamed_modules_cannot_place_children_in_the_parent_directory() {
+    for source in [
+        "mod { mod child; } pub fn kept() {}",
+        r#"#[path "a.rs"] mod child; pub fn kept() {}"#,
+        "mod /* note */ { pub fn lost() {} mod child; } pub fn kept() {}",
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[("src/lib.rs", source), ("src/child.rs", "pub fn lost() {}")],
+            None,
+            false,
+        );
+        assert!(found["src/lib.rs"].contains_key("kept"));
+        assert!(!found.contains_key("src/child.rs"));
+    }
+}
+
+#[test]
+fn shared_module_paths_follow_the_features_of_each_compiling_package() {
+    const COMMON: &str = r#"#[cfg_attr(feature="wide", path="wide.rs")]
+        #[cfg_attr(not(feature="wide"), path="narrow.rs")]
+        pub mod leaf;"#;
+    for (library, test, wide) in [
+        (
+            r#"#[path="right/src/shared.rs"] pub mod shared;"#,
+            "pub fn check() {}",
+            "outer/shared/leaf#Wide",
+        ),
+        (
+            "pub fn helper() {}",
+            r#"#[path="../right/src/shared.rs"] pub mod shared;"#,
+            "check/shared/leaf#Wide",
+        ),
+    ] {
+        let prepared = prepared_workspace(
+            &[
+                ("Cargo.toml", "[workspace]\nmembers=['left','left/right']\n"),
+                (
+                    "left/Cargo.toml",
+                    "[package]\nname='left'\nversion='0.1.0'\n[lib]\nname='outer'\npath='lib.rs'\n[features]\nwide=[]\ndefault=['wide']\n",
+                ),
+                (
+                    "left/right/Cargo.toml",
+                    "[package]\nname='right'\nversion='0.1.0'\n[features]\nwide=[]\n",
+                ),
+            ],
+            &[
+                ("left/lib.rs", library),
+                ("left/tests/check.rs", test),
+                ("left/right/src/lib.rs", "pub mod shared;"),
+                ("left/right/src/shared.rs", COMMON),
+                ("left/right/src/wide.rs", "pub struct Wide;"),
+                ("left/right/src/narrow.rs", "pub struct Narrow;"),
+            ],
+        );
+        assert_addresses(
+            &prepared,
+            &[
+                ("left/right/src/wide.rs", "Wide", wide),
+                (
+                    "left/right/src/narrow.rs",
+                    "Narrow",
+                    "right/shared/leaf#Narrow",
+                ),
+            ],
+        );
+        assert_projected(&prepared, "left/right/src/wide.rs", "Wide", &[]);
+        assert_projected(&prepared, "left/right/src/narrow.rs", "Narrow", &[]);
+    }
+}
+
+#[test]
+fn the_crate_root_distinguishes_a_test_and_library_named_check() {
+    let prepared = prepared_workspace(
+        &[
+            ("Cargo.toml", "[workspace]\nmembers=['a','a/b']\n"),
+            (
+                "a/Cargo.toml",
+                "[package]\nname='a'\nversion='0.1.0'\n[features]\nwide=[]\ndefault=['wide']\n",
+            ),
+            (
+                "a/b/Cargo.toml",
+                "[package]\nname='b'\nversion='0.1.0'\n[lib]\nname='check'\n[features]\nwide=[]\n",
+            ),
+        ],
+        &[
+            ("a/src/lib.rs", "pub fn a() {}"),
+            (
+                "a/tests/check.rs",
+                r#"#[path="../b/src/common.rs"] pub mod taken;"#,
+            ),
+            ("a/b/src/lib.rs", "pub mod common;"),
+            (
+                "a/b/src/common.rs",
+                r#"#[cfg_attr(feature="wide", path="wide.rs")]
+                #[cfg_attr(not(feature="wide"), path="narrow.rs")] pub mod leaf;"#,
+            ),
+            ("a/b/src/wide.rs", "pub struct Wide;"),
+            ("a/b/src/narrow.rs", "pub struct Narrow;"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("a/b/src/wide.rs", "Wide", "check/taken/leaf#Wide"),
+            ("a/b/src/narrow.rs", "Narrow", "check/common/leaf#Narrow"),
+        ],
+    );
+    assert_projected(&prepared, "a/b/src/wide.rs", "Wide", &[]);
+    assert_projected(&prepared, "a/b/src/narrow.rs", "Narrow", &[]);
+    assert_eq!(prepared.rust_packages["a/b/src/wide.rs"], "a");
+    assert_eq!(prepared.rust_packages["a/b/src/narrow.rs"], "a/b");
+}
+
+#[test]
+fn dependency_calls_reads_and_types_select_the_matching_declaration() {
+    use rift_protocol::read::{EdgeDerivation, EdgeKind};
+
+    let target = local_alias_analysis(
+        &[("src/lib.rs", "pub struct Make {} pub fn Make() {}")],
+        LOCAL_ALIAS_MANIFEST,
+    );
+    let manifest = "[package]\nname='serde'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n[dependencies]\nserde_core='=1.0.228'\n";
+    let source =
+        "pub fn run(_: serde_core::Make) { serde_core::Make(); let _ = serde_core::Make; }";
+    let analysis = external_alias_analysis(
+        target.publication(),
+        &[("src/lib.rs", source)],
+        manifest,
+        true,
+    );
+    for (kind, name) in [
+        (EdgeKind::Calls, "Make@value"),
+        (EdgeKind::Reads, "Make@value"),
+        (EdgeKind::HasType, "Make@type"),
+    ] {
+        let address = format!("rift://symbol/rust/serde_core#{name}");
+        let declaration = target
+            .publication()
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str() == address)
+            .expect("declaration in the selected namespace");
+        let edges = analysis
+            .publication()
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kinds.contains(&kind) && edge.to.as_str().contains("/serde_core#Make")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(edges.len(), 1, "{kind:?} {edges:?}");
+        let edge = edges[0];
+        assert_eq!(edge.to, declaration.symbol);
+        assert_eq!(edge.derivation, EdgeDerivation::Resolution);
+        assert_eq!(
+            edge.target_revision.as_ref(),
+            Some(&target.publication().revision)
+        );
+        let binding = edge.target_source.as_ref().expect("defining contribution");
+        assert_eq!(binding.unit, declaration.unit);
+        assert_eq!(binding.range, declaration.range);
+    }
+}
+
+#[test]
+fn dependency_value_reads_share_the_defining_binding_in_both_passes() {
+    use rift_protocol::read::{EdgeDerivation, EdgeKind};
+    let target = local_alias_analysis(
+        &[
+            ("src/lib.rs", "pub mod imp; pub use crate::imp::FLAG;"),
+            (
+                "src/imp.rs",
+                "pub const FLAG: u8 = 1; pub trait NotValue {}",
+            ),
+        ],
+        "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n",
+    );
+    let manifest = "[package]\nname='serde'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n[dependencies]\nserde_core='=1.0.228'\n";
+    let source = "fn take(_: u8) {} pub fn run() { let _ = serde_core::FLAG; take(serde_core::FLAG); let _ = serde_core::imp::FLAG; let _ = serde_core::MISSING; let _ = serde_core::imp::NotValue; }";
+    for admitted in [false, true, false] {
+        let analysis = external_alias_analysis(
+            target.publication(),
+            &[("src/lib.rs", source)],
+            manifest,
+            admitted,
+        );
+        let reads = analysis
+            .publication()
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kinds.contains(&EdgeKind::Reads) && edge.to.as_str().contains("/serde_core")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reads.len(), if admitted { 3 } else { 0 });
+        for edge in reads {
+            assert_eq!(edge.to.as_str(), "rift://symbol/rust/serde_core/imp#FLAG");
+            assert_eq!(edge.derivation, EdgeDerivation::Resolution);
+            assert!(edge.target_source.is_some());
+            assert_eq!(
+                edge.target_revision.as_ref(),
+                Some(&target.publication().revision)
+            );
+        }
+    }
+}
+
+#[test]
+fn macro_module_items_keep_attributes_and_inline_module_paths() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    for (invocation, path, expected) in [
+        (
+            "cfg_rt! { #[cfg(unix)] pub mod inner; }",
+            "src/inner.rs",
+            "crate_root/inner",
+        ),
+        (
+            "cfg_rt! { #[allow(dead_code)] pub mod inner; }",
+            "src/inner.rs",
+            "crate_root/inner",
+        ),
+        (
+            "pub mod outer { pub mod deeper { cfg_rt! { #[allow(dead_code)] pub mod inner; fn other() {} } } }",
+            "src/outer/deeper/inner.rs",
+            "crate_root/outer/deeper/inner",
+        ),
+        (
+            "pub mod outer { cfg_rt! { pub mod inner; } }",
+            "src/outer/inner.rs",
+            "crate_root/outer/inner",
+        ),
+    ] {
+        let root = format!("{definition}\n{invocation}");
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[("src/lib.rs", &root), (path, "pub struct Inner;")],
+            None,
+            false,
+        );
+        assert_eq!(
+            found[path]["Inner"].as_str(),
+            format!("rift://symbol/rust/{expected}#Inner"),
+            "{root}"
+        );
+    }
+}
+
+#[test]
+fn a_macro_module_keeps_its_file_beside_a_broken_function() {
+    for tail in [
+        "pub struct V; impl V { pub fn h() where (): Copy {} }",
+        "pub fn broken( {}",
+    ] {
+        let root = format!(
+            "macro_rules! items {{ ($($item:item)*) => {{ $( #[cfg(feature = \"rt\")] $item )* }} }}\nitems! {{ pub mod inner; }}\npub fn f() {{ inner::leaf(); }}\n{tail}"
+        );
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", &root),
+                ("src/inner.rs", "pub fn leaf() {} pub fn g() { leaf(); }"),
+            ],
+            None,
+            false,
+        );
+        for name in ["leaf", "g"] {
+            assert_eq!(
+                found["src/inner.rs"][name].as_str(),
+                format!("rift://symbol/rust/crate_root/inner#{name}")
+            );
+        }
+    }
+}
+
+#[test]
+fn initializer_blocks_separate_locals_but_keep_the_implemented_type() {
+    let source = "pub struct Outer; pub trait Tr { fn run(); } const _: () = { impl Tr for Outer { fn run() {} } struct Inner; impl Inner { fn f() {} } }; static S: () = { struct Inner; };";
+    let paths = placed(&[("src/lib.rs", source)]);
+    let locals = paths
+        .values()
+        .filter(|path| path.ends_with("/Inner"))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(locals.len(), 2, "{paths:?}");
+    assert!(paths.values().any(|path| path == "Outer/run"), "{paths:?}");
+    assert!(
+        paths.values().any(|path| path.ends_with("/Inner/f")),
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn nested_initializer_impl_uses_the_nearest_type_or_import() {
+    for (local, expected) in [
+        ("struct A;", "/A/run"),
+        ("use crate::Other as A;", "Other/run"),
+        ("", "A/run"),
+    ] {
+        let source = format!(
+            "pub struct A; pub struct Other; const _: () = {{ {local} {{ impl A {{ fn run(&self) {{}} }} }} }};"
+        );
+        let paths = placed(&[("src/lib.rs", &source)]);
+        let method = paths
+            .values()
+            .find(|path| path.ends_with("/run"))
+            .expect("method");
+        if local == "struct A;" {
+            assert!(
+                method.contains("@block") && method.ends_with(expected),
+                "{paths:?}"
+            );
+            assert_eq!(method.matches("@block").count(), 1);
+        } else {
+            assert_eq!(method, expected);
+        }
+    }
+}
+
+#[test]
+fn a_refused_glob_never_publishes_a_partial_set_of_names() {
+    let source = "pub mod base { pub struct A; pub struct B; }
+        pub mod one { pub use crate::base::*; }
+        pub mod two { pub use crate::base::*; }";
+    let resolve = || library_exports(source);
+    let enough = crate::ResolutionBudget::new(1 << 20, || false);
+    assert_eq!(enough.checked(resolve).expect("all exports").len(), 4);
+    let small = crate::ResolutionBudget::new(1, || false);
+    assert!(
+        small
+            .checked(resolve)
+            .expect("other declarations remain available")
+            .is_empty()
+    );
+    let source = format!("pub use crate::base::A as Kept; {source}");
+    let narrow = crate::ResolutionBudget::new(4096, || false);
+    let exports = narrow
+        .checked(|| library_exports(&source))
+        .expect("publish explicit exports");
+    assert!(exports.iter().any(|(name, _)| name.ends_with("#Kept")));
+    assert!(exports.len() < 5);
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let ended = crate::ResolutionBudget::new(1 << 20, move || {
+        checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 2
+    });
+    assert_eq!(
+        ended.checked(resolve).expect_err("cancellation").slug(),
+        rift_error::errors::index::workspace_cancelled()
+            .error()
+            .slug()
+    );
+}
+
+#[test]
+fn rust_export_private_glob_member_cannot_hide_a_visible_one() {
+    let source = "mod a { pub fn f() {} } mod b { fn f() { #[cfg(any())] let n = 0; } }";
+    for imports in ["pub use a::*; pub use b::*;", "pub use b::*; pub use a::*;"] {
+        assert_eq!(
+            library_exports(&format!("{source} {imports}")),
+            [("app#f".to_owned(), "app/a#f".to_owned())]
+        );
+        let both = source.replace("mod b { fn", "mod b { pub fn");
+        assert!(library_exports(&format!("{both} {imports}")).is_empty());
+    }
+}
+
+#[test]
+fn rust_export_inner_condition_controls_the_function() {
+    assert!(library_exports("mod b { pub fn f() { #![cfg(any())] } } pub use b::*;").is_empty());
+    assert_eq!(
+        library_exports(
+            "mod b { pub fn f() { #![cfg(all())] #[cfg(any())] let n = 0; } } pub use b::*;"
+        ),
+        [("app#f".to_owned(), "app/b#f".to_owned())]
+    );
+}
+
+#[test]
+fn rust_export_type_and_imported_value_keep_separate_addresses() {
+    for local in ["pub type f = u8;", "pub struct f {}"] {
+        for import in ["pub use a::f;", "pub use a::*;"] {
+            let source = format!(
+                "mod a {{ pub fn f() {{}} }} #[cfg(any())] pub fn f() {{}} {local} {import}"
+            );
+            assert_eq!(
+                library_exports(&source),
+                [("app#f@value".to_owned(), "app/a#f".to_owned())],
+                "{source}"
+            );
+        }
+    }
+    for constructor in ["pub struct f;", "pub struct f(u8);"] {
+        assert!(
+            library_exports(&format!(
+                "mod a {{ pub fn f() {{}} }} {constructor} pub use a::*;"
+            ))
+            .is_empty()
+        );
+    }
+}
+
+#[test]
+fn rust_export_points_at_the_active_declaration_of_a_repeated_name() {
+    let source = "mod a { #[cfg(any())] pub type f = u8; pub fn f() {} }
+                  #[cfg(any())] pub fn f() {} pub use a::f;";
+    for tail in ["", "pub use crate::f as again;"] {
+        let text = format!("{source} {tail}");
+        let analysis = local_alias_analysis(&[("src/lib.rs", &text)], LOCAL_ALIAS_MANIFEST);
+        let publication = analysis.publication();
+        publication.validate_facts().expect("checked alias");
+        let alias = if tail.is_empty() { "f" } else { "again" };
+        let from = format!("rift://symbol/rust/serde_core#{alias}");
+        let targets = publication
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kinds == [rift_protocol::read::EdgeKind::Aliases] && edge.from.as_str() == from
+            })
+            .map(|edge| edge.to.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(targets, ["rift://symbol/rust/serde_core/a#f@value"]);
+    }
+}
+
+#[test]
+fn rust_export_visits_only_the_conditions_around_each_import() {
+    use std::fmt::Write as _;
+    let visits = |count| {
+        let mut source = String::from("mod a { pub fn f() {} } pub use a::*;\n");
+        for index in 0..count {
+            writeln!(source, "#[cfg(any())] use a::f as f{index};").expect("write fixture");
+        }
+        super::configuration::CONDITION_VISITS.set(0);
+        assert_eq!(
+            library_exports(&source),
+            [("app#f".to_owned(), "app/a#f".to_owned())]
+        );
+        super::configuration::CONDITION_VISITS.get()
+    };
+    let small = visits(128);
+    let large = visits(256);
+    assert!(
+        small >= 128 && large >= 256 && large <= 2 * small,
+        "{small} then {large}"
+    );
+}
+
+#[test]
+fn rust_export_carries_each_namespace_through_a_second_use() {
+    let source = "mod a { pub fn f() {} }
+                  pub mod b {
+                      #[cfg(any())] pub fn f() {}
+                      pub type f = u8;
+                      pub use crate::a::f;
+                  }";
+    for second in ["pub use crate::b::f as g;", "pub use crate::b::*;"] {
+        let name = if second.ends_with("*;") { "f" } else { "g" };
+        for text in [format!("{source} {second}"), format!("{second} {source}")] {
+            let mut found = library_exports(&text);
+            found.sort();
+            assert_eq!(
+                found,
+                [
+                    (format!("app#{name}@type"), "app/b#f".to_owned()),
+                    (format!("app#{name}@value"), "app/a#f".to_owned()),
+                    ("app/b#f@value".to_owned(), "app/a#f".to_owned())
+                ],
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rust_export_distinct_globs_bind_independent_namespaces() {
+    let items = "mod a { pub fn f() {} } mod b { pub type f = u8; }
+                 #[cfg(any())] pub struct f;";
+    for imports in [
+        "pub use a::*; pub use b::*;",
+        "pub use b::*; pub use a::*;",
+        "pub use a::f; pub use b::f;",
+    ] {
+        let mut found = library_exports(&format!("{items} {imports}"));
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("app#f@type".to_owned(), "app/b#f".to_owned()),
+                ("app#f@value".to_owned(), "app/a#f".to_owned())
+            ],
+            "{imports}"
+        );
+    }
+}
+
+#[test]
+fn rust_export_a_macro_does_not_shadow_an_imported_value() {
+    let text = "mod a { pub fn f() {} } macro_rules! f { () => {} }
+                #[cfg(any())] pub fn f() {} pub use a::*;";
+    assert_eq!(
+        library_exports(text),
+        [("app#f@value".to_owned(), "app/a#f".to_owned())]
+    );
+}
+
+#[test]
+fn rust_export_one_use_preserves_both_active_ordinals() {
+    let source = "mod a { #[cfg(any())] pub fn f() {} pub type f = u8; pub fn f() {} }
+                  pub use crate::a::f;";
+    let analysis = local_alias_analysis(&[("src/lib.rs", source)], LOCAL_ALIAS_MANIFEST);
+    let publication = analysis.publication();
+    publication.validate_facts().expect("checked aliases");
+    let mut aliases = publication
+        .edges
+        .iter()
+        .filter(|edge| edge.kinds == [rift_protocol::read::EdgeKind::Aliases])
+        .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+        .collect::<Vec<_>>();
+    aliases.sort_unstable();
+    assert_eq!(
+        aliases,
+        [
+            (
+                "rift://symbol/rust/serde_core#f@type",
+                "rift://symbol/rust/serde_core/a#f@type"
+            ),
+            (
+                "rift://symbol/rust/serde_core#f@value",
+                "rift://symbol/rust/serde_core/a#f@value"
+            )
+        ]
+    );
+}
+
+#[test]
+fn rust_export_a_restricted_value_does_not_replace_a_public_type() {
+    let source = "mod a { pub fn f() {} }
+                  pub mod b {
+                      #[cfg(any())] pub fn f() {}
+                      pub type f = u8;
+                      pub(crate) use crate::a::f;
+                  } pub use crate::b::*;";
+    let mut found = library_exports(source);
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            ("app#f".to_owned(), "app/b#f".to_owned()),
+            ("app/b#f@value".to_owned(), "app/a#f".to_owned())
+        ]
+    );
+}
+
+#[test]
+fn rust_export_a_local_value_only_hides_the_constructor_from_a_glob() {
+    for constructor in ["pub struct Item;", "pub struct Item(pub u8);"] {
+        let text = format!(
+            "mod a {{ {constructor} }}
+            #[cfg(any())] pub type Item = u8; pub fn Item() {{}} pub use a::*;"
+        );
+        assert_eq!(
+            library_exports(&text),
+            [("app#Item@type".to_owned(), "app/a#Item".to_owned())]
+        );
+    }
+}
+
+#[test]
+fn rust_export_only_a_matching_named_import_shadows_a_glob() {
+    let source = "mod a { pub fn f() {} } mod b { pub type f = u8; }
+                  #[cfg(any())] pub fn f() {} pub use a::*;";
+    let mut both = library_exports(&format!("{source} pub use b::f;"));
+    both.sort();
+    assert_eq!(
+        both,
+        [
+            ("app#f@type".to_owned(), "app/b#f".to_owned()),
+            ("app#f@value".to_owned(), "app/a#f".to_owned())
+        ]
+    );
+    assert_eq!(
+        library_exports(&format!("{source} use b::f;")),
+        [("app#f".to_owned(), "app/a#f".to_owned())]
+    );
+    let same = source.replace("pub type f = u8;", "pub fn f() {}");
+    assert!(library_exports(&format!("{same} use b::f;")).is_empty());
+    assert_eq!(
+        library_exports(&format!("{same} pub use b::f;")),
+        [("app#f".to_owned(), "app/b#f".to_owned())]
+    );
 }

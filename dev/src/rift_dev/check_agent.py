@@ -276,12 +276,14 @@ async def declaration_contribution(client: Client, name: str) -> str:
     return identity
 
 
-async def check_agent(binary: Path, version: str | None = None) -> None:
+async def check_agent(
+    binary: Path, directory: Path, version: str | None = None
+) -> None:
     """Exercise all tools through a real proxy over one disposable workspace."""
     async with gate_deadline("agent", AGENT_SECONDS):
         if version is not None:
             verify_version(binary, version)
-        base = retained_directory("agent")
+        base = retained_directory(directory)
         root = base / "workspace"
         root.mkdir()
         lay_out_workspace(root)

@@ -147,19 +147,23 @@ impl CommitPair {
             configs.insert(path.to_owned(), loaded.clone());
             Ok(loaded)
         };
+        let [first, second] = super::captured_settings(root, &selection, &mut configured)?;
+        let names = rift_history::RevisionNames::default();
         let mut both_held = true;
         let mut keys = vec![];
-        let mut side = |mut state: LocalState| -> Result<Input, RiftError> {
-            state.source("selection")?;
-            let (folder, settings) =
-                crate::configuration::captured_source_root(root, &state, &mut configured)?;
+        let mut side = |mut state: LocalState,
+                        (folder, settings): (PathBuf, WorkspaceConfiguration)|
+         -> Result<Input, RiftError> {
             let repository = Repository::open(&folder)?;
             let name = state
                 .revision
                 .as_deref()
                 .ok_or_else(|| unavailable("revision"))?;
             // resolve checks the reference format before a stored page can answer.
-            let commit = repository.resolve(name)?.commit_id();
+            let commit = names
+                .resolve(&folder, &repository, name)?
+                .revision()
+                .commit_id();
             both_held = both_held
                 && (state.submodule.is_some() || checkout.reads.stands_on(&repository, &commit)?);
             state.revision = Some(commit);
@@ -183,7 +187,7 @@ impl CommitPair {
                 state,
             })
         };
-        let inputs = [side(selection.from)?, side(selection.to)?];
+        let inputs = [side(selection.from, first)?, side(selection.to, second)?];
         let key = serde_json::to_vec(&(
             env!("CARGO_PKG_VERSION"),
             rift_analysis::analyzer_revision().0,
@@ -240,11 +244,12 @@ impl CommitPair {
     /// Returns selection, comparison and cancellation failures.
     pub fn build(
         &self,
+        charge: &super::Charge<'_>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<CommitComparison, RiftError> {
         let compared = Comparison::compare(
             self.sides(None, cancelled)?,
-            self.reads(),
+            self.reads().with_listing(charge),
             self.checkout.reads.workspace_limits(),
             cancelled,
         )?;

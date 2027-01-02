@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rift_protocol::identity::SymbolAddress;
-use rift_syntax::{RustSymbolKind, SyntaxSymbol};
+use rift_protocol::read::SymbolKind;
+use rift_syntax::{RustKeyword, RustSymbolKind, SyntaxSymbol};
 
 use super::Modules;
 use super::file_rows::{FileAnchors, FileRows, SEPARATOR, path_key, prefixes, strings};
@@ -21,6 +22,72 @@ pub(super) type LocalDeclaration<'input> = (
     &'input SymbolAddress,
 );
 
+/// Rust imports bind independently in the type, value and macro namespaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Bindings(u8);
+
+impl Bindings {
+    const TYPE: Self = Self(1);
+    const VALUE: Self = Self(2);
+    const MACRO: Self = Self(4);
+    const CONSTRUCTOR: Self = Self(Self::TYPE.0 | Self::VALUE.0);
+    pub(super) const ALL: Self = Self(Self::CONSTRUCTOR.0 | Self::MACRO.0);
+
+    pub(super) fn of(symbol: &SyntaxSymbol, source: &str) -> Self {
+        if RustSymbolKind::Macro.matches(symbol.kind) {
+            Self::MACRO
+        } else if RustSymbolKind::Variant.matches(symbol.kind)
+            || (RustSymbolKind::Struct.matches(symbol.kind)
+                && symbol.body_range.is_none_or(|body| {
+                    super::macros::text_range(source, body).is_some_and(|s| s.starts_with('('))
+                }))
+        {
+            // A unit or tuple struct also declares a value constructor.
+            Self::CONSTRUCTOR
+        } else if symbol.kinds.contains(&SymbolKind::Type)
+            || RustSymbolKind::Module.matches(symbol.kind)
+        {
+            Self::TYPE
+        } else {
+            Self::VALUE
+        }
+    }
+
+    pub(super) fn insert(&mut self, other: Self) -> bool {
+        if other.0 == 0 || self.0 & other.0 != 0 {
+            return false;
+        }
+        self.0 |= other.0;
+        true
+    }
+
+    /// A glob brings the type and value of a constructor into scope
+    /// independently. A local function can hide just its value.
+    pub(super) fn available(self, local: Self, glob: bool) -> Self {
+        if glob && self == Self::CONSTRUCTOR {
+            Self(self.0 & !local.0)
+        } else {
+            self
+        }
+    }
+
+    /// Use the same suffixes as the declarations sharing a path in `namespaces`.
+    pub(super) fn separate(self, identity: &SymbolAddress) -> Option<SymbolAddress> {
+        let namespace = match self {
+            Self::VALUE => "value",
+            Self::TYPE | Self::CONSTRUCTOR => "type",
+            Self::MACRO => "macro",
+            _ => return None,
+        };
+        let path = identity.path();
+        let mut members = path.declarations().to_vec();
+        let name = members.last_mut()?;
+        name.push('@');
+        name.push_str(namespace);
+        identity.with_path(&path.with_declarations(members)).ok()
+    }
+}
+
 /// What one file declares for the re-exports of its crate.
 #[derive(Debug)]
 pub(super) struct ExportedRows {
@@ -31,8 +98,8 @@ pub(super) struct ExportedRows {
     read: usize,
     /// The rows of the declarations at each path that are not known to be inactive.
     by_path: BTreeMap<String, Vec<usize>>,
-    /// Every established identity, for local-name checks.
-    identities: BTreeSet<SymbolAddress>,
+    /// Identities that can shadow an import in this build, including generated items.
+    identities: BTreeMap<SymbolAddress, Bindings>,
 }
 
 impl ExportedRows {
@@ -42,21 +109,36 @@ impl ExportedRows {
             admission: modules.reached(file.path.as_str()),
             read: 0,
             by_path: BTreeMap::new(),
-            identities: anchors.values().cloned().collect(),
+            identities: BTreeMap::new(),
         };
+        if rows.admission.admitted() == Some(false) {
+            return rows;
+        }
+        let mut inactive = BTreeSet::new();
         for (index, symbol) in file.syntax.symbols().iter().enumerate() {
             if RustSymbolKind::Impl.matches(symbol.kind) || symbol.is_rust_local_binding() {
                 continue;
             }
             rows.read += 1;
-            if modules.admitted(file, symbol.item_range) == Some(false) {
+            let Some(identity) = anchors.get(&symbol.qualified_name) else {
+                continue;
+            };
+            if modules.item(file, symbol) == Some(false) {
+                inactive.insert(identity);
                 continue;
             }
-            if let Some(identity) = anchors.get(&symbol.qualified_name) {
-                rows.by_path
-                    .entry(path_key(&identity.qualified_path()))
-                    .or_default()
-                    .push(index);
+            rows.by_path
+                .entry(path_key(&identity.qualified_path()))
+                .or_default()
+                .push(index);
+            rows.identities.entry(identity.clone()).or_default().0 |=
+                Bindings::of(symbol, file.source).0;
+        }
+        // Generated items can have anchors without a syntax row. A name with
+        // several physical declarations stays claimed if any one was admitted.
+        for identity in anchors.values() {
+            if !inactive.contains(identity) && !rows.identities.contains_key(identity) {
+                rows.identities.insert(identity.clone(), Bindings::ALL);
             }
         }
         rows
@@ -68,7 +150,7 @@ impl ExportedRows {
             .values()
             .map(|rows| (rows.len() + 3) * size_of::<usize>());
         rows.fold(strings(self.by_path.keys()), usize::saturating_add)
-            .saturating_add(self.identities.len() * size_of::<SymbolAddress>())
+            .saturating_add(self.identities.len() * size_of::<(SymbolAddress, Bindings)>())
     }
 }
 
@@ -88,8 +170,6 @@ pub(super) struct LocalDeclarations<'input, 'walk, 'held> {
     moved: BTreeMap<String, Vec<usize>>,
     admission: &'walk Modules<'walk, 'walk>,
     rows: &'walk mut FileRows<'held>,
-    /// The declarations and bindings the lookups may read.
-    work_max: usize,
 }
 
 impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
@@ -103,7 +183,6 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
         ),
         admission: &'walk Modules<'walk, 'walk>,
         rows: &'walk mut FileRows<'held>,
-        work_max: usize,
     ) -> Self {
         let mut declarations = Self {
             files: Vec::new(),
@@ -111,7 +190,6 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
             moved: BTreeMap::new(),
             admission,
             rows,
-            work_max,
         };
         for file in selected {
             let path = file.path.as_str();
@@ -153,10 +231,11 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
         declarations
     }
 
-    /// Counts `read` more rows of work; `None` once the lookups read all they may.
-    pub(super) fn charge(&self, work: &mut usize, read: usize) -> Option<()> {
+    /// Counts the rows visited, rejecting arithmetic overflow.
+    pub(super) fn charge(work: &mut usize, read: usize) -> Option<()> {
+        crate::ResolutionBudget::current().ready()?;
         *work = work.checked_add(read)?;
-        (*work <= self.work_max).then_some(())
+        Some(())
     }
 
     /// What the file at `index` declares, read and counted once.
@@ -174,7 +253,7 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
             || ExportedRows::read(file, anchors, modules),
         );
         declaring.rows = Some(Arc::clone(&rows));
-        self.charge(work, rows.read)?;
+        Self::charge(work, rows.read)?;
         Some(rows)
     }
 
@@ -184,54 +263,80 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
         let mut found = BTreeSet::new();
         let modules = prefixes(key).filter_map(|module| self.modules.get(module));
         for files in modules.chain(self.moved.get(key)) {
-            self.charge(work, files.len().saturating_sub(1))?;
+            Self::charge(work, files.len().saturating_sub(1))?;
             found.extend(files);
         }
         Some(found)
     }
 
-    /// The one declaration at `path` that is not known to be inactive.
-    pub(super) fn only(
+    /// One target per namespace. Two declarations in the same namespace
+    /// leave the path ambiguous, as does a constructor beside a value.
+    pub(super) fn named(
         &mut self,
         path: &[String],
         work: &mut usize,
-    ) -> Option<LocalDeclaration<'input>> {
+    ) -> Option<Vec<LocalDeclaration<'input>>> {
         let key = path_key(path);
-        let mut found = None;
+        let mut names = Bindings::default();
+        let mut found = Vec::new();
         for index in self.files_at(&key, work)? {
             let rows = self.rows_of(index, work)?;
-            for symbol in rows.by_path.get(&key).into_iter().flatten() {
-                if found.replace((index, *symbol)).is_some() {
+            let declaring = &self.files[index];
+            let file = declaring.file;
+            for &ordinal in rows.by_path.get(&key).into_iter().flatten() {
+                let symbol = &file.syntax.symbols()[ordinal];
+                if !names.insert(Bindings::of(symbol, file.source)) {
                     return None;
+                }
+                let identity = declaring.anchors.get(&symbol.qualified_name)?;
+                found.push((file, symbol, identity));
+            }
+        }
+        Some(found)
+    }
+
+    /// Names occupied by the declarations at one address, across its placements.
+    pub(super) fn bindings(
+        &mut self,
+        identity: &SymbolAddress,
+        work: &mut usize,
+    ) -> Option<Bindings> {
+        let mut names = Bindings::default();
+        let key = path_key(&identity.qualified_path());
+        for index in self.files_at(&key, work)? {
+            let rows = self.rows_of(index, work)?;
+            if let Some(held) = rows.identities.get(identity) {
+                names.0 |= held.0;
+            }
+            // A module and an import spell the same name as `crate/name`
+            // and `crate#name`. The module occupies the type namespace.
+            if let Some(symbols) = rows.by_path.get(&key) {
+                let file = self.files[index].file;
+                if symbols
+                    .iter()
+                    .any(|&i| RustSymbolKind::Module.matches(file.syntax.symbols()[i].kind))
+                {
+                    names.0 |= Bindings::TYPE.0;
                 }
             }
         }
-        let (index, symbol) = found?;
-        let declaring = self.files.get(index)?;
-        let symbol = declaring.file.syntax.symbols().get(symbol)?;
-        let identity = declaring.anchors.get(&symbol.qualified_name)?;
-        Some((declaring.file, symbol, identity))
+        Some(names)
     }
 
-    /// Whether a file of the captured modules declares `identity`; `None` once the
-    /// lookups read all they may.
     pub(super) fn declares(&mut self, identity: &SymbolAddress, work: &mut usize) -> Option<bool> {
-        for index in self.files_at(&path_key(&identity.qualified_path()), work)? {
-            if self.rows_of(index, work)?.identities.contains(identity) {
-                return Some(true);
-            }
-        }
-        Some(false)
+        Some(self.bindings(identity, work)? != Bindings::default())
     }
 
-    /// The names declared directly below the path `target`, sorted; `None` once the
-    /// lookups read all they may.
+    /// Direct members of `module` visible to the glob in `importer`. An invisible
+    /// member cannot compete with another glob, even before its target resolves.
     pub(super) fn members(
         &mut self,
-        target: &[String],
+        module: &[String],
+        importer: &[String],
         work: &mut usize,
+        scratch: &mut crate::resolution_budget::Scratch,
     ) -> Option<BTreeSet<String>> {
-        let target = path_key(target);
+        let target = path_key(module);
         let below = format!("{target}{SEPARATOR}");
         let member = |key: &str| {
             key.strip_prefix(&below)
@@ -241,12 +346,12 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
         let mut files = self.files_at(&target, work)?;
         let own = self.modules.get(&target).into_iter().flatten();
         for file in own {
-            self.charge(work, 1)?;
+            Self::charge(work, 1)?;
             files.insert(*file);
         }
         let moved = self.moved.range(below.clone()..);
         for (key, moved) in moved.take_while(|(key, _)| key.starts_with(&below)) {
-            self.charge(work, moved.len())?;
+            Self::charge(work, moved.len())?;
             if member(key).is_some() {
                 files.extend(moved);
             }
@@ -255,14 +360,32 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
         for index in files {
             let rows = self.rows_of(index, work)?;
             let mut read = 0;
-            for (key, _) in rows.by_path.range(below.clone()..) {
+            let file = self.files[index].file;
+            for (key, symbols) in rows.by_path.range(below.clone()..) {
                 read += 1;
                 if !key.starts_with(&below) {
                     break;
                 }
-                members.extend(member(key));
+                if let Some(name) = member(key)
+                    && symbols.iter().any(|&i| {
+                        let visibility = file.syntax.symbols()[i].visibility.as_deref();
+                        match visibility {
+                            Some(RustKeyword::PUB) => true,
+                            None | Some(RustKeyword::PRIVATE) => importer.starts_with(module),
+                            _ => super::visible_within(visibility, module)
+                                .is_none_or(|scope| importer.starts_with(&scope)),
+                        }
+                    })
+                {
+                    scratch.reserve(
+                        3 * size_of::<String>() + name.len(),
+                        file.path.as_str(),
+                        &name,
+                    )?;
+                    members.insert(name);
+                }
             }
-            self.charge(work, read)?;
+            Self::charge(work, read)?;
         }
         Some(members)
     }

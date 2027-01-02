@@ -55,7 +55,7 @@ fn named_file(key: &[u8]) -> Option<FileKey> {
         .map(|(file, ..)| file)
 }
 
-/// The keys stored between `bounds`, read from the table's own order.
+/// The keys stored between `bounds`.
 fn stored_keys(db: &Connection, (first, last): &(Key, Key)) -> rusqlite::Result<Vec<Key>> {
     db.prepare_cached("SELECT inputs FROM source_syntax WHERE inputs>=?1 AND inputs<?2")?
         .query_map(params![first, last], |row| row.get(0))?
@@ -580,7 +580,7 @@ impl RepositoryContent {
 }
 
 const SYNTAX_LAYOUT: &[&str] = &[
-    "CREATE TABLE source_syntax (inputs BLOB PRIMARY KEY, analyzer TEXT NOT NULL, facts_zstd BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE source_syntax (inputs BLOB NOT NULL PRIMARY KEY, analyzer TEXT NOT NULL, facts_zstd BLOB NOT NULL)",
     "CREATE INDEX source_syntax_analyzer ON source_syntax(analyzer)",
 ];
 

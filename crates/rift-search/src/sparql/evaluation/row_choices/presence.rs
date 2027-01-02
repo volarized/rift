@@ -10,6 +10,7 @@ use oxrdf::Term;
 use plan::Plan;
 use run::{Row, Run};
 use spareval::{CancellationToken, QueryEvaluator, QueryResults};
+use spargebra::Query;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -90,17 +91,44 @@ pub(super) fn answer(
                 graphs: &facts.graphs,
                 token,
             };
-            let QueryResults::Solutions(rows) = evaluator
+            match evaluator
                 .prepare(query)
                 .execute(every)
                 .map_err(Failure::Evaluation)?
-            else {
-                return Ok(None);
-            };
-            super::super::collect_solutions(rows, checkpoint)
-                .map(|table| Some(GraphAnswer::Solutions(table)))
+            {
+                QueryResults::Solutions(rows) => super::super::collect_solutions(rows, checkpoint)
+                    .map(|table| Some(GraphAnswer::Solutions(table))),
+                QueryResults::Graph(rows) => {
+                    let graph = super::super::collect_triples(rows, checkpoint)?;
+                    if matches!(query, Query::Describe(_)) {
+                        check_descriptions(&graph, &facts, checkpoint)?;
+                    }
+                    Ok(Some(GraphAnswer::Graph(graph)))
+                }
+                QueryResults::Boolean(_) => Ok(None),
+            }
         }
     }
+}
+
+/// DESCRIBE reads outgoing facts after selecting subjects. A stable subject
+/// alone does not prove a stable graph, even for a constant target.
+fn check_descriptions(
+    graph: &[oxrdf::Triple],
+    facts: &ChosenFacts,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<(), Failure> {
+    for triple in graph {
+        checkpoint.observe()?;
+        let Some(witnesses) = facts.needs.get(triple) else {
+            continue;
+        };
+        let _scope = checkpoint.budget.scope();
+        if !support::subtract(&support::every(), witnesses, facts, checkpoint)?.is_empty() {
+            return Err(Failure::Selection);
+        }
+    }
+    Ok(())
 }
 
 enum Evaluated {
@@ -113,6 +141,7 @@ struct Counted {
 }
 
 fn collect(plan: &Plan, runner: &Run<'_>) -> Result<Vec<Vec<Option<Term>>>, Failure> {
+    let graph = matches!(plan.output, Some(Query::Construct(_) | Query::Describe(_)));
     let mut counted = BTreeMap::new();
     runner.walk(
         &plan.pattern,
@@ -160,14 +189,22 @@ fn collect(plan: &Plan, runner: &Run<'_>) -> Result<Vec<Vec<Option<Term>>>, Fail
             )?
             .is_empty()
             {
-                return Err(uncertain(&runner.facts, &choices));
+                return Err(if graph {
+                    Failure::Selection
+                } else {
+                    uncertain(&runner.facts, &choices)
+                });
             }
             1
         } else {
             let bounds =
                 super::aggregate::range::bounds(solutions, &runner.facts, runner.checkpoint)?;
             if bounds.least != bounds.most {
-                return Err(disagreement(&runner.facts, &bounds));
+                return Err(if graph {
+                    Failure::Selection
+                } else {
+                    disagreement(&runner.facts, &bounds)
+                });
             }
             bounds.least
         };

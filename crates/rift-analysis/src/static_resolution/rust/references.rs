@@ -27,10 +27,10 @@ use crate::static_resolution::{
 use crate::{EnclosingDefinitions, ModulePlacementInput};
 
 /// Whether no local binding can be proved to hold the value read at `read`: it lies in
-/// an inactive or unsupported region, or in a scope where a replaced prelude attribute
+/// an unsupported region, or in a scope where a replaced prelude attribute
 /// expands and an added item can take the name.
 fn unproved_read(file: &File<'_>, read: ByteRange) -> bool {
-    file.conditional(read)
+    file.skip_site(read)
         || file.blocked(read.start)
         || file.document.placement.rust_replaced_scope_encloses(read)
 }
@@ -106,10 +106,10 @@ impl<'source> Index<'source> {
         if shared.is_empty() {
             return;
         }
-        let uses = self
-            .rust_shared_uses
-            .clone()
-            .unwrap_or_else(|| self.rust_shared_uses_of(shared, namespace));
+        let (uses, limited) = self.rust_shared_uses.as_ref().map_or_else(
+            || self.rust_shared_uses_of(shared, namespace),
+            |held| (held.clone(), false),
+        );
         work.used = work.used.saturating_add(uses.used);
         if !uses.rows.is_empty() {
             // The rows of the files other crates declare come before these.
@@ -118,7 +118,9 @@ impl<'source> Index<'source> {
             resolution.occurrences.append_shared(&uses.rows);
         }
         resolution.external.append_shared(&uses.external);
-        if let Some(replay) = &resolution.replay {
+        if limited {
+            resolution.note_limited_rust();
+        } else if let Some(replay) = &resolution.replay {
             replay.hold_shared_uses(uses);
         }
     }
@@ -127,7 +129,7 @@ impl<'source> Index<'source> {
         &self,
         shared: &'source [StaticSource<'source>],
         namespace: &ModulePlacementInput<'_>,
-    ) -> SharedUses {
+    ) -> (SharedUses, bool) {
         let mut rows = StaticResolution::default();
         let mut work = Work::new();
         let configurations = RustConfigurations::new(namespace);
@@ -139,22 +141,27 @@ impl<'source> Index<'source> {
             )
         };
         for document in shared {
+            if self.leaves_to_base(document.path) {
+                continue;
+            }
             work.charge();
             let Some(facts) = admitted_facts(document) else {
                 continue;
             };
-            let configuration = configurations.file(document.path.as_str());
+            let configuration =
+                configurations.for_file(document.path.as_str(), document.placement.rust_package());
             let file = File::new(document, facts, Some(&configuration), &admitted, &mut work);
             let Some(file) = file else {
                 break;
             };
             self.rust_shared_references(&file, &mut work, &mut rows);
         }
-        SharedUses {
+        let uses = SharedUses {
             rows: Arc::new(rows.occurrences.take_unsealed()),
             external: Arc::new(rows.external.take_unsealed()),
             used: work.used,
-        }
+        };
+        (uses, rows.limited)
     }
 
     /// Resolves the calls of a module file several crates of one package declare in each
@@ -175,7 +182,7 @@ impl<'source> Index<'source> {
         }
         let configuration = configurations
             .get_or_init(|| RustConfigurations::new(&self.rust_input))
-            .file(path);
+            .for_file(path, primary.document.placement.rust_package());
         let admitted = |target| {
             Self::admitted_binding(
                 self.graph,
@@ -205,6 +212,7 @@ impl<'source> Index<'source> {
         rows: &mut StaticResolution,
     ) {
         self.rust().select_build(file);
+        file.place_guards();
         let symbols = file.document.facts.symbols().iter();
         let declared = symbols.filter(|symbol| {
             !(symbol.is_rust_local_binding()
@@ -228,6 +236,7 @@ impl<'source> Index<'source> {
         self.rust_import_qualifier_reads(file, work, &mut references);
         self.rust_local_bindings(file, true, work, &mut references);
         self.rust_parent_modules(file, &inputs.call_parent_sites, work, &mut references);
+        rows.limited |= references.limited;
         let mut owner =
             |range, role| self.rust_shared_owner(file, &declarations, range, role, work);
         for mut occurrence in references.occurrences.into_unsealed() {
@@ -333,7 +342,7 @@ impl<'source> Index<'source> {
             {
                 continue;
             }
-            if file.conditional(symbol.item_range) {
+            if file.skip_site(symbol.item_range) {
                 continue;
             }
             let Some(range) = symbol.name_range else {
@@ -439,7 +448,7 @@ impl<'source> Index<'source> {
                 .symbol
                 .body_range
                 .is_some_and(|body| body.encloses(read))
-                || file.conditional(read)
+                || file.skip_site(read)
             {
                 continue;
             }
@@ -466,7 +475,7 @@ impl<'source> Index<'source> {
                 continue;
             };
             if file.text(reference.range) != Some(symbol.name.as_str())
-                || file.conditional(reference.range)
+                || file.skip_site(reference.range)
                 || replaced_item_use(file, reference.range)
             {
                 continue;
@@ -533,21 +542,26 @@ impl<'source> Index<'source> {
         if sites.is_empty() || file.document.placement.module().is_none() {
             return;
         }
-        let Some(root) = self.rust_library_root_target() else {
+        let Some(root) = self.rust_library_root_target(file) else {
             return;
         };
-        let Some(crate_name) = root.file.placement.module_path().first() else {
+        let Some(crate_name) = self.rust_root_key(
+            root.file.path.as_str(),
+            root.file.placement.module_path(),
+            None,
+        ) else {
             return;
         };
         for &range in sites {
             work.charge();
             if file.text(range) != Some(RustKeyword::Crate.as_str())
-                || file.conditional(range)
+                || file.skip_site(range)
                 || file.blocked(range.start)
                 || self
                     .rust()
                     .module(file, range.start, work)
                     .and_then(|module| module.first())
+                    .map(|name| name.strip_suffix(super::test_build::TEST).unwrap_or(name))
                     != Some(crate_name)
             {
                 continue;
@@ -572,12 +586,12 @@ impl<'source> Index<'source> {
         if sites.is_empty() {
             return;
         }
-        let root = self.rust_library_root_target();
+        let root = self.rust_library_root_target(file);
         for &range in sites {
             work.charge();
             if call_sites.contains(&range)
                 || file.text(range) != Some(RustKeyword::Super.as_str())
-                || file.conditional(range)
+                || file.skip_site(range)
                 || file.blocked(range.start)
             {
                 continue;
@@ -589,7 +603,7 @@ impl<'source> Index<'source> {
                 continue;
             };
             let target = root
-                .filter(|target| target.file.placement.module_path() == path)
+                .filter(|target| matches!(path.as_slice(), [name] if self.rust_root_key(target.file.path.as_str(),target.file.placement.module_path(),None) == Some(name.strip_suffix(super::test_build::TEST).unwrap_or(name))))
                 .or_else(|| {
                     self.rust()
                         .lookup(file, range.start, &path, Namespace::Type, work)
@@ -614,11 +628,11 @@ impl<'source> Index<'source> {
         if file.facts.rust_uses().is_empty() {
             return;
         }
-        let root = self.rust_library_root_target();
+        let root = self.rust_library_root_target(file);
         let mut sites = ImportQualifierSites::default();
         for imported in file.facts.rust_uses() {
             work.charge();
-            if file.conditional(imported.range) || file.blocked(imported.range.start) {
+            if file.skip_site(imported.range) || file.blocked(imported.range.start) {
                 continue;
             }
             self.rust_import_qualifiers(file, imported, root, &mut sites, work, result);
@@ -664,7 +678,7 @@ impl<'source> Index<'source> {
                     }) {
                         return None;
                     }
-                    root.filter(|target| target.file.placement.module_path() == path)
+                    root.filter(|target| matches!(path.as_slice(), [name] if self.rust_root_key(target.file.path.as_str(),target.file.placement.module_path(),None) == Some(name.strip_suffix(super::test_build::TEST).unwrap_or(name))))
                 })
             else {
                 continue;
@@ -699,7 +713,7 @@ impl<'source> Index<'source> {
         for call in file.facts.calls() {
             work.charge();
             if call.callee == StaticCallee::Qualified
-                && !file.conditional(call.range)
+                && !file.skip_site(call.range)
                 && !file.blocked(call.range.start)
                 && !replaced_item_use(file, call.callee_range)
             {
@@ -806,6 +820,17 @@ impl<'source> Index<'source> {
                 reference.role,
                 target,
             )?;
+            // The self type names the owner of a nominal impl. A blanket
+            // impl owns its block separately from its type parameter.
+            if reference.role == ReferenceRole::Type
+                && super::enclosing_inherent_impl(file, reference.target.start)
+                    .is_some_and(|header| header.type_path == reference.target)
+                && self
+                    .rust_implementation_source(file, reference.target, work)
+                    .is_some_and(|owner| same_declaration(owner, target))
+            {
+                occurrence.role = ReferenceRole::Unknown;
+            }
             if reference.role != ReferenceRole::Type
                 && let Some(caller) = file.enclosing_callable(reference.target)
             {
@@ -840,7 +865,7 @@ impl<'source> Index<'source> {
                     .rust_generic_references()
                     .binary_search_by_key(&reference.target, |generic| generic.range)
                     .is_ok())
-                || file.conditional(reference.target)
+                || file.skip_site(reference.target)
                 || replaced_item_use(file, reference.target)
                 || self
                     .rust()
@@ -891,8 +916,47 @@ impl<'source> Index<'source> {
         }
     }
 
-    /// The edges from the container of each declaration, and those to the trait members that
-    /// methods override.
+    /// Local types own their implementations. When the self type belongs to
+    /// another owner or is a type parameter, the block itself owns the edges.
+    pub(in crate::static_resolution) fn rust_implementation_source(
+        &self,
+        file: &File<'source>,
+        written: ByteRange,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let rust = self.rust();
+        let name = file.text(written)?;
+        let header = file.target_at(written).filter(|target| {
+            RustSymbolKind::Impl.matches(target.symbol.kind) && rust.available(*target)
+        });
+        if file.skip_site(written) || replaced_item_use(file, written) {
+            return None;
+        }
+        if let Binding::Found(binding) = file.binding(name, written.start, is_type_binding, work)
+            && binding.kind == StaticBindingKind::RustTypeParameter
+        {
+            return header;
+        }
+        // The grammar also calls a shadowed primitive a primitive.
+        if rift_syntax::RustPrimitive::parse(name).is_some()
+            && let Some(path) = rust.resolved_path(file, written.start, &[name], work)
+            && let Some(local) = rust.lookup(file, written.start, &path, Namespace::Type, work)
+        {
+            return Some(local);
+        }
+        if let Some(owner) = rust.edge_type_target(file, written, work) {
+            return Some(owner);
+        }
+        let header = header?;
+        if rift_syntax::RustPrimitive::parse(name).is_some()
+            || self.external_type(file, written, work).is_some()
+        {
+            return Some(header);
+        }
+        None
+    }
+
+    /// The edges from each container and to each overridden trait member.
     fn rust_declaration_edges(
         &self,
         file: &File<'source>,
@@ -917,7 +981,7 @@ impl<'source> Index<'source> {
             if let Some(parent) = written {
                 edges.push(self.rust_edge(file, range, EdgeKind::Contains, parent, target));
             }
-            if file.conditional(symbol.item_range)
+            if file.skip_site(symbol.item_range)
                 || self
                     .rust()
                     .module(file, symbol.item_range.start, work)
@@ -925,12 +989,19 @@ impl<'source> Index<'source> {
             {
                 return edges;
             }
-            if written.is_none()
-                && let Some(parent) = self.rust().container(file, symbol, work)
-            {
-                edges.push(self.rust_edge(file, range, EdgeKind::Contains, parent, target));
+            if written.is_none() {
+                let parent = if let Some(block) = inherent_member(file, symbol) {
+                    self.rust_implementation_source(file, block.type_path, work)
+                } else {
+                    self.rust().container(file, symbol, work)
+                };
+                if let Some(parent) = parent {
+                    edges.push(self.rust_edge(file, range, EdgeKind::Contains, parent, target));
+                }
             }
-            if symbol.kinds.contains(&SymbolKind::Callable)
+            if (symbol.kinds.contains(&SymbolKind::Callable)
+                || RustSymbolKind::Constant.matches(symbol.kind)
+                || RustSymbolKind::TypeAlias.matches(symbol.kind))
                 && let Some(base) = self.rust().trait_member(file, symbol, work)
             {
                 edges.push(self.rust_edge(file, range, EdgeKind::Overrides, target, base));
@@ -1025,7 +1096,7 @@ fn qualifier_kind(target: Target<'_>) -> bool {
 }
 
 impl<'source> Namespaces<'source> {
-    fn access(
+    pub(super) fn access(
         &self,
         file: &File<'source>,
         range: ByteRange,
@@ -1052,13 +1123,25 @@ impl<'source> Namespaces<'source> {
         };
         let mut path = self.key_path(self.field_owner(owner))?;
         path.push(member.trim().to_owned());
-        self.stated(TableName::Fields, &path)
-            .target()
-            .filter(|target| {
-                RustSymbolKind::Field.matches(target.symbol.kind)
-                    && self.available(*target)
-                    && self.declaration_visible_in_crate(file, range.start, *target, declared, work)
-            })
+        self.field_at(file, range.start, &path).filter(|target| {
+            RustSymbolKind::Field.matches(target.symbol.kind)
+                && self.declaration_visible_in_crate(file, range.start, *target, declared, work)
+        })
+    }
+
+    pub(super) fn field_at(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        path: &[String],
+    ) -> Option<Target<'source>> {
+        match self.guarded(file, position, path, TableName::Fields) {
+            super::Stated::Missing => self
+                .stated(TableName::Fields, path)
+                .target()
+                .filter(|field| self.available(*field)),
+            other => other.target(),
+        }
     }
 
     pub(super) fn receiver_method(
@@ -1081,23 +1164,21 @@ impl<'source> Namespaces<'source> {
         member: &str,
         work: &mut Work,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        use super::receiver_owners::{Answer, Probe};
+
         let method = self.receiver_method_at_owner(file, receiver, member, work);
         // A suspended owner is still being resolved. Following its written
         // return type here would re-enter the very same chain of calls.
-        // The same applies to reference walks that are unwinding at their limit.
-        if method.is_some() || work.rust_owners.waits() || work.rust_owners.references_cut() {
+        if method.is_some() || work.rust_owners.waits() {
             return method;
         }
-        // A written pointer type can itself come from a method call.
-        if !work.rust_owners.enter_references() {
+        let Answer::Pointer(place) =
+            self.probe(file, Probe::Pointer(receiver, member.to_owned()), work)?
+        else {
             return None;
-        }
-        let method = self.pointer_method(file, receiver, member, work);
-        if work.rust_owners.leave_references() {
-            work.rust_owners.end_walk(file, "pointer receivers");
-            return None;
-        }
-        method
+        };
+        let bound = place.bind(self.sources())?;
+        Some((bound.owner, bound.ended?))
     }
 
     fn receiver_method_at_owner(
@@ -1180,6 +1261,11 @@ impl<'source> Namespaces<'source> {
         if !matches!(call, rift_syntax::StaticCallMatch::Missing) {
             return self.call_owner(file, call.unique()?, work);
         }
+        if let Some(operation) = super::operators::operation_at(file, range) {
+            let ((declaring, written), _) = self.operation_result(file, operation, work)?;
+            let (owner, declared) = self.edge_type_target_in_crate(declaring, written, work)?;
+            return Some(ReceiverOwner::Target(owner, declared));
+        }
         if let Some(branches) = file.facts.rust_branch_values(range) {
             return self.branches_owner(file, branches, work);
         }
@@ -1192,6 +1278,12 @@ impl<'source> Namespaces<'source> {
             };
         }
         if let Some((receiver, member)) = file.text(range)?.rsplit_once('.') {
+            if member.trim().starts_with(|c: char| c.is_ascii_digit()) {
+                let written = self.numbered_field_type(file, range, work)?;
+                let (declaring, ty) = self.type_behind(written, work)?.written;
+                let (owner, ended) = self.edge_type_target_in_crate(declaring, ty, work)?;
+                return (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended));
+            }
             let receiver = ByteRange {
                 start: range.start,
                 end: range
@@ -1333,7 +1425,15 @@ impl<'source> Namespaces<'source> {
         if let Some((owner, declared)) = self.cloned_owner(file, call, work) {
             return Some(ReceiverOwner::Target(owner, declared));
         }
-        let (callable, declared) = self.call_in_crate(file, call, work).or_else(|| {
+        let resolved = self.call_in_crate(file, call, work);
+        if resolved.is_none()
+            && let StaticCallee::Member { receiver, member } = call.callee
+            && rift_syntax::RustStdName::Unwrap.matches(file.text(member)?)
+            && file.facts.rust_list(call.range)?.is_empty()
+        {
+            return self.tried_owner(file, receiver, work);
+        }
+        let (callable, declared) = resolved.or_else(|| {
             if call.callee != StaticCallee::Unsupported {
                 return None;
             }
@@ -1345,7 +1445,10 @@ impl<'source> Namespaces<'source> {
         }
         // The declared type is read in the crate of the callable; its owner belongs to
         // the crate that type resolves in.
-        let returned = self.returned(declared, callable)?;
+        let Some(returned) = self.returned(declared, callable) else {
+            let written = self.written_return(declared, callable)?;
+            return self.generic_result(file, call, callable, written, work);
+        };
         let found = (returned.owner, returned.owner_crate(declared));
         let written = |_: &mut Work| self.written_return(declared, callable);
         self.behind_alias(found, written, work)
@@ -1555,9 +1658,6 @@ impl<'source> Namespaces<'source> {
         symbol: &SyntaxSymbol,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if let Some(implementation) = inherent_member(file, symbol) {
-            return self.edge_type_target(file, implementation.type_path, work);
-        }
         if let Some(container) = symbol.container.as_deref() {
             if let Some(target) = file
                 .parent_callable(symbol)
@@ -1565,16 +1665,23 @@ impl<'source> Namespaces<'source> {
             {
                 return Some(target);
             }
+            if container.contains("@block") {
+                return None;
+            }
             let implementation = file.first_implementation_around(symbol.item_range, |_| true)?;
             return self.edge_type_target(file, implementation.type_path, work);
         }
         let path = self.module(file, symbol.item_range.start, work)?;
-        self.item(TableName::Types, path).target().filter(|target| {
-            target.symbol.item_range != symbol.item_range || target.file.path != file.document.path
-        })
+        self.guarded(file, symbol.item_range.start, path, TableName::Types)
+            .target()
+            .or_else(|| self.item(TableName::Types, path).target())
+            .filter(|target| {
+                target.symbol.item_range != symbol.item_range
+                    || target.file.path != file.document.path
+            })
     }
 
-    fn trait_member(
+    pub(super) fn trait_member(
         &self,
         file: &File<'source>,
         symbol: &SyntaxSymbol,
@@ -1585,7 +1692,9 @@ impl<'source> Namespaces<'source> {
         let owner = self.edge_type_target(file, edge.target, work)?;
         let mut path = self.key_path(owner)?;
         path.push(symbol.name.clone());
-        self.member_at(&path)
+        self.guarded(file, symbol.item_range.start, &path, TableName::Members)
+            .target()
+            .or_else(|| self.member_at(&path))
     }
 }
 

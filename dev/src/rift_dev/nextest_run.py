@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import json
 import math
 import os
 import platform
@@ -25,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from rift_dev.commands import REPOSITORY, CargoCommand, Command, CommandFailed
 from rift_dev.progress import start
+from rift_dev.report_paths import REPORT_DIRECTORY_ENV, output_directory
 from rift_dev.telemetry_frame import Record, TelemetryFrame, decode_frame
 from rift_dev.trace import (
     EXPORT_REQUEST_REPORT_MAX,
@@ -46,8 +48,6 @@ from rift_dev.trace import (
     stamp,
 )
 
-REPORT_DIRECTORY = REPOSITORY / "target/integration/nextest"
-REPORT_DIRECTORY_ENV = "RIFT_TEST_REPORT_DIRECTORY"
 RUN_LOG_BYTES_MAX = 16 * 1024 * 1024
 # Original records for a full workspace run require more than 16 MiB.
 # This bounds disk retention independently of the diagnostic caches.
@@ -857,7 +857,9 @@ def reuse_archive(
     )
 
 
-def prepare(command: Command, directory: Path) -> tuple[dict[str, Outcome], Path]:
+def prepare(
+    command: Command, directory: Path, report_root: Path
+) -> tuple[dict[str, Outcome], Path]:
     """Discover exact identities using the same instrumented build as execution."""
     arguments = controlled_arguments(command.arguments[2:])
     command.arguments = [*command.arguments[:2], *arguments]
@@ -925,10 +927,14 @@ def prepare(command: Command, directory: Path) -> tuple[dict[str, Outcome], Path
             "run",
             *[a for a in arguments if a != "--no-report"],
         ]
+    store_config = directory / "report-store.toml"
+    store_path = json.dumps(str(report_root / "nextest"), ensure_ascii=False)
+    store_config.write_text(f"[store]\ndir = {store_path}\n", encoding="utf-8")
+    store_option = ("--tool-config-file", f"rift-dev:{store_config}")
     discovery = CargoCommand("nextest", "list", *listing, "--message-format", "json")
     # Options cannot follow the emulated libtest separator.
     discovery.arguments = ["nextest", "list", *listing]
-    append_options(discovery, "--message-format", "json")
+    append_options(discovery, *store_option, "--message-format", "json")
     if archive_directory is not None:
         append_options(discovery, "--extract-to", str(archive_directory))
     discovery.with_environment(command.environment() or source).with_cwd(
@@ -965,11 +971,14 @@ def prepare(command: Command, directory: Path) -> tuple[dict[str, Outcome], Path
     # An isolated store makes `latest` belong to this invocation, including failure.
     command.with_env(
         NEXTEST_STATE_DIR=str(directory / "store"),
+        **{REPORT_DIRECTORY_ENV: str(report_root)},
+        RIFT_TEST_NEXTEST_STORE_DIRECTORY=str(report_root / "nextest"),
         NEXTEST_EXPERIMENTAL_LIBTEST_JSON="1",
         NEXTEST_RETRIES="0",
     )
     append_options(
         command,
+        *store_option,
         "--user-config-file",
         str(config),
         "--message-format",
@@ -1109,6 +1118,26 @@ class EventReader:
                         self.cases.tests.pop(name, None)
 
 
+def window_error(output: str) -> str:
+    """Find libtest's panic or returned error outside the harness window."""
+    before, marker, window = output.rpartition("\n==== failure window: ")
+    if not marker:
+        return ""
+    _, _, after = window.partition("\n==== end of failure window ====\n")
+    for section in (before, after):
+        panic = re.search(r"^thread [^\n]+ panicked at ", section, re.MULTILINE)
+        if panic:
+            message = section[panic.start() :]
+            return (
+                message.split("\nstack backtrace:", 1)[0].split("\n\n", 1)[0].rstrip()
+            )
+    for section in (before, after):
+        error = re.search(r"^test error: [^\n]+", section, re.MULTILINE)
+        if error:
+            return error[0]
+    return ""
+
+
 def output_tail(output: str, bytes_max: int, artifact: Path) -> str:
     """The last `bytes_max` bytes of a case's output, naming the file holding the rest.
 
@@ -1120,9 +1149,17 @@ def output_tail(output: str, bytes_max: int, artifact: Path) -> str:
     data = output.encode("utf-8")
     if len(data) <= bytes_max:
         return output
-    omitted = len(data) - bytes_max
-    tail = data[omitted:].decode("utf-8", errors="ignore")
-    return f"[{omitted} earlier bytes are in {artifact}]\n{tail}"
+    tail = data[len(data) - bytes_max :].decode("utf-8", errors="ignore")
+    diagnostic = window_error(output)
+    if diagnostic and diagnostic not in tail:
+        excerpt = diagnostic.encode("utf-8")[: bytes_max // 4]
+        if excerpt:
+            tail_bytes = bytes_max - len(excerpt) - 1
+            omitted = len(data) - tail_bytes
+            error = excerpt.decode("utf-8", errors="ignore")
+            tail = data[omitted:].decode("utf-8", errors="ignore")
+            return f"[{omitted} earlier bytes are in {artifact}]\n{error}\n{tail}"
+    return f"[{len(data) - bytes_max} earlier bytes are in {artifact}]\n{tail}"
 
 
 def failure_report(
@@ -1235,10 +1272,8 @@ def run(command: Command, arguments: Sequence[str] | None = None) -> None:
     """Run one captured Nextest invocation, saving evidence before raising failures."""
     arguments_seen = list(arguments if arguments is not None else command.arguments)
     profile = profile_of(arguments_seen)
-    root = Path(os.environ.get(REPORT_DIRECTORY_ENV, REPORT_DIRECTORY))
-    if not root.is_absolute():
-        root = REPOSITORY / root
-    directory = root / f"nextest-{profile}-{uuid.uuid4()}"
+    root = output_directory()
+    directory = root / "integration/nextest" / f"nextest-{profile}-{uuid.uuid4()}"
     directory.mkdir(parents=True)
     started = start("tests")
     errors: list[str] = []
@@ -1254,7 +1289,7 @@ def run(command: Command, arguments: Sequence[str] | None = None) -> None:
     artifact = ArtifactStore(raw_path, outcomes)
     reader: EventReader | None = None
     try:
-        outcomes, config = prepare(command, directory)
+        outcomes, config = prepare(command, directory, root)
         artifact = ArtifactStore(raw_path, outcomes)
         cases = CaseStore(observe=artifact.observe)
         reader = EventReader(outcomes, cases, artifact)

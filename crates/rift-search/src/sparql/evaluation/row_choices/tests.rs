@@ -274,6 +274,7 @@ fn a_row_past_the_bound_names_its_addresses() -> Result<(), RiftError> {
     for text in [
         "SELECT ?s { ?s :calls ?c }".to_owned(),
         "SELECT ?s { ?s :calls ?c } LIMIT 1".to_owned(),
+        "CONSTRUCT { ?s :calls ?c } WHERE { ?s :calls ?c } LIMIT 1".to_owned(),
         format!("SELECT ?s {{ ?s {patterns} }}"),
     ] {
         let error = outcome(&dataset, &text).expect_err("a refused row");
@@ -302,6 +303,116 @@ fn ask_uses_candidate_witnesses_without_a_global_product() -> Result<(), RiftErr
     assert_eq!(
         outcome(&dataset, "ASK { ?s :kind ?k }")?,
         Ok(GraphAnswer::Boolean(true))
+    );
+    Ok(())
+}
+
+#[test]
+fn graph_order_without_a_slice_does_not_require_a_stable_sort_key() -> Result<(), RiftError> {
+    let dataset = functions(7, 64)?;
+    let function = symbol("f0");
+    for text in [
+        "CONSTRUCT { ?s :name 'seen' } WHERE { ?s :kind ?k }".to_owned(),
+        format!(
+            "DESCRIBE ?f WHERE {{ VALUES ?f {{ <{}> }} ?s :kind ?k }}",
+            function.as_str()
+        ),
+        format!("DESCRIBE <{}> WHERE {{ ?s :kind ?k }}", function.as_str()),
+    ] {
+        let Ok(GraphAnswer::Graph(expected)) = outcome(&dataset, &text)? else {
+            panic!("stable graph: {text}");
+        };
+        assert!(!expected.is_empty());
+        for order in ["ORDER BY ?k", "ORDER BY DESC(?k) OFFSET 0"] {
+            let ordered = format!("{text} {order}");
+            let Ok(GraphAnswer::Graph(actual)) = outcome(&dataset, &ordered)? else {
+                panic!("only the sort key varies: {ordered}");
+            };
+            assert_eq!(actual.len(), expected.len());
+            assert!(
+                expected.iter().all(|triple| actual.contains(triple)),
+                "{ordered}"
+            );
+        }
+    }
+    let sliced = "CONSTRUCT { ?s :name 'seen' } WHERE { ?s :kind ?k } ORDER BY ?k LIMIT 1";
+    assert_eq!(
+        outcome(&dataset, sliced)?,
+        Err(SymbolUnavailableReason::Selection)
+    );
+    Ok(())
+}
+
+#[test]
+fn construct_uses_only_the_variables_that_reach_the_graph() -> Result<(), RiftError> {
+    let dataset = functions(7, 64)?;
+    let text = "CONSTRUCT { ?s :name 'seen' } WHERE { ?s :kind ?k }";
+    let Ok(GraphAnswer::Graph(triples)) = outcome(&dataset, text)? else {
+        panic!("each candidate declares the same subject");
+    };
+    assert_eq!(triples.len(), 7);
+    for index in 0..7 {
+        let expected = symbol(&format!("f{index}/d"));
+        assert!(triples.iter().any(|triple| {
+            matches!(&triple.subject, oxrdf::NamedOrBlankNode::NamedNode(iri) if iri.as_str() == expected.as_str())
+                && triple.predicate.as_str() == "urn:rift:vocabulary:name"
+                && triple.object == oxrdf::Literal::from("seen")
+        }));
+    }
+    let ordered = format!("{text} ORDER BY ?s LIMIT 2 OFFSET 3");
+    let Ok(GraphAnswer::Graph(page)) = outcome(&dataset, &ordered)? else {
+        panic!("the ordered slice is stable");
+    };
+    assert_eq!(page.len(), 2);
+    for index in 3..5 {
+        let expected = symbol(&format!("f{index}/d"));
+        assert!(page.iter().any(|triple| {
+            matches!(&triple.subject, oxrdf::NamedOrBlankNode::NamedNode(iri) if iri.as_str() == expected.as_str())
+        }));
+    }
+    let fresh = "CONSTRUCT { [] :name 'seen' } WHERE { ?s :kind ?k }";
+    let Ok(GraphAnswer::Graph(triples)) = outcome(&dataset, fresh)? else {
+        panic!("each solution creates a blank node");
+    };
+    assert_eq!(triples.len(), 7);
+    assert!(triples.iter().all(|triple| triple.subject.is_blank_node()));
+    let hidden_sort = format!("{fresh} ORDER BY ?s LIMIT 2");
+    assert!(
+        matches!(outcome(&dataset, &hidden_sort)?, Ok(GraphAnswer::Graph(page)) if page.len() == 2)
+    );
+    let varying = "CONSTRUCT { ?s :kind ?k } WHERE { ?s :kind ?k }";
+    assert_eq!(
+        outcome(&dataset, varying)?,
+        Err(SymbolUnavailableReason::Selection)
+    );
+    Ok(())
+}
+
+#[test]
+fn describe_checks_the_outgoing_facts_of_selected_subjects() -> Result<(), RiftError> {
+    let dataset = functions(7, 64)?;
+    let function = symbol("f0");
+    let key = symbol("f0/d");
+    for text in [
+        format!("DESCRIBE <{}>", function.as_str()),
+        format!(
+            "DESCRIBE ?f WHERE {{ VALUES ?f {{ <{}> }} ?s :kind ?k }}",
+            function.as_str()
+        ),
+    ] {
+        let Ok(GraphAnswer::Graph(triples)) = outcome(&dataset, &text)? else {
+            panic!("the function always refers to its local: {text}");
+        };
+        assert!(triples.iter().any(|triple| {
+            matches!(&triple.subject, oxrdf::NamedOrBlankNode::NamedNode(iri) if iri.as_str() == function.as_str())
+                && triple.predicate.as_str() == "urn:rift:vocabulary:references"
+                && matches!(&triple.object, oxrdf::Term::NamedNode(iri) if iri.as_str() == key.as_str())
+        }));
+    }
+    let varying = format!("DESCRIBE <{}>", key.as_str());
+    assert_eq!(
+        outcome(&dataset, &varying)?,
+        Err(SymbolUnavailableReason::Selection)
     );
     Ok(())
 }

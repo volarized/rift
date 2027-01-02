@@ -98,6 +98,7 @@ fn finish_immediately(_session: &mut EngineSession) -> SessionFuture<'_, ()> {
 /// the graceful path that also asks each engine to exit first.
 #[derive(Debug)]
 pub struct EnginePool {
+    admission: Arc<Admission>,
     engines: BTreeMap<LspProcessKey, Arc<EngineSlot>>,
     served: BTreeMap<String, LspProcessKey>,
 }
@@ -183,6 +184,7 @@ impl EnginePool {
                 );
             }
         }
+        let admission = prior.map_or_else(Arc::default, |prior| Arc::clone(&prior.admission));
         let engines = definitions
             .into_iter()
             .map(|(key, configuration)| {
@@ -195,10 +197,13 @@ impl EnginePool {
                 let slot = reusable.unwrap_or_else(|| {
                     let (reported_state, _state_receiver) = watch::channel(LspState::Stopped);
                     Arc::new(EngineSlot {
+                        admission: Arc::clone(&admission),
+                        python_inputs: Arc::default(),
                         key: key.clone(),
                         configuration,
                         workspace_root: workspace_root.to_path_buf(),
                         state: Mutex::new(SlotState::default()),
+                        last_start_failure: std::sync::Mutex::default(),
                         owed: std::sync::Mutex::new(OwedChanges::default()),
                         reported_state,
                     })
@@ -207,9 +212,18 @@ impl EnginePool {
             })
             .collect();
         Self {
+            admission,
             engines,
             served: bindings,
         }
+    }
+
+    /// Connects this pool and its replacements to the server's shared memory budget.
+    pub fn set_python_budget(
+        &self,
+        reserve: impl Fn(u64) -> Result<PythonMemoryGuard, RiftError> + Send + Sync + 'static,
+    ) {
+        let _installed = self.admission.0.set(Box::new(reserve));
     }
 
     /// The slot serving `language`, absent when no engine claims its
@@ -362,18 +376,63 @@ impl EnginePool {
 /// its whole exchange, and a stop holds it across the engine's shutdown.
 const ENGINE_SLOT_LOCK: &str = "engine.slot";
 
+/// Admission for one internal process. The returned guard tests the shared
+/// budget while the process runs and releases the reservation on drop.
+pub type PythonMemoryGuard = Box<dyn Fn() -> bool + Send + Sync>;
+
+type AdmitPython = dyn Fn(u64) -> Result<PythonMemoryGuard, RiftError> + Send + Sync;
+#[derive(Default)]
+struct Admission(std::sync::OnceLock<Box<AdmitPython>>);
+
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Admission")
+    }
+}
+
+impl Admission {
+    fn reserve(&self) -> Result<PythonMemoryGuard, RiftError> {
+        const START_BYTES: u64 = 64 << 20;
+        rift_tracing::forget_memory_sample();
+        if let Some(reserve) = self.0.get() {
+            return reserve(START_BYTES);
+        }
+        // A standalone pool has no MCP operation budget.
+        let limit = rift_protocol::configuration::SERVER_MEMORY_DEFAULT;
+        if rift_tracing::server_memory_bytes().saturating_add(START_BYTES) > limit {
+            return rift_error::errors::core::server_memory_limit().fail();
+        }
+        Ok(Box::new(move || {
+            rift_tracing::server_memory_bytes() <= limit
+        }))
+    }
+}
+
 /// One accepted LSP process definition and the session state behind it.
 #[derive(Debug)]
 pub struct EngineSlot {
+    admission: Arc<Admission>,
+    pub(crate) python_inputs: Arc<crate::embedded::SlotInputs>,
     key: LspProcessKey,
     configuration: LspConfiguration,
     workspace_root: PathBuf,
     state: Mutex<SlotState>,
+    /// Readable at the deadline even while another request holds the slot for a restart.
+    last_start_failure: std::sync::Mutex<Option<RiftError>>,
     /// Changed files the live session was not told of yet. A std lock, taken
     /// only for a push or a take and never across an await, so a publication
     /// records changes without waiting for a request that holds `state`.
     owed: std::sync::Mutex<OwedChanges>,
     reported_state: watch::Sender<LspState>,
+}
+
+impl Drop for EngineSlot {
+    fn drop(&mut self) {
+        // Shutdown can be cancelled while it waits on an earlier slot. Only
+        // the last owner closes the window of a slot shared across pools.
+        let requests = self.state.get_mut().restarts.counts().take_refused(None);
+        self.report_refusals(requests);
+    }
 }
 
 /// Changed files one slot owes its live session, one classification per path.
@@ -503,27 +562,73 @@ impl Drop for RequestSessionGuard<'_> {
 struct RestartBudget {
     started: bool,
     spent: VecDeque<Instant>,
-    refused_at: Option<Instant>,
-    refused: u64,
+    refusals: Arc<std::sync::Mutex<Refusals>>,
+    report: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl RestartBudget {
+impl Drop for RestartBudget {
+    fn drop(&mut self) {
+        self.cancel_report();
+    }
+}
+
+/// A timer can take the count even while a request owns the session.
+#[derive(Debug, Default)]
+struct Refusals {
+    refused_at: Option<Instant>,
+    refused: u64,
+    /// The first refusal can name an exchange failure that a later start replaces.
+    failure: Option<RiftError>,
+}
+
+impl Refusals {
     /// Counts a refused request, and answers whether it is the first in this window.
-    fn refuse(&mut self, now: Instant) -> bool {
+    fn refuse(&mut self, now: Instant, failure: Option<&RiftError>) -> bool {
         let first = self.refused_at.is_none();
-        self.refused_at.get_or_insert(now);
+        if first {
+            self.refused_at = Some(now);
+            self.failure = failure.cloned();
+        }
         self.refused = self.refused.saturating_add(1);
         first
     }
 
     /// Takes the count once the reporting window ends, or when the slot stops.
-    fn take_refused(&mut self, end: Option<(Instant, Duration)>) -> Option<u64> {
+    fn take_refused(&mut self, end: Option<(Instant, Duration)>) -> Option<Self> {
         let began = self.refused_at?;
         if end.is_some_and(|(now, window)| now.saturating_duration_since(began) < window) {
             return None;
         }
-        self.refused_at = None;
-        Some(std::mem::take(&mut self.refused))
+        Some(std::mem::take(self))
+    }
+
+    fn record(&self, workspace: &Path, engine: &str, program: &str, attempts: u64) {
+        let failure = self.failure.as_ref();
+        rift_tracing::warn!(
+            component = "engine",
+            workspace = %workspace.display(),
+            engine,
+            program,
+            attempts,
+            requests = self.refused,
+            error = failure.map_or_else(String::new, ToString::to_string),
+            cause = failure.map_or_else(String::new, start_cause),
+            "language engine restart budget is spent for this window"
+        );
+    }
+}
+
+impl RestartBudget {
+    fn counts(&self) -> std::sync::MutexGuard<'_, Refusals> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cancel_report(&mut self) {
+        if let Some(task) = self.report.take() {
+            task.abort();
+        }
     }
 
     /// Claims one start against `policy`, `false` when the budget is spent.
@@ -787,6 +892,16 @@ enum AttemptEnd<T> {
     Spent(Transient<T>),
 }
 
+/// The operation and the final check of its cached imports share one deadline.
+async fn validated_operation<T>(
+    session: &mut EngineSession,
+    operation: &mut impl for<'a> FnMut(&'a mut EngineSession) -> SessionFuture<'a, Result<T, RiftError>>,
+) -> Result<T, RiftError> {
+    let answer = operation(session).await?;
+    session.refresh_internal_inputs(true).await?;
+    Ok(answer)
+}
+
 /// Runs one attempt, abandoning a walk's retry still in flight once the walk's deadline
 /// passes.
 ///
@@ -852,21 +967,29 @@ enum Answer<T> {
     Retry(Transient<T>),
 }
 
+/// The sources of a start failure, joined for the log record.
+fn start_cause(failure: &RiftError) -> String {
+    rift_error::causes(failure).join(": ")
+}
+
+/// A failure before the session is ready belongs to startup, including a failed
+/// write of `initialized`. Keep specific configuration refusals and spawn errors.
+fn launch_failure(program: &str, failure: RiftError) -> RiftError {
+    if failure.slug() == errors::lsp::engine_launch_failed::SLUG || !restart_may_help(&failure) {
+        return failure;
+    }
+    errors::lsp::engine_launch_failed()
+        .program(program)
+        .reason(failure.detail())
+        .source(failure)
+        .error()
+}
+
 /// Whether restarting the engine could change this failure's answer.
 ///
 /// A configuration error - an empty program, an absolute one - answers the
 /// same way every time, so it surfaces at once instead of spending the
 /// restart budget on a start that cannot succeed.
-/// The causes under one start failure, joined for a record.
-///
-/// An engine failure renders its registry text, which names the error and the
-/// caller's next step. The operating error behind it - the missing program, the
-/// refused permission - lives in the source chain alone, and that is what an
-/// operator reading `rift server logs` needs.
-fn start_cause(failure: &RiftError) -> String {
-    rift_error::causes(failure).join(": ")
-}
-
 fn restart_may_help(error: &RiftError) -> bool {
     error.slug() != errors::lsp::engine_program_empty::SLUG
         && error.slug() != errors::lsp::engine_program_absolute::SLUG
@@ -911,6 +1034,25 @@ impl EngineSlot {
             .await
     }
 
+    fn admission_failure(&self) -> RiftError {
+        self.last_start_failure()
+            .unwrap_or_else(|| errors::lsp::engine_analyzing().attempts(0_u64).error())
+    }
+
+    fn last_start_failure(&self) -> Option<RiftError> {
+        self.last_start_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn remember_start(&self, failure: Option<RiftError>) {
+        *self
+            .last_start_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = failure;
+    }
+
     async fn hold_for_walk(
         &self,
         deadline: EngineWalkDeadline,
@@ -919,12 +1061,12 @@ impl EngineSlot {
             return Ok(self.hold().await);
         };
         if Instant::now() >= cutoff {
-            return errors::lsp::engine_analyzing().attempts(0_u64).fail();
+            return Err(self.admission_failure());
         }
         // A timeout polls the lock first, so also check the clock after acquisition.
         match tokio::time::timeout_at(cutoff, self.hold()).await {
             Ok(held) if Instant::now() < cutoff => Ok(held),
-            _ => errors::lsp::engine_analyzing().attempts(0_u64).fail(),
+            _ => Err(self.admission_failure()),
         }
     }
 
@@ -934,9 +1076,8 @@ impl EngineSlot {
     /// down as a running session is.
     async fn end_session(self: Arc<Self>) {
         let mut held = self.hold().await;
-        if let Some(requests) = held.restarts.take_refused(None) {
-            self.record_restart_refusals(requests);
-        }
+        held.restarts.cancel_report();
+        self.report_refusals(held.restarts.counts().take_refused(None));
         // Both shutdowns are boxed: `EngineSession::shutdown` owns the session and its
         // bounded `shutdown` exchange (9,920 bytes on aarch64), and a request that
         // replaces a pool awaits this stop through `EnginePool::shutdown_replaced_by`.
@@ -1127,6 +1268,9 @@ impl EngineSlot {
     }
 
     fn readiness_failure(&self, cause: Option<&RiftError>) -> RiftError {
+        if let Some(known) = self.last_start_failure() {
+            return known;
+        }
         let state = *self.reported_state.borrow();
         let attempts = cause
             .and_then(|failure| {
@@ -1370,31 +1514,20 @@ impl EngineSlot {
         let mut session_generation = 0_u64;
         let mut reported = Box::pin(close_left_open(&mut *guarded.state)).await;
         loop {
-            let state = &mut *guarded.state;
-            let owed = self.take_owed();
-            let session = match state.session.take() {
-                Some(running) if !running.is_ended() && !owed.overflowed => {
-                    let running = state.session.insert(running);
-                    guarded.sending_owed_changes = true;
-                    let sent = owed.send(running).await;
-                    guarded.sending_owed_changes = false;
-                    if let Err(error) = sent {
-                        reported = Some(error);
-                        continue;
-                    }
-                    running
-                }
-                dead => {
-                    // A replacement opens nothing on its own, so `begin` runs on it
-                    // again, even when the session it replaces was still live.
-                    exchange_started = false;
-                    Box::pin(self.start_replacement(state, dead, reported.take())).await?
-                }
+            // Keep the replacement and reaping futures out of the caller's session type.
+            let exchange: SessionFuture<'_, _> = Box::pin(self.exchange_session(
+                &mut guarded,
+                &mut exchange_started,
+                &mut reported,
+                deadline,
+            ));
+            let Some(session) = exchange.await? else {
+                continue;
             };
             session.set_deadline(Some(deadline));
             if !exchange_started {
                 if let Err(error) = begin(session).await {
-                    if !session.is_ended() {
+                    if !session.is_ended() || self.embedded_wait_failure(&error) {
                         return error.fail();
                     }
                     reported = Some(error);
@@ -1404,7 +1537,8 @@ impl EngineSlot {
                 session_generation = session_generation.saturating_add(1);
             }
             self.report_readiness(session.readiness());
-            let attempted = Box::pin(attempt_within(&mut retrying, operation(session))).await;
+            let operation = validated_operation(session, &mut operation);
+            let attempted = Box::pin(attempt_within(&mut retrying, operation)).await;
             let ended = session.is_ended();
             if ended {
                 self.report_state(LspState::Failed);
@@ -1415,6 +1549,11 @@ impl EngineSlot {
             let absorbed = match attempted {
                 // A spent retry ends at the walk's deadline, so no wait fits after it and
                 // the loop ends below on the condition the retry was sent for.
+                // A dropped input check can leave a change notification unsent.
+                // Let the guard discard the child before another operation can run.
+                AttemptEnd::Spent(retried) if !session.is_intact() => {
+                    return self.exhausted(retried, attempt);
+                }
                 AttemptEnd::Spent(retried) => retried,
                 AttemptEnd::Completed(Ok(answer)) => {
                     match decide(session, session_generation, answer, final_attempt) {
@@ -1425,6 +1564,11 @@ impl EngineSlot {
                         }
                         Answer::Retry(absorbed) => absorbed,
                     }
+                }
+                AttemptEnd::Completed(Err(error))
+                    if ended && self.embedded_wait_failure(&error) =>
+                {
+                    return Err(error);
                 }
                 AttemptEnd::Completed(Err(error)) if ended => {
                     exchange_started = false;
@@ -1460,6 +1604,50 @@ impl EngineSlot {
             guarded.finished = true;
             return self.exhausted(absorbed, attempt);
         }
+    }
+
+    fn embedded_wait_failure(&self, error: &RiftError) -> bool {
+        self.configuration.embedded.is_some()
+            && matches!(
+                error.slug(),
+                rift_error::errors::lsp::engine_timed_out::SLUG
+                    | rift_error::errors::lsp::engine_analyzing::SLUG
+            )
+    }
+
+    async fn exchange_session<'state>(
+        &self,
+        guarded: &'state mut RequestSessionGuard<'_>,
+        exchange_started: &mut bool,
+        reported: &mut Option<RiftError>,
+        deadline: Instant,
+    ) -> Result<Option<&'state mut EngineSession>, RiftError> {
+        let state = &mut *guarded.state;
+        let owed = self.take_owed();
+        let session = match state.session.take() {
+            Some(running) if !running.is_ended() && !owed.overflowed => {
+                let running = state.session.insert(running);
+                guarded.sending_owed_changes = true;
+                let sent = owed.send(running).await;
+                if sent.is_ok() && !*exchange_started {
+                    running.set_deadline(Some(deadline));
+                    running.refresh_internal_inputs(false).await?;
+                }
+                guarded.sending_owed_changes = false;
+                if let Err(error) = sent {
+                    *reported = Some(error);
+                    return Ok(None);
+                }
+                running
+            }
+            dead => {
+                // A replacement opens nothing on its own, so `begin` runs on it
+                // again, even when the session it replaces was still live.
+                *exchange_started = false;
+                Box::pin(self.start_replacement(state, dead, reported.take(), deadline)).await?
+            }
+        };
+        Ok(Some(session))
     }
 
     /// What one absorbed condition surfaces once attempt bound is spent.
@@ -1521,51 +1709,43 @@ impl EngineSlot {
     /// running, and the next request waits for that start instead of claiming
     /// another. After the start it may find in flight, the loop claims at most
     /// `restart.attempts` + 1 starts, and a refused claim ends it. A refused claim
-    /// surfaces `reported` - the failure that sent the caller back here -
-    /// or an ended error when this call has no failure of its own
-    /// to report, which is the honest answer for a budget an earlier
-    /// request already spent.
-    ///
-    /// Every start that fails is recorded before this returns, cause included.
-    /// The refusal reaches the caller, and `rift server logs` is where the agent
-    /// holding that refusal looks for the program that could not run.
+    /// surfaces the last failed start, including one an earlier request waited for.
+    /// A session that started and then died keeps its own exchange error.
     async fn start_within_budget(
         &self,
         state: &mut SlotState,
-        mut reported: Option<RiftError>,
+        reported: Option<RiftError>,
+        deadline: Instant,
     ) -> Result<EngineSession, RiftError> {
         loop {
             if let Some(start) = state.starting.as_mut() {
-                let started = joined_start(start.await);
+                // The slot owns the restart. A caller whose deadline expires first
+                // can still report the last completed attempt and leave the task running.
+                let joined = if let Some(known) = self.last_start_failure() {
+                    match tokio::time::timeout_at(deadline, start).await {
+                        Ok(joined) => joined,
+                        Err(_) => return Err(known),
+                    }
+                } else {
+                    start.await
+                };
+                let started = joined_start(joined);
                 state.starting = None;
-                match self.settled_start(started) {
-                    ControlFlow::Break(outcome) => return outcome,
-                    ControlFlow::Continue(failure) => reported = Some(failure),
+                let started = started.map_err(|failure| self.start_failure(failure));
+                self.remember_start(started.as_ref().err().cloned());
+                if let ControlFlow::Break(outcome) = self.settled_start(started) {
+                    return outcome;
                 }
             }
             let now = Instant::now();
             let window = self.configuration.restart.window();
-            if let Some(requests) = state.restarts.take_refused(Some((now, window))) {
-                self.record_restart_refusals(requests);
-            }
+            self.report_refusals(state.restarts.counts().take_refused(Some((now, window))));
             let discarded = std::mem::take(&mut state.discarded);
             if !discarded && !state.restarts.claim(&self.configuration.restart, now) {
                 self.report_state(LspState::Failed);
-                let engine = self.name();
-                let surfaced = reported
-                    .as_ref()
-                    .map_or_else(String::new, ToString::to_string);
-                let cause = reported.as_ref().map_or_else(String::new, start_cause);
-                if state.restarts.refuse(now) {
-                    rift_tracing::warn!(
-                        component = "engine",
-                        engine,
-                        program = self.program(),
-                        attempts = self.configuration.restart.attempts,
-                        error = surfaced,
-                        cause,
-                        "language engine restart budget is spent for this window"
-                    );
+                let reported = self.last_start_failure().or(reported);
+                if state.restarts.counts().refuse(now, reported.as_ref()) {
+                    self.schedule_report(&mut state.restarts, now, window, reported.as_ref());
                 }
                 if let Some(reported) = reported {
                     return reported.fail();
@@ -1577,15 +1757,66 @@ impl EngineSlot {
         }
     }
 
-    /// Records the requests refused in one reporting window, or before shutdown.
-    fn record_restart_refusals(&self, requests: u64) {
-        rift_tracing::info!(
-            component = "engine",
-            engine = self.name(),
-            program = self.program(),
-            requests,
-            "language engine requests refused by the restart budget"
-        );
+    /// The first refusal starts one timer. An earlier timer that wakes late
+    /// can only close the window that ended at its own deadline.
+    fn schedule_report(
+        &self,
+        budget: &mut RestartBudget,
+        now: Instant,
+        window: Duration,
+        failure: Option<&RiftError>,
+    ) {
+        budget.cancel_report();
+        let counts = Arc::clone(&budget.refusals);
+        let engine = self.name().to_owned();
+        let program = self.start_program(failure);
+        let attempts = self.configuration.restart.attempts;
+        let workspace = self.workspace_root.clone();
+        let end = now + window;
+        budget.report = Some(tokio::spawn(async move {
+            tokio::time::sleep_until(end).await;
+            let mut held = counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(refusals) = held.take_refused(Some((end, window))) {
+                refusals.record(&workspace, &engine, &program, attempts);
+            }
+        }));
+    }
+
+    /// A start at the boundary or a slot ending can reach the count before the timer.
+    fn report_refusals(&self, pending: Option<Refusals>) {
+        if let Some(refusals) = pending {
+            refusals.record(
+                &self.workspace_root,
+                self.name(),
+                &self.start_program(refusals.failure.as_ref()),
+                self.configuration.restart.attempts,
+            );
+        }
+    }
+
+    /// A failed handshake prevents the whole session from starting. Preserve the cause
+    /// and identify the configuration without printing arguments or environment entries.
+    fn start_failure(&self, failure: RiftError) -> RiftError {
+        let setting = match &self.key {
+            LspProcessKey::Named(name) => format!("[lsp.{name}]"),
+            LspProcessKey::Inline(language) if language.contains(':') => {
+                format!("[languages.\"{language}\".lsp]")
+            }
+            LspProcessKey::Inline(language) => format!("[languages.{language}.lsp]"),
+        };
+        // A silent retry adds no diagnosis to the preceding concrete refusal.
+        if failure.slug() == errors::lsp::engine_timed_out::SLUG
+            && let Some(known) = self.last_start_failure()
+        {
+            return known;
+        }
+        let failure = launch_failure(self.program(), failure);
+        failure.with(rift_error::ErrorContext::new(
+            "setting",
+            format!("{setting} in `rift.toml`"),
+        ))
     }
 
     /// Settles what one start ended with: a session, or a failure no restart can fix,
@@ -1593,7 +1824,7 @@ impl EngineSlot {
     fn settled_start(
         &self,
         started: Result<EngineSession, RiftError>,
-    ) -> ControlFlow<Result<EngineSession, RiftError>, RiftError> {
+    ) -> ControlFlow<Result<EngineSession, RiftError>> {
         match started {
             Ok(session) => {
                 self.report_readiness(session.readiness());
@@ -1606,7 +1837,7 @@ impl EngineSlot {
             }
             Err(failure) => {
                 self.record_start_failure(&failure, true);
-                ControlFlow::Continue(failure)
+                ControlFlow::Continue(())
             }
         }
     }
@@ -1626,6 +1857,8 @@ impl EngineSlot {
         ) {
             (Some(engine), _) => {
                 let launch = self.embedded_launch(engine);
+                let admission = Arc::clone(&self.admission);
+                let inputs = Arc::clone(&self.python_inputs);
                 tokio::spawn(async move {
                     rift_tracing::traced!(
                         parent: &parent,
@@ -1634,7 +1867,10 @@ impl EngineSlot {
                         engine = engine_name,
                         program = program_name,
                         async move {
-                            Box::pin(crate::embedded::started_session(launch, &root)).await
+                            let guard = tokio::task::spawn_blocking(move || admission.reserve())
+                                .await
+                                .map_err(|_| rift_error::errors::core::server_memory_limit().error())??;
+                            Box::pin(crate::embedded::started_session(launch, &root, &inputs, guard)).await
                         }
                     )
                     .await
@@ -1660,6 +1896,7 @@ impl EngineSlot {
                     .package_manager
                     .expect("acceptance requires one engine selector");
                 let launch = self.package_manager_launch(manager);
+                let preserve_cause = self.last_start_failure().is_some();
                 let program_name = launch
                     .as_ref()
                     .map(|launch| launch.program.clone())
@@ -1671,7 +1908,18 @@ impl EngineSlot {
                         operation = "engine.start",
                         engine = engine_name,
                         program = program_name,
-                        async move { Box::pin(EngineSession::start(launch?, &root)).await }
+                        async move {
+                            let launch = launch?;
+                            let program = launch.program.clone();
+                            Box::pin(EngineSession::start(launch, &root)).await
+                                .map_err(|failure| {
+                                    if preserve_cause && failure.slug() == errors::lsp::engine_timed_out::SLUG {
+                                        failure
+                                    } else {
+                                        launch_failure(&program, failure)
+                                    }
+                                })
+                        }
                     )
                     .await
                 })
@@ -1679,7 +1927,14 @@ impl EngineSlot {
         }
     }
 
-    /// Configured executable or package manager named in start failure records.
+    /// A resolved package server can have a different name from its selector.
+    fn start_program(&self, failure: Option<&RiftError>) -> String {
+        failure
+            .and_then(|error| error.context().find(|(key, _)| *key == "program"))
+            .map_or_else(|| self.program().to_owned(), |(_, program)| program)
+    }
+
+    /// Configured executable or package manager before resolution.
     /// The start span records the installed executable selected for a package manager.
     fn program(&self) -> &str {
         match (
@@ -1706,7 +1961,7 @@ impl EngineSlot {
         rift_tracing::warn!(
             component = "engine",
             engine = self.name(),
-            program = self.program(),
+            program = self.start_program(Some(failure)),
             retrying,
             error = %failure,
             cause = start_cause(failure),
@@ -1732,14 +1987,14 @@ impl EngineSlot {
             search.as_deref(),
         )
         .ok_or_else(|| {
+            let reason = format!(
+                "installed language server for package manager {} is unavailable",
+                manager.as_str()
+            );
             errors::lsp::engine_launch_failed()
-                .source(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "installed language server for package manager {} is unavailable",
-                        manager.as_str()
-                    ),
-                ))
+                .program(manager.as_str())
+                .reason(reason.as_str())
+                .source(std::io::Error::new(std::io::ErrorKind::NotFound, reason))
                 .error()
         })?;
         let mut launch = self.launch(&command);
@@ -1808,13 +2063,14 @@ impl EngineSlot {
         state: &'state mut SlotState,
         replaced: Option<EngineSession>,
         reported: Option<RiftError>,
+        deadline: Instant,
     ) -> Result<&'state mut EngineSession, RiftError> {
         if let Some(replaced) = replaced {
             // Boxed: a reap awaits the session's shutdown request.
             Box::pin(self.reap(replaced)).await;
         }
         // Boxed: a start's wait and its failure records stay out of every exchange's future.
-        let started = Box::pin(self.start_within_budget(state, reported)).await?;
+        let started = Box::pin(self.start_within_budget(state, reported, deadline)).await?;
         Ok(state.session.insert(started))
     }
 
@@ -1938,8 +2194,8 @@ mod tests {
             )
             .await
             .expect_err("a program that cannot start answers nothing");
-        drop(recorder);
         pool.shutdown().await;
+        drop(recorder);
         (failure, drain.queued_records())
     }
 
@@ -2045,15 +2301,58 @@ mod tests {
             BTreeMap::from([(key.clone(), configuration)]),
             BTreeMap::from([("typescript".to_owned(), key.clone())]),
         );
-        let version = pool
+        let slot = pool.engine_by_key(&key).ok_or("missing slot")?;
+        slot.remember_start(Some(
+            slot.start_failure(errors::lsp::engine_ended().error()),
+        ));
+        let version = slot
+            .request(
+                |session| Box::pin(async move { Ok(session.document_version()) }),
+                read_deadline(),
+            )
+            .await?;
+        assert!(slot.last_start_failure().is_none());
+        assert_eq!(version, 0);
+        pool.shutdown().await;
+        let refusal =
+            r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32603,"message":"toolchain unavailable"}}"#;
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf 'Content-Length: {}\\r\\n\\r\\n%s' '{}'\nsleep 0.2\n",
+                refusal.len(),
+                refusal
+            ),
+        )?;
+        let mut broken = table("server");
+        broken.command = None;
+        broken.package_manager = Some(LspPackageManager::Npm);
+        broken.restart.attempts = 0;
+        let pool = EnginePool::new(
+            directory.path(),
+            BTreeMap::from([(key.clone(), broken)]),
+            BTreeMap::from([("typescript".to_owned(), key.clone())]),
+        );
+        let error = pool
             .engine_by_key(&key)
             .ok_or("missing slot")?
             .request(
                 |session| Box::pin(async move { Ok(session.document_version()) }),
                 read_deadline(),
             )
-            .await?;
-        assert_eq!(version, 0);
+            .await
+            .expect_err("the installed server refused initialize");
+        assert_eq!(
+            error.detail().matches("typescript-language-server").count(),
+            1,
+            "{error}"
+        );
+        let slot = pool.engine_by_key(&key).ok_or("missing slot")?;
+        assert!(
+            slot.start_program(Some(&error))
+                .ends_with("typescript-language-server")
+        );
+        assert!(error.detail().contains("toolchain unavailable"), "{error}");
         pool.shutdown().await;
         Ok(())
     }
@@ -2184,8 +2483,136 @@ mod tests {
         );
     }
 
-    /// Every file can ask the same failed engine; the warning is per window and the summary
-    /// counts all requests refused before the slot stops.
+    async fn refuse_three_restarts(slot: &EngineSlot) -> tokio::sync::MutexGuard<'_, SlotState> {
+        let mut state = slot.state.lock().await;
+        state.restarts.started = true;
+        for _ in 0..3 {
+            assert!(
+                slot.start_within_budget(&mut state, None, read_deadline())
+                    .await
+                    .is_err()
+            );
+        }
+        state
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_pool_shutdown_reports_the_next_engines_refusals_once() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let first = LspProcessKey::named("a");
+        let next = LspProcessKey::named("b");
+        let mut configuration = table(MISSING_PROGRAM);
+        configuration.restart.attempts = 0;
+        let window = configuration.restart.window();
+        let pool = EnginePool::new(
+            directory.path(),
+            BTreeMap::from([
+                (first.clone(), configuration.clone()),
+                (next.clone(), configuration),
+            ]),
+            BTreeMap::new(),
+        );
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .install()
+            .expect("capture engine records");
+        let slot = pool.engine_by_key(&next).expect("second engine");
+        drop(refuse_three_restarts(slot).await);
+
+        let replacement = pool.reconfigure(directory.path(), BTreeMap::new(), BTreeMap::new());
+        let held = pool
+            .engine_by_key(&first)
+            .expect("first engine")
+            .state
+            .lock()
+            .await;
+        // Poll shutdown once while the first engine is busy, then cancel it.
+        tokio::select! {
+            biased;
+            () = pool.shutdown_replaced_by(&replacement) => panic!("the first engine is busy"),
+            () = std::future::ready(()) => {}
+        }
+        drop(held);
+        let mut reports = || {
+            drain
+                .queued_records()
+                .into_iter()
+                .filter(|record| record.message().contains("restart budget"))
+                .collect::<Vec<_>>()
+        };
+        assert!(reports().is_empty());
+        drop(pool);
+        let sent = reports();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].level(), "warn");
+        assert_eq!(fields(&sent[0])["engine"], "b");
+        assert_eq!(fields(&sent[0])["requests"], "3");
+        tokio::time::advance(window).await;
+        tokio::task::yield_now().await;
+        assert!(reports().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_engine_reports_refusals_at_the_end_of_the_window() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let key = LspProcessKey::named("rust");
+        let mut configuration = table(MISSING_PROGRAM);
+        configuration.restart.attempts = 0;
+        let window = configuration.restart.window();
+        let pool = EnginePool::new(
+            directory.path(),
+            BTreeMap::from([(key.clone(), configuration)]),
+            BTreeMap::from([("rust".to_owned(), key.clone())]),
+        );
+        let slot = pool.engine_by_key(&key).expect("engine");
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .install()
+            .expect("capture engine records");
+        let mut state = refuse_three_restarts(slot).await;
+        let message = "restart budget";
+        tokio::task::yield_now().await;
+        let before = drain.queued_records();
+        assert!(before.iter().all(|r| !r.message().contains(message)));
+        // A request can still own the slot. Reporting must need no exchange or shutdown.
+        tokio::time::advance(window + Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        let ended = drain.queued_records();
+        let report = naming(&ended, message);
+        assert_eq!(report.level(), "warn");
+        assert_eq!(
+            report.message(),
+            "language engine restart budget is spent for this window"
+        );
+        assert_eq!(fields(report)["requests"], "3");
+        assert_eq!(fields(report)["program"], MISSING_PROGRAM);
+        assert_eq!(fields(report)["engine"], "rust");
+        assert_eq!(
+            ended
+                .iter()
+                .filter(|r| r.message().contains(message))
+                .count(),
+            1
+        );
+        assert!(
+            slot.start_within_budget(&mut state, None, read_deadline())
+                .await
+                .is_err()
+        );
+        drop(state);
+        pool.shutdown().await;
+        tokio::time::advance(window + Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        let stopped = drain.queued_records();
+        assert_eq!(fields(naming(&stopped, message))["requests"], "1");
+        assert_eq!(
+            stopped
+                .iter()
+                .filter(|r| r.message().contains(message))
+                .count(),
+            1
+        );
+    }
+
+    /// A warning filtered by level still names the cause and the count for the whole window.
     #[tokio::test]
     async fn repeated_failed_engine_requests_share_one_warning_and_a_count() {
         let directory = tempfile::tempdir().expect("workspace");
@@ -2214,12 +2641,25 @@ mod tests {
         }
         pool.shutdown().await;
         let records = drain.queued_records();
-        let warnings = records.iter().filter(|record| {
-            record.message() == "language engine restart budget is spent for this window"
-        });
-        assert_eq!(warnings.count(), 1);
-        let summary = naming(&records, "requests refused by the restart budget");
-        assert_eq!(fields(summary)["requests"], "8");
+        let budget = records
+            .iter()
+            .filter(|record| record.message().contains("restart budget"))
+            .collect::<Vec<_>>();
+        let [warning] = budget.as_slice() else {
+            panic!("expected one restart budget record: {budget:?}");
+        };
+        assert_eq!(warning.level(), "warn");
+        assert_eq!(
+            warning.message(),
+            "language engine restart budget is spent for this window"
+        );
+        let counts = fields(warning);
+        assert_eq!(counts["requests"], "8");
+        assert_eq!(counts["attempts"], "0");
+        assert_eq!(counts["engine"], "rust");
+        assert_eq!(counts["program"], MISSING_PROGRAM);
+        assert_eq!(counts["workspace"], directory.path().display().to_string());
+        assert!(warning.fields().contains(&missing_program_cause()));
     }
 
     /// A program no restart can fix returns at once, and records before it does. That arm
@@ -2618,6 +3058,60 @@ done
         assert!(state.session.is_none(), "no session outlives the shutdown");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_restart_reports_its_own_previous_failure_at_the_deadline() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let key = LspProcessKey::named("rust");
+        let pool = EnginePool::new(
+            directory.path(),
+            BTreeMap::from([(key.clone(), table("server"))]),
+            BTreeMap::from([("rust".to_owned(), key.clone())]),
+        );
+        let slot = pool.engine_by_key(&key).expect("engine");
+        let mut state = SlotState::default();
+        for method in ["initialize", "initialized"] {
+            let timeout = errors::lsp::engine_timed_out()
+                .method(method)
+                .timeout_ms(500_u64)
+                .error();
+            let refused = slot.start_failure(timeout);
+            assert_eq!(refused.slug(), errors::lsp::engine_launch_failed::SLUG);
+            assert!(refused.detail().contains(method));
+        }
+        let failure = slot.start_failure(
+            errors::lsp::engine_refused_terminal()
+                .method("initialize")
+                .code(-32603_i64)
+                .message("toolchain unavailable")
+                .error(),
+        );
+        slot.remember_start(Some(failure.clone()));
+        let later = slot.start_failure(
+            errors::lsp::engine_timed_out()
+                .method("initialize")
+                .timeout_ms(500_u64)
+                .error(),
+        );
+        assert_eq!(later.to_string(), failure.to_string());
+        assert_eq!(slot.admission_failure().to_string(), failure.to_string());
+        state.starting = Some(tokio::spawn(std::future::pending()));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let Err(refused) = slot.start_within_budget(&mut state, None, deadline).await else {
+            panic!("a pending start has no session");
+        };
+        assert_eq!(Instant::now(), deadline);
+        assert_eq!(refused.to_string(), failure.to_string());
+        assert!(refused.detail().contains("toolchain unavailable"));
+        assert!(refused.detail().contains("[lsp.rust]"));
+        let start = state
+            .starting
+            .take()
+            .expect("the next caller still owns the start");
+        assert!(!start.is_finished());
+        start.abort();
+        pool.shutdown().await;
+    }
+
     fn table(program: &str) -> LspConfiguration {
         LspConfiguration {
             command: Some(CommandInput::Program(program.to_owned())),
@@ -2917,22 +3411,27 @@ done
 
     #[test]
     fn restart_refusals_are_counted_once_per_window_and_flushed_at_stop() {
-        let mut budget = RestartBudget::default();
+        let mut budget = Refusals::default();
         let start = Instant::now();
         let window = Duration::from_secs(60);
-        assert!(budget.refuse(start));
+        assert!(budget.refuse(start, None));
         for _request in 0..100 {
-            assert!(!budget.refuse(start));
+            assert!(!budget.refuse(start, None));
         }
-        assert_eq!(budget.take_refused(Some((start, window))), None);
+        assert!(budget.take_refused(Some((start, window))).is_none());
         assert_eq!(
-            budget.take_refused(Some((start + window, window))),
+            budget
+                .take_refused(Some((start + window, window)))
+                .map(|report| report.refused),
             Some(101)
         );
-        assert!(budget.refuse(start + window));
-        assert!(!budget.refuse(start + window));
-        assert_eq!(budget.take_refused(None), Some(2));
-        assert_eq!(budget.take_refused(None), None);
+        assert!(budget.refuse(start + window, None));
+        assert!(!budget.refuse(start + window, None));
+        assert_eq!(
+            budget.take_refused(None).map(|report| report.refused),
+            Some(2)
+        );
+        assert!(budget.take_refused(None).is_none());
     }
 
     #[test]

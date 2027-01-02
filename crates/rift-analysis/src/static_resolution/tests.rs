@@ -1,7 +1,8 @@
+mod conditional;
 mod python_errors;
 
 std::thread_local! {
-    pub(super) static PRIMARY_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static PRIMARY_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PRIMARY_BATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -2108,6 +2109,13 @@ fn resolution_with_contents(
                     namespaces.scoped_anchors.remove(source.path.as_str()),
                 )
                 .with_module(namespaces.rust_modules.remove(source.path.as_str()))
+                .with_rust_package(namespaces.rust_packages.get(source.path.as_str()).cloned())
+                .with_rust_replaced_scopes(
+                    namespaces
+                        .rust_replaced_scopes
+                        .remove(source.path.as_str())
+                        .unwrap_or_default(),
+                )
                 .with_logical_declarations(
                     namespaces
                         .mappings
@@ -2117,25 +2125,7 @@ fn resolution_with_contents(
         })
         .collect::<Vec<_>>();
     if ShippedLanguage::of(&language) == Some(ShippedLanguage::Rust) {
-        let placements = placed
-            .iter()
-            .map(|placed| &placed.placement)
-            .collect::<Vec<_>>();
-        let mut aliases = crate::analyzer::module::placed_aliases(
-            &input,
-            &mut namespaces,
-            &selected,
-            &placements,
-            None,
-            || panic!("invalid fixture export"),
-        )
-        .expect("fixture aliases");
-        for placed in &mut placed {
-            placed.placement = placed
-                .placement
-                .clone()
-                .with_aliases(aliases.remove(placed.path.as_str()).unwrap_or_default());
-        }
+        place_fixture_aliases(&input, &mut namespaces, &selected, &mut placed);
     }
     let semantics = fixture_semantics(&placed, earlier);
     let placements = placed
@@ -2165,6 +2155,33 @@ fn resolution_with_contents(
     let resolution = pass(semantics.graph(), &documents, &input);
     let resolution = project_targets(resolution, semantics.graph());
     (semantics, resolution)
+}
+
+fn place_fixture_aliases(
+    input: &ModulePlacementInput<'_>,
+    namespaces: &mut crate::analyzer::module::PreparedModule,
+    selected: &[SelectedFile<'_>],
+    placed: &mut [PlacedFacts<'_>],
+) {
+    let placements = placed
+        .iter()
+        .map(|placed| &placed.placement)
+        .collect::<Vec<_>>();
+    let mut aliases = crate::analyzer::module::placed_aliases(
+        input,
+        namespaces,
+        selected,
+        &placements,
+        None,
+        || panic!("invalid fixture export"),
+    )
+    .expect("fixture aliases");
+    for placed in placed {
+        placed.placement = placed
+            .placement
+            .clone()
+            .with_aliases(aliases.remove(placed.path.as_str()).unwrap_or_default());
+    }
 }
 
 /// Rebuilding the rows drops the primary rows a replay holds weakly, so rows that need no
@@ -2453,6 +2470,47 @@ fn javascript_js_modules_follow_the_nearest_explicit_package_mode() {
 }
 
 #[test]
+fn javascript_package_lookups_share_the_importing_files_scope() {
+    use super::javascript::{ImportKind, SCOPE_READS};
+
+    resolution_by(
+        "javascript",
+        &[
+            ("src/lib/main.js", "export function main() {}"),
+            ("run.js", "export function run() {}"),
+        ],
+        &[(
+            "package.json",
+            r#"{"type":"module","name":"tasks","exports":"./run.js"}"#,
+        )],
+        &|graph, documents, namespace| {
+            let mut work = super::Work::new();
+            let index =
+                super::Index::new(graph, (documents, &[]), namespace, &mut work).expect("index");
+            let from = index.files.get("src/lib/main.js").expect("importer");
+            SCOPE_READS.set(0);
+            let lookup = |name| {
+                super::javascript_exports::package_module_file(
+                    &index.files,
+                    &index.javascript,
+                    from,
+                    name,
+                    ImportKind::Static,
+                    &mut super::Work::new(),
+                )
+                .map(|file| file.document.path.as_str())
+            };
+            for _ in 0..32 {
+                assert_eq!(lookup("tasks"), Some("run.js"));
+                assert_eq!(lookup("unrelated"), None);
+            }
+            assert_eq!(SCOPE_READS.get(), 1);
+            resolve_unshared(graph, documents, namespace)
+        },
+    );
+}
+
+#[test]
 fn typescript_1738_json_module_imports_keep_the_written_file() {
     for options in [
         r#"{"moduleResolution":"NodeNext","resolveJsonModule":true}"#,
@@ -2669,18 +2727,16 @@ fn javascript_dynamic_imports_from_commonjs_use_the_esm_loader() {
         ]);
         assert_eq!(found, expected, "{config:?}: {:?}", labelled(&result));
         for edge in imports {
+            let owner = if target(edge).ends_with("/other") {
+                "main#load"
+            } else if edge.binding.unit().key().as_str() == "control.mjs" {
+                "control"
+            } else {
+                "main#loaded"
+            };
             assert_eq!(
-                edge.edge_from.as_ref().expect("importing file").as_str(),
-                format!(
-                    "rift://symbol/javascript/{}",
-                    edge.binding
-                        .unit()
-                        .key()
-                        .as_str()
-                        .rsplit_once('.')
-                        .expect("file")
-                        .0
-                )
+                edge.edge_from.as_ref().expect("importer").as_str(),
+                format!("rift://symbol/javascript/{owner}")
             );
         }
     }
@@ -3703,7 +3759,7 @@ fn captured_static_replay_follows_an_installed_package_entry_language() {
     // Only the installed manifest changes: the importer's source and syntax stay the same.
     for (entry, target) in [
         ("./entry.js", "rift://symbol/javascript/pkg#run"),
-        ("./entry.ts", "rift://symbol/typescript/pkg#run"),
+        ("./entry.ts", "rift://symbol/javascript/pkg#run"),
     ] {
         let manifest = format!("{{\"name\":\"pkg\",\"exports\":\"{entry}\"}}");
         let metadata = [
@@ -4864,7 +4920,7 @@ fn a_name_bound_in_many_scopes_resolves_to_its_innermost_binding() {
 }
 
 #[test]
-fn many_conditional_items_leave_only_the_inactive_ones_out() {
+fn many_conditional_items_keep_calls_to_unconditional_targets() {
     // More conditional items than a lookup reads in order: nested and sibling items.
     let mut source = String::from("fn leaf() {}\n");
     for item in 0..24 {
@@ -4884,8 +4940,8 @@ fn many_conditional_items_leave_only_the_inactive_ones_out() {
     );
 
     let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
-    // One call from each active module and one from `root`; none from an inactive item.
-    assert_eq!(found.len(), 25);
+    // Three calls per group, with one more from the root.
+    assert_eq!(found.len(), 73);
     assert!(
         found
             .iter()
@@ -6505,7 +6561,10 @@ fn test_rust_enclosing_trait_calls_keep_the_implementation_binding() {
         u64::try_from(start).expect("start")
     );
     assert_eq!(binding.range().end(), u64::try_from(end).expect("end"));
-    assert_eq!(target(call), "rift://symbol/rust/fixture#Error/make");
+    assert_eq!(
+        target(call),
+        "rift://symbol/rust/fixture#Error/make@trait(t::A)"
+    );
 }
 
 #[test]
@@ -6839,13 +6898,18 @@ fn test_rust_default_feature_conditions_preserve_exact_call_source_and_target() 
         &[("Cargo.toml", manifest)],
     );
     let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
-    assert_eq!(found.len(), 1);
-    assert_eq!(source_of(found[0], source), "leaf()");
-    assert_eq!(target(found[0]), "rift://symbol/rust/fixture#leaf");
-    assert_eq!(
-        found[0].binding.range().start(),
-        u64::try_from(source.rfind("leaf()").expect("active call")).expect("offset")
+    assert_eq!(found.len(), 2);
+    let sites = source.match_indices("leaf();").map(|(at, _)| at as u64);
+    assert!(
+        found
+            .iter()
+            .map(|call| call.binding.range().start())
+            .eq(sites)
     );
+    for call in found {
+        assert_eq!(source_of(call, source), "leaf()");
+        assert_eq!(target(call), "rift://symbol/rust/fixture#leaf");
+    }
 }
 
 #[test]
@@ -7980,5 +8044,602 @@ mod workspace_package_resolution {
                 "{pin}"
             );
         }
+    }
+}
+
+#[test]
+fn unbound_imports_use_their_loader_and_count_unresolved_sites() {
+    use rift_protocol::read::EdgeKind;
+    let metadata = [(
+        "package.json",
+        r#"{"name":"app","dependencies":{"beacon":"1"}}"#,
+    )];
+    for (language, esm, common) in [
+        ("javascript", "app.mjs", "use.cjs"),
+        ("typescript", "app.mts", "use.cts"),
+    ] {
+        let result = resolution(
+            language,
+            &[
+                (
+                    esm,
+                    "import './leaf.js'; import 'beacon'; import 'beacon/a'; import 'node:fs'; import 'missing'; export async function load(name) { await import(name); await import('fs'); await import('beacon'); const { a } = await import('beacon/a'); await import('./leaf.js'); }",
+                ),
+                (
+                    common,
+                    "require('./leaf.js'); require('./helper.cjs'); require('beacon'); require('beacon/a'); require('fs'); require(name); function local(require) { require('hidden'); }",
+                ),
+                ("leaf.js", "export const a = 1;"),
+                (
+                    "helper.cjs",
+                    "var helper = { value: 1 }; module.exports = helper;",
+                ),
+            ],
+            &metadata,
+        );
+        let imports = result
+            .external
+            .iter()
+            .filter(|site| site.role == ReferenceRole::Import)
+            .collect::<Vec<_>>();
+        assert_eq!(imports.len(), 9, "{language} {imports:?}");
+        for suffix in ["/fs", "/beacon", "/beacon/a"] {
+            let sites = imports
+                .iter()
+                .filter(|site| site.target.as_str().ends_with(suffix))
+                .collect::<Vec<_>>();
+            assert_eq!(sites.len(), 3);
+            assert_eq!(
+                sites
+                    .iter()
+                    .filter(|site| site
+                        .edge_from
+                        .as_ref()
+                        .is_some_and(|id| id.as_str().ends_with("#load")))
+                    .count(),
+                1
+            );
+        }
+        // leaf.js uses ESM syntax. Static and dynamic imports load it, while
+        // require can load the CommonJS helper but cannot claim the ESM file.
+        let mut local = result
+            .occurrences
+            .iter()
+            .filter(|site| site.role == ReferenceRole::Import)
+            .map(|site| {
+                let file = site.binding.unit().key().as_str();
+                let imported = target(site).rsplit('/').next().expect("module name");
+                (file, imported)
+            })
+            .collect::<Vec<_>>();
+        local.sort_unstable();
+        assert_eq!(
+            local,
+            [(esm, "leaf"), (esm, "leaf"), (common, "helper")],
+            "{language}"
+        );
+        // The missing package, two computed names and the incompatible require.
+        assert_eq!(result.omitted.get(&EdgeKind::Imports), Some(&4));
+    }
+}
+
+#[test]
+fn empty_imports_and_wrapped_requires_belong_to_their_written_sites() {
+    let result = resolution(
+        "javascript",
+        &[
+            (
+                "app.mjs",
+                "import {} from 'node:fs'; export const load = import('node:fs');",
+            ),
+            (
+                "other.cjs",
+                "(require('node:fs')); function f(require) { (require('node:fs')); }",
+            ),
+        ],
+        &[],
+    );
+    let mut owners = result
+        .external
+        .iter()
+        .filter(|site| site.role == ReferenceRole::Import && site.target.as_str().ends_with("/fs"))
+        .map(|site| site.edge_from.as_ref().expect("importer").as_str())
+        .collect::<Vec<_>>();
+    owners.sort_unstable();
+    assert_eq!(
+        owners,
+        [
+            "rift://symbol/javascript/app",
+            "rift://symbol/javascript/app#load",
+            "rift://symbol/javascript/other"
+        ]
+    );
+}
+
+#[test]
+fn rust_unfinished_body_preserves_calls_and_reexports() {
+    use rust_read_values::{ROOT, calls_in};
+    let path = "src/lib.rs";
+    let source = "pub mod other; pub use other::leaf; fn run() { leaf(); } pub(crate) fn draft() {";
+    let files = [
+        (path, source),
+        (
+            "src/other.rs",
+            "pub fn leaf() {} fn run() { crate::leaf(); }",
+        ),
+    ];
+    assert_eq!(
+        calls_in(&files, path, "leaf()"),
+        [format!("{ROOT}/other#leaf")]
+    );
+    assert_eq!(
+        calls_in(&files, "src/other.rs", "crate::leaf()"),
+        [format!("{ROOT}/other#leaf")]
+    );
+    let broken = "mod other; use other::leaf; fn run() { leaf(); } use other::{";
+    assert!(calls_in(&[(path, broken), files[1]], path, "leaf()").is_empty());
+}
+
+#[test]
+fn rust_element_receivers_follow_the_selected_value() {
+    use rust_read_values::{assert_calls, calls};
+    for (input, body, site) in [
+        ("xs:Vec<K>", "for item in xs { item.go(); }", "item.go()"),
+        (
+            "xs:Vec<K>",
+            "for item in xs.iter() { item.go(); }",
+            "item.go()",
+        ),
+        ("xs:&[K]", "for item in xs { item.go(); }", "item.go()"),
+        (
+            "xs:Vec<K>",
+            "let it=xs.iter(); for item in it {item.go();}",
+            "item.go()",
+        ),
+        ("xs:Vec<K>", "xs[0].go();", "xs[0].go()"),
+        ("xs:[K;2], i:usize", "xs[i].go();", "xs[i].go()"),
+        ("x:Option<K>", "x.unwrap().go();", "x.unwrap().go()"),
+        ("x:Result<K,E>", "x.unwrap().go();", "x.unwrap().go()"),
+    ] {
+        assert_calls(&format!("pub fn run({input}){{{body}}}"), site, "K/go");
+    }
+    assert_calls(
+        "trait Extra {fn unwrap(self)->J;} impl Extra for String {fn unwrap(self)->J{J}} fn run(x:Option<K>){x.unwrap().go();}",
+        "x.unwrap().go()",
+        "K/go",
+    );
+    assert_calls(
+        "fn run(xs:Vec<J>){let it=xs.iter(); for item in it {item.go();}}",
+        "item.go()",
+        "J/go",
+    );
+    for index in ["0..2", "..", "unknown()"] {
+        let site = format!("xs[{index}].go()");
+        assert!(calls(&format!("pub fn run(xs: Vec<K>){{ {site}; }}"), &site).is_empty());
+    }
+    assert_calls(
+        "pub struct Option<T>(T); impl<T> Option<T>{fn unwrap(self)->J{J}} pub fn run(x:Option<K>){x.unwrap().go();}",
+        "x.unwrap().go()",
+        "J/go",
+    );
+}
+
+#[test]
+fn rust_generic_returns_use_the_parameter_of_the_callee() {
+    use rust_read_values::{assert_calls, calls};
+    let methods = "pub struct Pair<A,B>(A,B); impl<X,Y> Pair<Y,X>{ fn take(self)->X{self.1} }
+ pub fn run(pair:Pair<J,K>){pair.take().go();}";
+    assert_calls(methods, "pair.take().go()", "K/go");
+    for (ty, answer) in [("K", "K/go"), ("J", "J/go")] {
+        assert_calls(
+            &format!(
+                "fn id<T>(_: fn(), value:T)->T{{value}} pub fn run(helper:fn(), k:{ty}){{id(helper, /* x */ k).go();}}"
+            ),
+            "id(helper, /* x */ k).go()",
+            answer,
+        );
+    }
+    assert_calls(
+        "fn id<T>(v:T)->T {v} pub fn run(k:K){id(k).go();}",
+        "id(k).go()",
+        "K/go",
+    );
+    assert_calls(
+        "fn make<T>()->T{loop{}} pub fn run(){make::<J>().go();}",
+        "make::<J>().go()",
+        "J/go",
+    );
+    assert!(
+        calls(
+            "fn make<T>()->T{loop{}} pub fn run(){make().go();}",
+            "make().go()"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn rust_exported_macro_example_keeps_both_spellings() {
+    let source = r"
+#[macro_export]
+macro_rules! m { ($e:expr) => { $e } }
+pub fn a() -> u8 { m!(1) }
+pub fn c() -> u8 { crate::m!(2) }
+";
+    let result = resolution(
+        "rust",
+        &[("src/lib.rs", source)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    let mut sites = calls(&result, "src/lib.rs")
+        .map(|edge| {
+            assert_eq!(target(edge), "rift://symbol/rust/fixture#m");
+            source_of(edge, source)
+        })
+        .collect::<Vec<_>>();
+    sites.sort_unstable();
+    assert_eq!(sites, ["crate::m!(2)", "m!(1)"]);
+}
+
+#[test]
+fn rust_missing_macro_calls_count_each_active_invocation_without_definitions() {
+    let source = r"
+fn earlier() { let _ = pick!(); }
+#[macro_use] mod defs;
+fn later() { let _ = pick!(); missing!(); somewhere::pick!(); crate::absent!(); }
+#[cfg(any())] fn off() { missing!(); }
+";
+    let result = resolution(
+        "rust",
+        &[
+            ("src/lib.rs", source),
+            ("src/defs.rs", "macro_rules! pick { () => { 1 }; }"),
+        ],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    let sites = calls(&result, "src/lib.rs")
+        .map(|edge| {
+            assert_eq!(target(edge), "rift://symbol/rust/fixture/defs#pick");
+            edge.binding.range().start()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sites,
+        [u64::try_from(source.rfind("pick!(); missing").expect("later pick")).expect("offset")]
+    );
+    // Four active omissions and one unresolved invocation inside the inactive function.
+    assert_eq!(result.omitted.get(&super::EdgeKind::Calls), Some(&5));
+    let active = resolution(
+        "rust",
+        &[
+            (
+                "src/lib.rs",
+                source.split("#[cfg(any())]").next().expect("active source"),
+            ),
+            ("src/defs.rs", "macro_rules! pick { () => { 1 }; }"),
+        ],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    assert_eq!(active.omitted.get(&super::EdgeKind::Calls), Some(&4));
+}
+
+#[test]
+fn rust_macro_use_continues_only_after_proving_absence() {
+    let source = "#[macro_use] mod a; #[macro_use] mod b; pub fn run() { pick!(); }";
+    for (second, owner) in [
+        ("macro_rules! other { () => {} }", Some("a")),
+        ("macro_rules! pick { () => {} }", Some("b")),
+        ("install!();", None),
+    ] {
+        let result = resolution(
+            "rust",
+            &[
+                ("src/lib.rs", source),
+                ("src/a.rs", "macro_rules! pick { () => {} }"),
+                ("src/b.rs", second),
+            ],
+            &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+        );
+        let actual = calls(&result, "src/lib.rs").map(target).collect::<Vec<_>>();
+        let expected = owner.map(|name| format!("rift://symbol/rust/fixture/{name}#pick"));
+        assert_eq!(
+            actual,
+            expected.as_deref().into_iter().collect::<Vec<_>>(),
+            "{second}"
+        );
+        if owner.is_none() {
+            assert_eq!(result.omitted.get(&super::EdgeKind::Calls), Some(&2));
+        }
+    }
+}
+
+#[test]
+fn rust_exported_macro_alias_yields_to_a_textual_definition() {
+    let source = r"
+#[macro_export] macro_rules! m { () => {} }
+use crate::m as alias;
+fn before() { alias!(); }
+macro_rules! alias { () => {} }
+fn after() { alias!(); }
+fn unknown() { missing!(); }
+";
+    let result = resolution(
+        "rust",
+        &[("src/lib.rs", source)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    let actual = calls(&result, "src/lib.rs").map(target).collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        [
+            "rift://symbol/rust/fixture#m",
+            "rift://symbol/rust/fixture#alias"
+        ]
+    );
+    assert_eq!(result.omitted.get(&super::EdgeKind::Calls), Some(&1));
+}
+
+#[test]
+fn rust_macro_statement_work_scales_with_the_number_of_calls() {
+    for statement in ["println!();", "unknown!();"] {
+        let measure = |count: usize| {
+            let source = format!("fn run() {{ {} }}", statement.repeat(count));
+            let measured = std::cell::Cell::new(0);
+            let result = resolution_by(
+                "rust",
+                &[("src/lib.rs", &source)],
+                &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+                &|graph, documents, namespace| {
+                    let mut work = super::Work::new();
+                    let index = super::Index::new(graph, (documents, &[]), namespace, &mut work)
+                        .expect("index");
+                    let file = index.files.get("src/lib.rs").expect("file");
+                    let mut result = super::StaticResolution::default();
+                    let mut work = super::Work::new();
+                    index.rust_textual_macro_calls(file, &mut work, &mut result);
+                    measured.set(work.used);
+                    result
+                },
+            );
+            assert_eq!(
+                result.omitted.get(&super::EdgeKind::Calls).copied(),
+                Some(u64::try_from(count).expect("fixture size"))
+            );
+            measured.get()
+        };
+        assert!(measure(256) <= 3 * measure(128), "{statement}");
+    }
+}
+
+#[test]
+fn rust_conditional_calls_select_the_matching_definition() {
+    let source = r"
+        #[cfg(loom)] fn gated() {}
+        #[cfg(loom)] fn same() { gated(); }
+        #[cfg(all(loom, doc))] fn stronger() { gated(); }
+        #[cfg(not(loom))] fn other() { gated(); }
+        fn outside() { gated(); }
+        #[cfg(loom)] fn variant() {}
+        #[cfg(not(loom))] fn variant() {}
+        #[cfg(loom)] fn ambiguous() { variant(); }
+    ";
+    let result = resolution(
+        "rust",
+        &[("src/lib.rs", source)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    let mut offsets = calls(&result, "src/lib.rs")
+        .map(|call| {
+            let name = if source_of(call, source) == "variant()" {
+                "variant"
+            } else {
+                "gated"
+            };
+            assert_eq!(target(call), format!("rift://symbol/rust/fixture#{name}"));
+            call.binding.range().start()
+        })
+        .collect::<Vec<_>>();
+    offsets.sort_unstable();
+    let expected = [
+        ("same", "gated()"),
+        ("stronger", "gated()"),
+        ("ambiguous", "variant()"),
+    ]
+    .map(|(name, site)| {
+        let start = source.find(&format!("fn {name}")).expect("function");
+        u64::try_from(start + source[start..].find(site).expect("call")).expect("offset")
+    });
+    assert_eq!(offsets, expected);
+    assert_eq!(
+        result.omitted.get(&rift_protocol::read::EdgeKind::Calls),
+        Some(&2)
+    );
+}
+
+#[test]
+fn changing_an_unknown_predicate_changes_the_replayed_call() {
+    let before = "#[cfg(loom)] fn leaf() {} #[cfg(loom)] fn run() { leaf(); }";
+    let after = "#[cfg(loom)] fn leaf() {} #[cfg(mock)] fn run() { leaf(); }";
+    let first = resolution(
+        "rust",
+        &[("src/lib.rs", before)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    assert_eq!(calls(&first, "src/lib.rs").count(), 1);
+    let _ = rust_read_values::after_an_edit(
+        &[("src/lib.rs", before)],
+        &[("src/lib.rs", after)],
+        "leaf()",
+    );
+    let second = resolution(
+        "rust",
+        &[("src/lib.rs", after)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    assert_eq!(
+        second.omitted.get(&rift_protocol::read::EdgeKind::Calls),
+        Some(&1)
+    );
+}
+
+#[test]
+fn an_active_definition_keeps_the_call_and_both_containment_sites() {
+    use rift_protocol::read::EdgeKind;
+    let source = r"
+        mod m {
+            #[cfg(all())] pub fn leaf() {}
+            #[cfg(any())] pub fn leaf() {}
+        }
+        fn run() { m::leaf(); }
+    ";
+    let result = resolution(
+        "rust",
+        &[("src/lib.rs", source)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    assert_eq!(result.omitted.get(&EdgeKind::Calls), None);
+    let active = calls(&result, "src/lib.rs").collect::<Vec<_>>();
+    assert_eq!(active.len(), 1);
+    assert_eq!(target(active[0]), "rift://symbol/rust/fixture/m#leaf");
+    assert!(
+        active[0]
+            .target_binding
+            .as_ref()
+            .expect("definition")
+            .range()
+            .start()
+            < source.find("any()").expect("alternative") as u64
+    );
+    assert_eq!(
+        result
+            .occurrences
+            .iter()
+            .filter(|row| {
+                row.edge_kind == Some(EdgeKind::Contains)
+                    && target(row) == "rift://symbol/rust/fixture/m#leaf"
+            })
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn rust_predicates_compare_negated_disjunctions_and_preserve_distinct_outlines() {
+    let source = r#"
+        #[cfg(not(any(loom,mock)))] fn leaf() {}
+        #[cfg(all(not(loom),not(mock)))] fn yes() { leaf(); }
+        #[cfg(loom)] fn no() { leaf(); }
+        #[cfg(loom)] #[path="a.rs"] pub mod m;
+        #[cfg(not(loom))] #[path="b.rs"] pub mod m;
+        pub fn caller() { m::select(); }
+    "#;
+    let result = resolution(
+        "rust",
+        &[
+            ("src/lib.rs", source),
+            ("src/a.rs", "pub fn select() { first(); } fn first() {}"),
+            ("src/b.rs", "pub fn select() { second(); } fn second() {}"),
+        ],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    for (path, name) in [("src/a.rs", "first"), ("src/b.rs", "second")] {
+        assert_eq!(
+            calls(&result, path).map(target).collect::<Vec<_>>(),
+            [format!("rift://symbol/rust/fixture/m#{name}")]
+        );
+    }
+    let mut selected = calls(&result, "src/lib.rs")
+        .filter(|row| source_of(row, source) == "m::select()")
+        .map(|row| {
+            row.target_binding
+                .as_ref()
+                .expect("physical")
+                .unit()
+                .key()
+                .as_str()
+        })
+        .collect::<Vec<_>>();
+    selected.sort_unstable();
+    assert!(selected.is_empty(), "the caller selects neither module");
+    let leaves = calls(&result, "src/lib.rs")
+        .filter(|row| source_of(row, source) == "leaf()")
+        .collect::<Vec<_>>();
+    assert_eq!(leaves.len(), 1);
+    assert_eq!(
+        leaves[0].binding.range().start(),
+        source.find("leaf();").expect("matching") as u64
+    );
+}
+
+#[test]
+fn an_untouched_caller_keeps_the_selected_target_across_edits() {
+    let sources = |api| {
+        [
+            ("src/lib.rs", "pub mod api; pub mod consumer;"),
+            ("src/consumer.rs", "pub fn run() { crate::api::leaf(); }"),
+            ("src/api.rs", api),
+        ]
+    };
+    let one = sources("#[cfg(all())] pub fn leaf() {}");
+    let two = sources("#[cfg(all())] pub fn leaf() {} #[cfg(any())] pub fn leaf() {}");
+    let alternatives = sources("#[cfg(loom)] pub fn leaf() {} #[cfg(not(loom))] pub fn leaf() {}");
+    let single = sources("#[cfg(loom)] pub fn leaf() {}");
+    for (before, after, count) in [(&single, &alternatives, 0), (&alternatives, &single, 0)] {
+        let _ = rust_read_values::after_an_edit(before, after, "crate::api::leaf()");
+        assert_eq!(
+            rust_read_values::calls_in(after, "src/consumer.rs", "crate::api::leaf()").len(),
+            count
+        );
+    }
+    for (before, after) in [(&one, &two), (&two, &one)] {
+        let _ = rust_read_values::after_an_edit(before, after, "crate::api::leaf()");
+        assert_eq!(
+            rust_read_values::calls_in(after, "src/consumer.rs", "crate::api::leaf()"),
+            ["rift://symbol/rust/fixture/api#leaf"]
+        );
+    }
+}
+
+#[test]
+fn rust_conditional_code_counts_macro_sites_once() {
+    use rift_protocol::read::EdgeKind;
+    let source = r"
+        macro_rules! known { () => { 1 }; }
+        #[cfg(loom)] fn gated() { let _ = known!(); let _ = missing!(); }
+    ";
+    let result = resolution(
+        "rust",
+        &[("src/lib.rs", source)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    assert_eq!(
+        calls(&result, "src/lib.rs").map(target).collect::<Vec<_>>(),
+        ["rift://symbol/rust/fixture#known"]
+    );
+    assert_eq!(result.omitted.get(&EdgeKind::Calls), Some(&1));
+}
+
+#[test]
+fn rust_conditional_sites_observe_workspace_cancellation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for stop in [false, true] {
+        let polls = AtomicUsize::new(0);
+        let cancelled = || {
+            polls.fetch_add(1, Ordering::Relaxed);
+            stop
+        };
+        let result = resolution_by(
+            "rust",
+            &[(
+                "src/lib.rs",
+                "fn leaf() {} #[cfg(any())] fn off() { leaf(); }",
+            )],
+            &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+            &|graph, documents, input| {
+                resolve(graph, documents, &[], &input.with_cancellation(&cancelled))
+            },
+        );
+        assert!(polls.load(Ordering::Relaxed) > 0);
+        assert_eq!(calls(&result, "src/lib.rs").count(), usize::from(!stop));
     }
 }

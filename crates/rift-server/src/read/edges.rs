@@ -434,7 +434,20 @@ impl ReadService {
                 let starts = files.entry(file.unit_str()).or_insert_with(|| {
                     let path = super::source_bytes::publication_path(file).ok()?;
                     let served = self.index.file(&path)?;
-                    Some(rift_core::line::line_starts(served.source()))
+                    rift_core::line::line_starts(served.source())
+                        .into_iter()
+                        .map(|start| {
+                            usize::try_from(
+                                served
+                                    .original_range(rift_protocol::read::TextRange {
+                                        start: start as u64,
+                                        end: start as u64,
+                                    })
+                                    .start,
+                            )
+                            .ok()
+                        })
+                        .collect::<Option<Vec<_>>>()
                 });
                 entry.line = starts
                     .as_ref()

@@ -517,12 +517,8 @@ def collector_counts(collector: Collector | None) -> JsonObject | None:
 
 # Where each runner keeps its server log, served workspace, and collector counts, in a
 # directory of its own; the CI job uploads this directory.
-INTEGRATION_DIRECTORY = REPOSITORY / "target" / "integration"
-
-
-def retained_directory(runner: str) -> Path:
-    """`target/integration/<runner>/`, created empty, kept after the runner ends."""
-    directory = INTEGRATION_DIRECTORY / runner
+def retained_directory(directory: Path) -> Path:
+    """Create the runner's report directory and keep it after the run ends."""
     shutil.rmtree(directory, ignore_errors=True)
     directory.mkdir(parents=True)
     return directory

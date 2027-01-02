@@ -828,7 +828,10 @@ fn rules_that_move_during_the_conversions_end_a_comparison() -> TestResult {
     let current = published(&root)?;
     let policy = current.source_policy_handle().ok_or("the source policy")?;
     let paths = std::collections::BTreeSet::from(["src/lib.rs".to_owned()]);
-    let forms = stored_forms::StoredForms::of((&root, SystemTime::now()), &paths)?;
+    let forms = stored_forms::StoredForms::of(
+        (&root, SystemTime::now()),
+        paths.iter().map(String::as_str),
+    )?;
     let read = || -> Result<Vec<String>, RiftError> {
         let saved = stored_forms::SavedFiles {
             index: current.index(),
@@ -1542,7 +1545,7 @@ fn a_stored_name_is_ignored_only_while_the_unserved_file_is_there() -> TestResul
 }
 
 /// Linux and Windows keep the two Unicode forms of a name apart and do not serve the decomposed
-/// one from a working tree. An unedited file with such a name is no change there either.
+/// spelling on an exact lookup of the composed one. An unedited file is still no change.
 #[test]
 fn change_finds_no_change_in_a_clean_checkout_with_a_decomposed_name() -> TestResult {
     let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
@@ -3130,7 +3133,16 @@ fn selected_side<'a>(
     current: &'a ReadService,
     limits: WorkspaceIndexLimits,
 ) -> Result<Side<'a>, RiftError> {
-    let selected = SelectedSide::resolve(root, selector, current.into(), limits, &|| false)?;
+    let (root, settings) = crate::local_source_root(root, selector)?;
+    let selected = SelectedSide::configured(
+        root,
+        &settings,
+        selector,
+        current.into(),
+        limits,
+        None,
+        &|| false,
+    )?;
     let paths = selected.identities.keys().cloned().collect();
     selected.read(current.into(), limits, &paths, false, &|| false)
 }
@@ -3941,6 +3953,7 @@ fn recorded_names(fixture: &Fixture) -> TestResult<Vec<(Option<String>, Option<S
             &LanguageFileSelections::default(),
         ),
         &rift_index::WorkspaceContentCache::default(),
+        &|_, _| Ok(()),
         &|| false,
     )?;
     let name = |side: &Option<SymbolAddress>| side.as_ref().map(ToString::to_string);
@@ -4335,6 +4348,7 @@ fn history_compares_binding_dependents_of_a_changed_cargo_manifest() -> TestResu
             &LanguageFileSelections::default(),
         ),
         &rift_index::WorkspaceContentCache::default(),
+        &|_, _| Ok(()),
         &|| false,
     )?;
     super::EXPANDED_COMPARISONS.with(|count| assert_eq!(count.get(), 1));
@@ -4631,6 +4645,215 @@ fn a_comparison_ends_when_nobody_waits_for_it() -> TestResult {
     Ok(())
 }
 
+/// A changed file whose declarations all have new names.
+fn replaced_declarations(count: usize) -> TestResult<Fixture> {
+    use std::fmt::Write as _;
+
+    let mut before = String::new();
+    let mut after = String::new();
+    for i in 0..count {
+        writeln!(before, "pub fn before_{i}() -> usize {{ {i} }}")?;
+        writeln!(after, "pub fn after_{i}() -> usize {{ {i} }}")?;
+    }
+    Fixture::revisions(&[("src/lib.rs", &before)], &[("src/lib.rs", &after)], &[])
+}
+
+#[test]
+fn comparison_memory_checks_coverage_once_per_path_on_each_side() -> TestResult {
+    let mut lookups = Vec::new();
+    for count in [32, 512] {
+        let fixture = replaced_declarations(count)?;
+        let root = fixture.directory.path();
+        let current = published(root)?;
+        let selection = serde_json::from_value(
+            json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}),
+        )?;
+        let sides = Comparison::open(root, &selection, (&current).into(), fixture.limits, &|| {
+            false
+        })?;
+        let before = sides.before.rows(&|| false)?;
+        let after = sides.after.rows(&|| false)?;
+        let calls = std::cell::Cell::new(0);
+        let covered = |_: &Row<'_>| {
+            calls.set(calls.get() + 1);
+            true
+        };
+        let changes = compare((&before.rows, &after.rows), true, covered, covered, &|| {
+            false
+        })?;
+        for kind in [ChangeKind::Removed, ChangeKind::Added] {
+            assert_eq!(
+                changes.iter().filter(|row| row.kind == Some(kind)).count(),
+                count
+            );
+        }
+        let bytes = (before.rows.capacity() + after.rows.capacity()) * size_of::<Row<'_>>();
+        eprintln!(
+            "{count} declarations per side, {bytes} bytes of rows, {} lookups",
+            calls.get()
+        );
+        lookups.push(calls.get());
+    }
+    assert_eq!(lookups, [2, 2]);
+    Ok(())
+}
+
+#[test]
+fn comparison_memory_reserves_the_rows_before_matching() -> TestResult {
+    let fixture = replaced_declarations(32)?;
+    let root = fixture.directory.path();
+    let current = published(root)?;
+    let selection = serde_json::from_value(
+        json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}),
+    )?;
+    let charge = |bytes, _| {
+        assert!(bytes >= 64 * size_of::<Row<'_>>());
+        errors::core::server_memory_limit().fail()
+    };
+    let reads = ComparedReads::from(&current).with_listing(&charge);
+    let sides = Comparison::open(root, &selection, reads, fixture.limits, &|| false)?;
+    let checks = std::cell::Cell::new(0);
+    let result = sides.changes(&|| {
+        checks.set(checks.get() + 1);
+        false
+    });
+    let error = result.err().ok_or("compared without reserving the rows")?;
+    assert_eq!(error.slug(), errors::core::server_memory_limit::SLUG);
+    assert!(checks.get() < 32, "already walking the declarations");
+    Ok(())
+}
+
+#[test]
+fn comparison_budget_only_reserves_established_changes() -> TestResult {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for i in 0..64 {
+        writeln!(text, "pub fn old_{i}() {{}}")?;
+    }
+    let fixture = Fixture::revisions(
+        &[("a.rs", &text)],
+        &[("a.rs", "\0unparsed"), ("z.rs", "pub fn added() {}\n")],
+        &[],
+    )?;
+    let root = fixture.directory.path();
+    let current = published(root)?;
+    let selection = serde_json::from_value(
+        json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}),
+    )?;
+    let charges = std::sync::Mutex::new(Vec::new());
+    let charge = |bytes, _| {
+        charges.lock().expect("charges").push(bytes);
+        Ok(())
+    };
+    let reads = ComparedReads::from(&current).with_listing(&charge);
+    let sides = Comparison::open(root, &selection, reads, fixture.limits, &|| false)?;
+    let answer = sides.answer(fixture.limits.file_bytes_max(), &|| false)?;
+    assert!(!answer.complete);
+    assert_eq!(
+        answer
+            .changes
+            .iter()
+            .filter(|change| !is_of_a_file(change))
+            .count(),
+        1
+    );
+    let charges = charges.into_inner().expect("charges");
+    let last = *charges.last().ok_or("missing answer reservation")?;
+    assert!(
+        last < 8 * size_of::<rift_history_store::ContributionRecord>(),
+        "{charges:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn comparison_budget_reuses_the_sort_space_for_one_edit() -> TestResult {
+    let mut text = String::new();
+    for i in 0..128 {
+        use std::fmt::Write as _;
+        writeln!(text, "pub fn value_{i}() -> usize {{ {i} }}")?;
+    }
+    let changed = text.replace("{ 7 }", "{ 0 }");
+    let fixture = Fixture::revisions(&[("a.rs", &text)], &[("a.rs", &changed)], &[])?;
+    let root = fixture.directory.path();
+    let current = published(root)?;
+    let selection = serde_json::from_value(
+        json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}),
+    )?;
+    let space = std::sync::Mutex::new(None);
+    let charge = |bytes: usize, release: usize| {
+        let mut available = space.lock().expect("allowance");
+        let left = available.get_or_insert(bytes);
+        *left = left
+            .saturating_add(release)
+            .checked_sub(bytes)
+            .ok_or_else(|| errors::core::server_memory_limit().error())?;
+        Ok(())
+    };
+    let reads = ComparedReads::from(&current).with_listing(&charge);
+    let sides = Comparison::open(root, &selection, reads, fixture.limits, &|| false)?;
+    let answer = sides.answer(fixture.limits.file_bytes_max(), &|| false)?;
+    assert_eq!(answer.changes.len(), 1);
+    assert_eq!(answer.changes[0].kind, ChangeKind::Modified);
+    Ok(())
+}
+
+#[test]
+fn comparison_budget_places_lines_one_file_at_a_time() -> TestResult {
+    use crate::file_lines::PEAK_LINE_TABLES;
+    let text = format!("{}pub fn added() {{}}\r\n", "\r\n".repeat(10_000));
+    let fixture = Fixture::revisions(
+        &[("keep.rs", "")],
+        &[("a.rs", &text), ("b.rs", &text), ("c.rs", &text)],
+        &[],
+    )?;
+    PEAK_LINE_TABLES.set(0);
+    let answer = fixture.baseline_to_head()?;
+    assert_eq!(answer.results.len(), 3);
+    for hit in answer.results {
+        assert_eq!(hit.line, Some(10_001));
+        assert_eq!(
+            hit.change
+                .and_then(|change| change.after)
+                .and_then(|side| side.line),
+            Some(10_001)
+        );
+    }
+    assert!(
+        PEAK_LINE_TABLES.get() <= 1,
+        "held {} tables",
+        PEAK_LINE_TABLES.get()
+    );
+    Ok(())
+}
+
+#[test]
+fn comparison_budget_builds_hits_only_for_the_selected_page() -> TestResult {
+    let fixture = Fixture::revisions(
+        &[("keep.rs", "")],
+        &[
+            ("a.rs", "pub fn a() {}\n"),
+            ("b.rs", "pub fn b() {}\n"),
+            ("c.rs", "pub fn c() {}\n"),
+        ],
+        &[],
+    )?;
+    let scanned = || crate::file_lines::SCANNED_TEXTS.get();
+    let start = scanned();
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision":"baseline"}, "to": {"revision":"HEAD"}},
+        "include": {"source": true}, "max_results": 1, "page": 2
+    }))?;
+    assert_eq!(answer.pagination.total, 3);
+    assert_eq!(answer.results.len(), 1);
+    assert_eq!(
+        answer.results[0].source.as_deref().map(str::trim),
+        Some("pub fn b() {}")
+    );
+    assert_eq!(scanned() - start, 4, "three declarations, one hit");
+    Ok(())
+}
+
 /// A comparison whose sides are read already ends too: at each declaration it reads, and at
 /// each one it compares.
 #[test]
@@ -4887,6 +5110,29 @@ fn a_file_moved_out_of_an_ignored_folder_is_still_paired() -> TestResult {
         .ok_or("the moved declaration")?;
     let before = source(moved.before.as_ref()).ok_or("its place in the commit")?;
     assert!(before.contains("made/glow.py"), "{before}");
+    Ok(())
+}
+
+/// A registry setting is held for dependency resolution alone. Identical settings
+/// must not trigger a commit build or fill the first page with spurious removals.
+#[test]
+fn unchanged_registry_settings_do_not_open_a_comparison() -> TestResult {
+    let mut files = COMMITTED.to_vec();
+    files.extend([(".npmrc", "audit=false\n"), ("pkg/.npmrc", "fund=false\n")]);
+    let checkouts = LinkedWorktree::of(&[("first", files.as_slice())])?;
+    let clean = checkouts.whole_main()?;
+    assert!(all_uncommitted(&clean)?.changes.is_empty());
+    assert_eq!(clean.commits_in_memory(), 0);
+
+    checkouts.edit_main(&[("pkg/.npmrc", Some("fund=true\n"))])?;
+    let edited = checkouts.edited_main(&clean)?;
+    let result = all_uncommitted(&edited)?;
+    let [change] = result.changes.as_slice() else {
+        return Err(format!("one registry setting changed: {result:?}").into());
+    };
+    assert_eq!(change.kind, ChangeKind::Modified);
+    let path = changed_path(&serde_json::to_value(&change.after)?);
+    assert_eq!(path.as_deref(), Some("pkg/.npmrc"));
     Ok(())
 }
 
@@ -6603,6 +6849,31 @@ fn a_binary_file_saved_during_a_comparison_has_an_entry() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn change_reads_an_edit_of_a_decomposed_source_under_the_composed_path() -> TestResult {
+    let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?;
+    let root = fixture.directory.path();
+    git(root, &["config", "core.precomposeUnicode", "false"]);
+    let stored = root.join("cafe\u{301}.rs");
+    fs::write(&stored, "pub fn beacon() -> u8 { 1 }\n")?;
+    commit_all(root, "add source");
+    fs::write(&stored, "pub fn beacon() -> u8 { 123 }\n")?;
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "HEAD"}, "to": {}}
+    }))?;
+    let path = "caf\u{e9}.rs".to_owned();
+    assert_eq!(
+        changes(&answer),
+        [(
+            "beacon".to_owned(),
+            "modified".to_owned(),
+            Some(path.clone()),
+            Some(path)
+        )]
+    );
+    Ok(())
+}
+
 /// Where a file system keeps a name in decomposed Unicode, the file is found by that name alone.
 #[test]
 fn a_binary_file_with_a_decomposed_name_is_compared() -> TestResult {
@@ -6672,12 +6943,12 @@ fn stored_answers_capture_the_effective_settings_for_the_whole_comparison() -> T
     assert!(!direct.changes.is_empty());
     fs::write(other.join("rift.toml"), "[source]\nexclude=['lib.rs']\n")?;
     assert!(!pair.current());
-    let answer = pair.build(&|| false)?;
+    let answer = pair.build(&|_, _| Ok(()), &|| false)?;
     assert_eq!(answer.changes, direct.changes);
     let next = CommitPair::capture(path, selection, checkout.clone(), SystemTime::now())?;
     assert_ne!(pair.key, next.key);
-    assert!(next.build(&|| false)?.changes.is_empty());
-    assert!(pair.build(&|| true).is_err());
+    assert!(next.build(&|_, _| Ok(()), &|| false)?.changes.is_empty());
+    assert!(pair.build(&|_, _| Ok(()), &|| true).is_err());
     Ok(())
 }
 
@@ -6696,7 +6967,7 @@ fn stored_answers_leave_partial_comparisons_out() -> TestResult {
     let selection =
         serde_json::from_value(json!({"from":{"revision":"HEAD~1"},"to":{"revision":"HEAD"}}))?;
     let pair = CommitPair::capture(path, selection, checkout, SystemTime::now())?;
-    let answer = pair.build(&|| false)?;
+    let answer = pair.build(&|_, _| Ok(()), &|| false)?;
     assert!(!answer.complete);
     assert!(!answer.warnings.is_empty());
     assert!(!answer.changes.is_empty());
@@ -6719,7 +6990,7 @@ fn stored_answers_check_submodules_for_each_change_page() -> TestResult {
         captured(published(root)?)?,
         SystemTime::now(),
     )?;
-    let answer = pair.build(&|| false)?;
+    let answer = pair.build(&|_, _| Ok(()), &|| false)?;
     // A cached page only needs the captured gitlinks. The containing tree
     // can disappear without changing what the live child makes visible.
     let tree = rift_history::fixture::tree_id(root, "HEAD:vendor");
@@ -6760,7 +7031,7 @@ fn stored_answers_pin_names_and_preserve_the_change_page() -> TestResult {
         |current| CommitPair::capture(&root, selection.clone(), current, SystemTime::now());
     let pair = capture(checkout.clone())?;
     assert_eq!(pair.key, capture(checkout.clone())?.key);
-    let answer = pair.build(&|| false)?;
+    let answer = pair.build(&|_, _| Ok(()), &|| false)?;
     let mut page = CommitPage::change(&selection)?;
     page.select(&answer);
     let links = std::mem::take(&mut page.submodules);
@@ -6771,5 +7042,36 @@ fn stored_answers_pin_names_and_preserve_the_change_page() -> TestResult {
     checkout.configuration.source.respect_gitignore =
         !checkout.configuration.source.respect_gitignore;
     assert_ne!(pair.key, capture(checkout)?.key);
+    Ok(())
+}
+
+#[test]
+fn change_compares_the_surviving_stored_file_with_its_own_name() -> TestResult {
+    let fixture = Fixture::baseline(&[("lib.rs", "pub fn kept() {}\n")])?;
+    let root = fixture.directory.path();
+    let stored = "cafe\u{301}.rs";
+    let kept = "pub fn beacon() {}\n";
+    fs::write(root.join(stored), kept)?;
+    rift_history::fixture::commit_raw_paths(
+        root,
+        &[
+            (b"lib.rs".as_slice(), "pub fn kept() {}\n"),
+            (stored.as_bytes(), kept),
+            ("café.rs".as_bytes(), "pub fn maple() {}\n"),
+        ],
+        "refs/heads/both",
+    );
+    for (from, to, kind) in [
+        (json!({"revision":"both"}), json!({}), "removed"),
+        (json!({}), json!({"revision":"both"}), "added"),
+    ] {
+        let answer = fixture.search(&json!({"change":{"from":from,"to":to}}))?;
+        let changes = changes(&answer);
+        let names: Vec<_> = changes
+            .iter()
+            .map(|change| (&*change.0, &*change.1))
+            .collect();
+        assert_eq!(names, [("maple", kind)]);
+    }
     Ok(())
 }

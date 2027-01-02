@@ -203,7 +203,7 @@ impl LinkedWorktree {
             (self.main.path(), &WorkspaceBase::new(None, base)),
             earlier,
             &selected,
-            &files,
+            (&files, false),
             limits,
             (
                 &TextFileInclusion::default(),

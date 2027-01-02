@@ -305,6 +305,17 @@ impl EngineInventory {
                 deadline,
             )
             .await;
+            calls.original_ranges(reads);
+        }
+        for (_, references) in &mut self.references {
+            references.original_ranges(reads);
+        }
+        super::original_edges(reads, &mut self.types);
+        super::original_edges(reads, &mut self.heritage);
+        for package in &mut self.packages {
+            if let Some(span) = &mut package.source {
+                super::original_span(reads, span);
+            }
         }
         self
     }

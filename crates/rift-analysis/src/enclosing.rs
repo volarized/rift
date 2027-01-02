@@ -16,9 +16,34 @@ pub struct EnclosingDefinitions<T> {
     /// the first inserted.
     spans: Vec<(u64, u64, T)>,
     /// One-based position of the nearest container, or zero at the root.
-    parents: Vec<usize>,
+    parents: Parents,
     /// Whether every two spans nest or stay apart, so the climb answers exactly.
     nested: bool,
+}
+
+/// A parent is a position within one file, independent of the source offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Parents {
+    Compact(Vec<u32>),
+    Wide(Vec<usize>),
+}
+
+impl Parents {
+    fn push(&mut self, parent: Option<usize>) {
+        let position = parent.map_or(0, |index| index + 1);
+        match self {
+            Self::Compact(rows) => rows.push(u32::try_from(position).expect("position fits file")),
+            Self::Wide(rows) => rows.push(position),
+        }
+    }
+
+    fn parent(&self, index: usize) -> Option<usize> {
+        let position = match self {
+            Self::Compact(rows) => rows[index] as usize,
+            Self::Wide(rows) => rows[index],
+        };
+        position.checked_sub(1)
+    }
 }
 
 impl<T> EnclosingDefinitions<T> {
@@ -40,13 +65,17 @@ impl<T> EnclosingDefinitions<T> {
         // Collecting in place would keep the temporary sort keys and spare slots.
         let mut spans = Vec::with_capacity(ordered.len());
         spans.extend(ordered.into_iter().map(|(_, span)| span));
-        let mut parents = Vec::with_capacity(spans.len());
+        let mut parents = if u32::try_from(spans.len()).is_ok() {
+            Parents::Compact(Vec::with_capacity(spans.len()))
+        } else {
+            Parents::Wide(Vec::with_capacity(spans.len()))
+        };
         let mut open: Vec<usize> = Vec::new();
         let mut nested = true;
         for (index, (start, end, _)) in spans.iter().enumerate() {
             let (parent, contains) = nearest_open_container(&spans, &mut open, *start, *end);
             nested &= contains;
-            parents.push(parent.map_or(0, |index| index + 1));
+            parents.push(parent);
             open.push(index);
         }
         Self {
@@ -77,7 +106,7 @@ impl<T> EnclosingDefinitions<T> {
             if end <= *span_end {
                 return Some(value);
             }
-            candidate = self.parents[index].checked_sub(1);
+            candidate = self.parents.parent(index);
         }
         None
     }
@@ -99,7 +128,7 @@ impl<T> EnclosingDefinitions<T> {
             .checked_sub(1);
         Some(std::iter::from_fn(move || {
             while let Some(index) = candidate {
-                candidate = self.parents[index].checked_sub(1);
+                candidate = self.parents.parent(index);
                 let (_, span_end, value) = &self.spans[index];
                 if end <= *span_end {
                     return Some(value);
@@ -160,8 +189,10 @@ impl<T: get_size2::GetSize> get_size2::GetSize for EnclosingDefinitions<T> {
 
     fn get_heap_size_with_tracker<S: get_size2::GetSizeTracker>(&self, tracker: S) -> (usize, S) {
         let (spans, tracker) = get_size2::GetSize::get_heap_size_with_tracker(&self.spans, tracker);
-        let (parents, tracker) =
-            get_size2::GetSize::get_heap_size_with_tracker(&self.parents, tracker);
+        let (parents, tracker) = match &self.parents {
+            Parents::Compact(rows) => get_size2::GetSize::get_heap_size_with_tracker(rows, tracker),
+            Parents::Wide(rows) => get_size2::GetSize::get_heap_size_with_tracker(rows, tracker),
+        };
         (spans.saturating_add(parents), tracker)
     }
 }
@@ -171,10 +202,21 @@ mod tests {
     use super::EnclosingDefinitions;
 
     #[test]
+    fn compact_parent_positions_keep_nested_lookups_and_wide_offsets() {
+        let offset = u64::from(u32::MAX) + 1;
+        let definitions =
+            EnclosingDefinitions::new([(offset, offset + 10, 1), (offset + 2, offset + 5, 2)]);
+        assert!(matches!(definitions.parents, super::Parents::Compact(_)));
+        assert_eq!(definitions.resolve(offset + 3, offset + 4), Some(&2));
+        assert_eq!(definitions.resolve(offset + 3, offset + 8), Some(&1));
+        assert_eq!(super::Parents::Wide(vec![0, 1]).parent(1), Some(0));
+    }
+
+    #[test]
     fn each_definition_needs_only_its_span_value_and_one_parent_word() {
         let count = 257;
         let definitions = EnclosingDefinitions::new((0..count).map(|i| (0, 1, i)));
-        let row = std::mem::size_of::<(u64, u64, usize)>() + std::mem::size_of::<usize>();
+        let row = std::mem::size_of::<(u64, u64, usize)>() + std::mem::size_of::<u32>();
         assert_eq!(get_size2::GetSize::get_heap_size(&definitions), count * row);
     }
 

@@ -705,9 +705,136 @@ fn unchanged_document_anchors_are_shared_only_under_the_captured_owner() {
     assert!(
         previous
             .captured_sources
-            .document_anchors(&other, &selected)
+            .document_anchors(
+                &other,
+                &selected,
+                previous.captured_sources.syntax.expect("limits")
+            )
             .is_none()
     );
+}
+
+#[test]
+fn malformed_documents_reuse_only_the_same_validated_facts() {
+    let document = source_file("style.css", ".panel { color: red; }\n.broken {");
+    assert!(document.syntax().has_errors());
+    let old = source_file("index.ts", "function before() {}");
+    let new = source_file("index.ts", "function after() {}");
+    let previous = static_project(&[&document, &old], 1, None);
+    let next = static_project(&[&document, &new], 2, Some(&previous));
+    let held = &previous.captured_sources;
+    let limits = held.syntax.expect("captured syntax limits");
+    let selected = super::SelectedFile {
+        path: document.path(),
+        source: document.source(),
+        syntax: document.syntax(),
+        identity: document.file_key().clone(),
+    };
+    let placement = held
+        .document_anchors(&SymbolNamespace::Local, &selected, limits)
+        .expect("same validation");
+    let anchors = placement
+        .shared_identity_anchors()
+        .expect("valid declarations");
+    assert_eq!(
+        anchors[".panel"].as_str(),
+        "rift://symbol/css/style.css#.panel"
+    );
+    assert!(Arc::ptr_eq(
+        anchors,
+        next.captured_sources.files[document.path()]
+            .placement
+            .shared_identity_anchors()
+            .expect("reused")
+    ));
+    let changed = SyntaxLimits::new(1, 1, 1).expect("positive limits");
+    assert!(
+        held.document_anchors(&SymbolNamespace::Local, &selected, changed)
+            .is_none()
+    );
+    let reparsed = source_file("style.css", document.source());
+    let different = super::SelectedFile {
+        syntax: reparsed.syntax(),
+        ..selected
+    };
+    assert!(
+        held.document_anchors(&SymbolNamespace::Local, &different, limits)
+            .is_none()
+    );
+}
+
+#[test]
+fn cancellation_interrupts_a_single_file_during_declaration_placement() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (path, text) in [
+        ("style.css", ".a {} .b {} .c {} .d {} .e {}"),
+        ("client.c", "int a; int b; int c; int d; int e;"),
+    ] {
+        let file = source_file(path, text);
+        let files = [PackageSource::new(file.path(), file.source()).with_identity(file.file_key())];
+        let input = ModulePlacementInput::project(
+            &SymbolNamespace::Local,
+            file.syntax().language(),
+            &files,
+            &[],
+            &[],
+            ExactPackageLimits::new(16, 32_768),
+        )
+        .expect("namespace");
+        let checks = AtomicUsize::new(0);
+        let cancelled = WorkspaceSemantics::prepare_captured_project_facts_cancellable(
+            input,
+            &[&file],
+            1,
+            None,
+            &|| checks.fetch_add(1, Ordering::Relaxed) >= 4,
+        );
+        let Err(error) = cancelled else {
+            panic!("completed a cancelled file")
+        };
+        assert_eq!(
+            error.slug(),
+            rift_error::errors::index::workspace_cancelled::SLUG
+        );
+        WorkspaceSemantics::prepare_captured_project_facts_cancellable(
+            input,
+            &[&file],
+            1,
+            None,
+            &|| false,
+        )
+        .expect("uninterrupted preparation");
+    }
+}
+
+#[test]
+fn shared_component_syntax_keeps_one_module_per_indexed_path() {
+    for extension in ["vue", "svelte"] {
+        let first = source_file(
+            &format!("ui/Panel.{extension}"),
+            "<script>function label() {}</script>",
+        );
+        let other = IndexedFile::new_with_shared_syntax(
+            ProjectPath::new(format!("ui/Other.{extension}")).expect("path"),
+            Arc::new(first.source().to_owned()),
+            first.file_key().clone(),
+            false,
+            Arc::clone(first.syntax_facts()),
+        );
+        for file in [&first, &other] {
+            let symbols = file.syntax().symbols();
+            assert_eq!(symbols.len(), 2);
+            assert_eq!(symbols[0].name, file.path().as_str());
+            assert_eq!(symbols[0].qualified_name, file.path().as_str());
+            assert!(
+                symbols[0]
+                    .kinds
+                    .contains(&rift_protocol::read::SymbolKind::Module)
+            );
+            assert_eq!(symbols[1].name, "label");
+        }
+    }
 }
 
 #[test]
@@ -3647,8 +3774,7 @@ fn a_body_edit_of_a_file_with_safe_foreign_functions_keeps_its_readers() {
     body_edits_keep_the_readers(&text, &IMPORTED_EDITS[..2]);
 }
 
-/// The grammar does not know `break 'label &mut value`, so the module keeps its parse error
-/// through every edit.
+/// The module keeps its parse error through every edit.
 #[test]
 fn a_body_edit_of_a_file_with_a_parse_error_keeps_its_readers() {
     let text = imported_with_a_parse_error();
@@ -3658,10 +3784,7 @@ fn a_body_edit_of_a_file_with_a_parse_error_keeps_its_readers() {
 
 /// The module with a parse error below everything the other files name.
 fn imported_with_a_parse_error() -> String {
-    format!(
-        "{IMPORTED}pub fn found(list: &mut [u8]) -> &mut u8 {{\n    'found: {{\n        \
-         break 'found &mut list[0];\n    }}\n}}\n"
-    )
+    format!("{IMPORTED}pub fn found() {{\n    let = ;\n}}\n")
 }
 
 /// Three steps ask what an edit changed. Beside a parse error the answer parses both whole
@@ -4787,6 +4910,74 @@ fn places_in(
             (format!("{target:?}"), range.start(), range.end())
         })
         .collect()
+}
+
+/// The base has no rows for these callers. One keeps its full pass, the
+/// other only its questions. Growing the first function moves the second
+/// without changing what either caller imports.
+fn check_settled_caller(extension: &str, library: &str, calls: &str) {
+    let page = source_file("page.py", "def page():\n    return 0\n");
+    let base = project_with_metadata(&[&page], &[], 1, None);
+    let path = format!("lib.{extension}");
+    let client = format!("client.{extension}");
+    let before = local_file(&path, library);
+    let after = local_file(&path, &library.replacen('1', "100000", 1));
+    let caller = local_file(&client, calls);
+    let other = local_file(
+        &format!("other.{extension}"),
+        &calls.replace("call", "another"),
+    );
+    let mut files = [&before, &caller, &other];
+    let changed = files.iter().map(|file| file.path().clone()).collect();
+    let mut prior = OverlaidProject::build(&files, &[], 2, (&base, None), &changed);
+    let clean = project_with_metadata(&files, &[], 2, None);
+    prior.assert_states_the_tree(&base, &Stated::by(&clean), "initial calls");
+    let first = places_in(&clean, &client, &path);
+    assert!(!first.is_empty());
+    let record = prior
+        .semantics
+        .static_resolution
+        .replay
+        .as_mut()
+        .expect("replay");
+    Arc::get_mut(record)
+        .expect("one publication")
+        .saturate_without(&client);
+
+    files[0] = &after;
+    let warm = OverlaidProject::build(&files, &[], 3, (&base, Some(&prior)), &changed);
+    let cold = project_with_metadata(&files, &[], 3, None);
+    let moved = places_in(&cold, &client, &path);
+    assert_ne!(first, moved);
+    assert_eq!(places_in(&warm.semantics, &client, &path), moved);
+    warm.assert_states_the_tree(&base, &Stated::by(&cold), "moved imports, reads and calls");
+}
+
+fn check_settled_module(extension: &str) {
+    check_settled_caller(
+        extension,
+        "function pad() { console.log(1); }\nexport function read() { return 1; }\n",
+        "import {read} from './lib.js'; export function call() { return read(); }",
+    );
+}
+
+#[test]
+fn a_settled_javascript_caller_follows_a_moved_declaration() {
+    check_settled_module("js");
+}
+
+#[test]
+fn a_settled_typescript_caller_follows_a_moved_declaration() {
+    check_settled_module("ts");
+}
+
+#[test]
+fn a_settled_python_caller_follows_a_moved_declaration() {
+    check_settled_caller(
+        "py",
+        "def pad():\n    print(1)\n\ndef read():\n    return 1\n",
+        "from lib import read\n\ndef call():\n    return read()\n",
+    );
 }
 
 /// These `places` after an edit at the byte `at` that gives a file of the first length the
@@ -8981,4 +9172,133 @@ fn rust_readers_with_a_short_list_meet_every_edit_of_a_glob_import() {
 #[test]
 fn rust_readers_with_a_short_list_meet_every_edit_of_a_returned_type_and_the_root_file() {
     assert_short_lists_miss_no_edit(&RUST_CASES[6..]);
+}
+
+#[test]
+fn every_cargo_root_owns_its_top_level_items_and_inner_docs() {
+    let manifest = ProjectPath::new("Cargo.toml").expect("path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname='beacon'\nversion='1.0.0'\nedition='2021'\n[lib]\nname='engine'\npath='src/root.rs'\n",
+    )];
+    let roots = [
+        ("src/root.rs", "engine"),
+        ("src/main.rs", "beacon"),
+        ("tests/check.rs", "check"),
+        ("examples/show.rs", "show"),
+    ];
+    let files = roots.map(|(path, _)| local_file(path, "//! Crate docs.\npub fn top() {}"));
+    let view = project_with_metadata(&files.iter().collect::<Vec<_>>(), &metadata, 1, None);
+    for (file, (_, name)) in files.iter().zip(roots) {
+        let facts = view.placed_syntax(file);
+        let root = facts
+            .symbols()
+            .iter()
+            .find(|symbol| symbol.is_rust_library_root())
+            .expect("crate root");
+        assert_eq!(root.name, name);
+        assert_eq!(root.documentation[0].text, "Crate docs.");
+        assert_eq!(
+            root.documentation_ranges,
+            [rift_syntax::ByteRange { start: 0, end: 15 }]
+        );
+        let id = format!("rift://symbol/rust/{name}");
+        assert!(view.static_uses().any(|used| {
+            used.kind == rift_protocol::read::EdgeKind::Contains
+            && used.owner.is_some_and(|owner| owner.as_str() == id)
+            && matches!(used.target, rift_provider::NormalizedTarget::Symbol(target) if target.as_str() == format!("{id}#top"))
+        }), "{name}");
+    }
+}
+
+#[test]
+fn a_local_crate_calls_a_method_written_inside_a_macro() {
+    let manifest = ProjectPath::new("Cargo.toml").expect("path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname='beacon'\nversion='1.0.0'\n",
+    )];
+    for (open, close, suffix) in [("", "", ""), ("pub mod inner {", "}", "/inner")] {
+        let source = "macro_rules! pass { ($($it:item)*) => { $($it)* }; } OPEN pub struct Table; impl Table { pass! { pub fn spec(&self) { leaf() } } pub fn plain(&self) { self.spec(); } } pub fn leaf() {} CLOSE".replace("OPEN",open).replace("CLOSE",close);
+        let file = local_file("src/lib.rs", &source);
+        let view = project_with_metadata(&[&file], &metadata, 1, None);
+        for (from, to) in [("Table/plain", "Table/spec"), ("Table/spec", "leaf")] {
+            assert!(view.static_uses().any(|used| {
+            used.kind == rift_protocol::read::EdgeKind::Calls
+            && view.use_owner(&used).is_some_and(|owner| owner.as_str() == format!("rift://symbol/rust/beacon{suffix}#{from}"))
+            && matches!(used.target, rift_provider::NormalizedTarget::Symbol(target) if target.as_str() == format!("rift://symbol/rust/beacon{suffix}#{to}"))
+        }), "{from} -> {to}");
+        }
+    }
+}
+
+#[test]
+fn a_rust_export_shortage_is_retried_after_a_body_edit() {
+    let path = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let text = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n";
+    let key = crate::test_capture::static_key(text);
+    let metadata = [PackageSource::new(&path, text).with_identity(&key)];
+    for export in [
+        "pub use crate::inner::Thing as Public;",
+        "pub use crate::inner::*;",
+    ] {
+        let source = format!(
+            "pub mod inner {{ pub struct Thing; }}\n{export}\npub fn run() -> u8 {{ 1 }}\n"
+        );
+        let before = source_file("src/lib.rs", &source);
+        let first = crate::ResolutionBudget::new(1, || false)
+            .enter(|| project_with_metadata(&[&before], &metadata, 1, None));
+        assert!(first.has_limited_lookups(), "{export}");
+        assert!(first.rust_module_cache.is_none());
+        let after = source_file("src/lib.rs", &source.replace("{ 1 }", "{ 2 }"));
+        let warm = project_with_metadata(&[&after], &metadata, 2, Some(&first));
+        let cold = project_with_metadata(&[&after], &metadata, 2, None);
+        assert!(!warm.has_limited_lookups());
+        let recovered = rust_preparation(&warm).prepared();
+        assert!(!recovered.exports.is_empty(), "{export}");
+        assert_same_preparation(recovered, rust_preparation(&cold).prepared());
+        assert_same_uses(&warm, &cold);
+    }
+}
+
+#[test]
+fn rust_module_target_survives_declaration_and_deferred_builds() {
+    use crate::RustTarget;
+
+    let root = local_file("src/lib.rs", "#[cfg(windows)] mod native;");
+    let native = local_file("src/native.rs", "pub fn open() {}");
+    let documents = [&root, &native];
+    let sources = documents
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.file_key()));
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let input = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
+        &language,
+        &sources,
+        &[],
+        &[],
+        ExactPackageLimits::new(8, 65_536),
+    )
+    .expect("project");
+    let windows = RustTarget::from_triple("x86_64-pc-windows-msvc").expect("Windows");
+    for target in [Some(windows), RustTarget::host(), None] {
+        let prepare = || {
+            WorkspaceSemantics::prepare_captured_project_facts(
+                input.with_rust_target(target),
+                &documents,
+                1,
+            )
+            .expect("captured modules")
+        };
+        let declarations = prepare().build_declarations(None).expect("declarations");
+        let deferred = prepare().build_deferring_static(None).expect("deferred");
+        let expected = target.map(RustTarget::triple);
+        assert_eq!(
+            [
+                declarations.semantics.rust_target(),
+                deferred.semantics.rust_target()
+            ],
+            [expected; 2]
+        );
+    }
 }

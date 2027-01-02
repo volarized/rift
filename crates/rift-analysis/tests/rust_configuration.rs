@@ -8,9 +8,7 @@ use rift_core::{ContributionOrigin, ProjectPath, SourceKind, SourceLocation};
 use rift_protocol::read::{EdgeKind, PackageIdentity};
 use rift_syntax::ShippedLanguage;
 
-#[test]
-fn test_rust_captured_configuration_selects_stored_facts_without_guessing() {
-    // #825: a complete selected build distinguishes absent flags from unknown flags.
+fn fixture() -> (rift_protocol::identity::SymbolNamespace, ContributionOrigin) {
     let package = PackageIdentity {
         manager: "cargo".into(),
         registry: "crates.io".into(),
@@ -23,10 +21,17 @@ fn test_rust_captured_configuration_selects_stored_facts_without_guessing() {
         SourceKind::Authored,
     )
     .expect("origin");
+    (owner, origin)
+}
+
+#[test]
+fn test_rust_captured_configuration_selects_stored_facts_without_guessing() {
+    // #825: a complete selected build distinguishes absent flags from unknown flags.
+    let (owner, origin) = fixture();
     let language = ShippedLanguage::Rust.language();
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
     let path = ProjectPath::new("src/lib.rs").expect("source path");
-    let source = "pub struct Item { #[cfg(not(custom))] pub value: usize } impl Item { pub fn read(&self) -> usize { #[cfg(not(custom))] { self.value } #[cfg(custom)] { 0 } } } #[cfg(not(custom))] pub fn leaf() -> usize { 1 } pub fn run() -> usize { #[cfg(not(custom))] { leaf() } #[cfg(custom)] { 0 } }";
+    let source = "pub struct Item { #[cfg(not(custom))] pub value: usize } impl Item { pub fn read(&self) -> usize { #[cfg(not(custom))] { self.value } #[cfg(custom)] { 0 } } } #[cfg(not(custom))] pub fn leaf() -> usize { 1 } pub fn run() -> usize { #[cfg(not(custom))] { leaf() } #[cfg(custom)] { 0 } } pub fn probe() { leaf(); }";
     let files = [PackageSource::new(&path, source)];
     let context = [PackageSource::new(
         &manifest,
@@ -60,10 +65,13 @@ fn test_rust_captured_configuration_selects_stored_facts_without_guessing() {
                 .all(|object| object.fqdn.is_some()),
             "every declaration keeps its identity"
         );
-        for (kind, from, to) in [
-            (EdgeKind::Calls, "/fixture#run", "/fixture#leaf"),
-            (EdgeKind::Reads, "#Item/read", "#Item/value"),
-            (EdgeKind::Contains, "/fixture#Item", "#Item/value"),
+        // Uses under the same guard can see the declaration in every
+        // capture. Only the unguarded probe needs the selected build.
+        for (kind, from, to, visible) in [
+            (EdgeKind::Calls, "/fixture#run", "/fixture#leaf", true),
+            (EdgeKind::Reads, "#Item/read", "#Item/value", true),
+            (EdgeKind::Contains, "/fixture#Item", "#Item/value", true),
+            (EdgeKind::Calls, "/fixture#probe", "/fixture#leaf", selected),
         ] {
             let edges = analysis
                 .publication()
@@ -76,8 +84,8 @@ fn test_rust_captured_configuration_selects_stored_facts_without_guessing() {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(
-                !edges.is_empty(),
-                selected,
+                edges.len(),
+                usize::from(visible),
                 "{flags:?}: {kind:?} {from} -> {to}"
             );
             for edge in edges {
@@ -115,18 +123,7 @@ fn test_rust_captured_configuration_selects_stored_facts_without_guessing() {
 
 #[test]
 fn test_rust_captured_configuration_refuses_invalid_flags_and_moved_metadata() {
-    let package = PackageIdentity {
-        manager: "cargo".into(),
-        registry: "crates.io".into(),
-        name: "fixture".into(),
-        version: "0.1.0".into(),
-    };
-    let owner = package.namespace().expect("owner");
-    let origin = ContributionOrigin::new(
-        Some(SourceLocation::Dependency { package }),
-        SourceKind::Authored,
-    )
-    .expect("origin");
+    let (owner, origin) = fixture();
     let language = ShippedLanguage::Rust.language();
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
     let path = ProjectPath::new("src/lib.rs").expect("source path");
@@ -165,7 +162,7 @@ fn test_rust_captured_configuration_refuses_invalid_flags_and_moved_metadata() {
 }
 
 /// Items under feature, target and mixed conditions, each calling and reading the same facts.
-const TARGET_SOURCE: &str = "pub struct Item { pub value: usize }\npub fn leaf() -> usize { 1 }\nimpl Item {\n    #[cfg(feature = \"std\")]\n    pub fn by_feature(&self) -> usize { leaf() + self.value }\n    #[cfg(unix)]\n    pub fn by_unix(&self) -> usize { leaf() + self.value }\n    #[cfg(any(unix, windows, target_os = \"wasi\"))]\n    pub fn by_any_target(&self) -> usize { leaf() + self.value }\n    #[cfg(all(feature = \"std\", any(unix, windows)))]\n    pub fn by_feature_and_target(&self) -> usize { leaf() + self.value }\n    #[cfg(not(target_os = \"emscripten\"))]\n    pub fn by_not_target(&self) -> usize { leaf() + self.value }\n    #[cfg(windows)]\n    pub fn by_windows(&self) -> usize { leaf() + self.value }\n}\n";
+const TARGET_SOURCE: &str = "pub struct Item { pub value: usize }\npub fn leaf() -> usize { 1 }\nimpl Item {\n    #[cfg(feature = \"std\")]\n    pub fn by_feature(&self) -> usize { leaf() + self.value }\n    #[cfg(unix)]\n    pub fn by_unix(&self) -> usize { leaf() + self.value }\n    #[cfg(any(unix, windows, target_os = \"wasi\"))]\n    pub fn by_any_target(&self) -> usize { leaf() + self.value }\n    #[cfg(all(feature = \"std\", any(unix, windows)))]\n    pub fn by_feature_and_target(&self) -> usize { leaf() + self.value }\n    #[cfg(not(target_os = \"emscripten\"))]\n    pub fn by_not_target(&self) -> usize { leaf() + self.value }\n    #[cfg(windows)]\n    pub fn by_windows(&self) -> usize { leaf() + self.value }\n}\npub fn probe(item: &Item) { item.by_feature(); item.by_unix(); item.by_any_target(); item.by_feature_and_target(); item.by_not_target(); item.by_windows(); }\n";
 
 /// A unix and a windows build configuration, both with the default `std` feature.
 const UNIX: &[&str] = &[
@@ -203,20 +200,9 @@ const WINDOWS_METHODS: &[&str] = &[
 fn test_rust_target_conditions_follow_the_selected_target() {
     // #859: `unix`, `windows` and `target_os` predicates are decided by the selected target
     // or the captured build configuration, the same way on every host. A package without
-    // either uses one fixed target. Without a target the declarations keep their identities
-    // and no fact inside them is resolved.
-    let package = PackageIdentity {
-        manager: "cargo".into(),
-        registry: "crates.io".into(),
-        name: "fixture".into(),
-        version: "0.1.0".into(),
-    };
-    let owner = package.namespace().expect("owner");
-    let origin = ContributionOrigin::new(
-        Some(SourceLocation::Dependency { package }),
-        SourceKind::Authored,
-    )
-    .expect("origin");
+    // either uses one fixed target. Without a target the guarded methods still refer
+    // to the field and the function available on every target.
+    let (owner, origin) = fixture();
     let language = ShippedLanguage::Rust.language();
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
     let path = ProjectPath::new("src/lib.rs").expect("source path");
@@ -270,6 +256,15 @@ fn test_rust_target_conditions_follow_the_selected_target() {
         };
         let analysis = PackageAnalyzer::analyze(input, 1).expect("analysis");
         let publication = analysis.publication();
+        assert_eq!(
+            publication.target.as_deref(),
+            target
+                .unwrap_or(Some(RustTarget::PACKAGE))
+                .map(RustTarget::triple)
+        );
+        let mut other = publication.clone();
+        other.target = Some("different".to_owned());
+        assert_ne!(&other, publication);
         for method in methods {
             assert!(
                 publication
@@ -279,10 +274,16 @@ fn test_rust_target_conditions_follow_the_selected_target() {
                 "{flags:?} {target:?}: {method} keeps its declaration and identity"
             );
             let from = format!("#Item/{method}");
-            for (kind, from, to) in [
-                (EdgeKind::Calls, from.as_str(), "/fixture#leaf"),
-                (EdgeKind::Reads, from.as_str(), "#Item/value"),
-                (EdgeKind::Contains, "/fixture#Item", from.as_str()),
+            for (kind, from, to, visible) in [
+                (EdgeKind::Calls, from.as_str(), "/fixture#leaf", true),
+                (EdgeKind::Reads, from.as_str(), "#Item/value", true),
+                (EdgeKind::Contains, "/fixture#Item", from.as_str(), true),
+                (
+                    EdgeKind::Calls,
+                    "/fixture#probe",
+                    from.as_str(),
+                    active.contains(&method),
+                ),
             ] {
                 let found = publication.edges.iter().any(|edge| {
                     edge.kinds.contains(&kind)
@@ -290,8 +291,7 @@ fn test_rust_target_conditions_follow_the_selected_target() {
                         && edge.to.as_str().to_owned().ends_with(to)
                 });
                 assert_eq!(
-                    found,
-                    active.contains(&method),
+                    found, visible,
                     "{flags:?} {target:?}: {kind:?} {from} -> {to}"
                 );
             }

@@ -19,6 +19,24 @@ pub(super) use candidates::CandidateReads;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "fixtures"))]
+thread_local! {
+    static NAME_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "fixtures"))]
+pub(super) fn count_name_entry() {
+    NAME_ENTRIES.set(NAME_ENTRIES.get() + 1);
+}
+
+/// Symbol rows visited by graph projections on the calling thread.
+#[cfg(any(test, feature = "fixtures"))]
+#[must_use]
+pub fn symbol_rows_read() -> usize {
+    ROWS.get()
+}
+
 /// Immutable source and semantic material from one admitted workspace publication.
 ///
 /// Build-only path matchers, weak rebuild caches and operation observations are not retained.
@@ -32,6 +50,7 @@ pub struct WorkspaceSymbolView {
     notebooks: NotebookFiles,
     semantics: Arc<WorkspaceSemantics>,
     declarations: Arc<SymbolDeclarations>,
+    names: Arc<OrderedNames>,
     documentation: Arc<DocumentationCollection>,
     limits: WorkspaceIndexLimits,
     memory: crate::syntax_memory::SyntaxMemory,
@@ -49,7 +68,106 @@ struct ViewUnder {
     shadowed: Arc<BTreeSet<ProjectPath>>,
 }
 
+/// The base stores positions in name and address order, with the cumulative
+/// address bytes. Shared addresses and modules still need candidate resolution.
+/// Edits use the declaration directory for both old and new names.
+#[derive(Debug, Default)]
+struct OrderedNames {
+    rows: Box<[(usize, usize)]>,
+    candidates: BTreeMap<Box<str>, Vec<SymbolAddress>>,
+    failures: BTreeSet<SymbolAddress>,
+}
+
+impl OrderedNames {
+    fn build(
+        index: &WorkspaceIndex,
+        declarations: &SymbolDeclarations,
+        under: Option<&ViewUnder>,
+    ) -> Self {
+        let graph = index.semantics.graph();
+        let mut names = Self::default();
+        if under.is_some() {
+            return names;
+        }
+        let Some(records) = &declarations.records else {
+            return names;
+        };
+        let mut rows = Vec::with_capacity(declarations.objects.len());
+        for &pos in &declarations.objects {
+            if !records.unique(pos) {
+                continue;
+            }
+            let id = SymbolDeclarations::object_identity(graph, pos);
+            if !records.readable(pos) {
+                // A failed assembly must still reach the reader for any name.
+                names.failures.insert(id.clone());
+                continue;
+            }
+            let mut members = graph
+                .record_member_facts(pos)
+                .filter_map(|(_, facts)| facts.map(PortableSymbolFacts::name));
+            if id.as_str().contains('#')
+                && let Some((binding, origin)) = graph.sole_record_source(pos)
+                && candidates::source_address(binding, origin, &index.files).is_ok()
+                && let Some(name) = members.next()
+            {
+                rows.push((name, pos));
+                continue;
+            }
+            for name in members {
+                names
+                    .candidates
+                    .entry(name.into())
+                    .or_default()
+                    .push(id.clone());
+            }
+            if !id.as_str().contains('#') {
+                names
+                    .candidates
+                    .entry(id.path().specifier().into_boxed_str())
+                    .or_default()
+                    .push(id.clone());
+            }
+        }
+        // Positions arrived in address order. Keep that order within each name.
+        rows.sort_by_key(|&(name, _)| name);
+        let mut bytes = 0;
+        names.rows = rows
+            .into_iter()
+            .map(|(_, pos)| {
+                bytes += SymbolDeclarations::object_identity(graph, pos)
+                    .as_str()
+                    .len();
+                (pos, bytes)
+            })
+            .collect();
+        names
+    }
+
+    fn matching(&self, graph: &NormalizedGraph, name: &str) -> &[(usize, usize)] {
+        let stated = |pos| {
+            #[cfg(any(test, feature = "fixtures"))]
+            count_name_entry();
+            graph
+                .record_member_facts(pos)
+                .find_map(|(_, facts)| facts.map(PortableSymbolFacts::name))
+                .expect("indexed declaration name")
+        };
+        let rows = &self.rows;
+        let start = rows.partition_point(|&(pos, _)| stated(pos) < name);
+        let end = start + rows[start..].partition_point(|&(pos, _)| stated(pos) == name);
+        &rows[start..end]
+    }
+}
+
 impl WorkspaceIndex {
+    /// Ordered name entries inspected on the calling thread, including binary searches.
+    #[cfg(any(test, feature = "fixtures"))]
+    #[must_use]
+    pub fn name_entries_read() -> usize {
+        NAME_ENTRIES.get()
+    }
+
     /// Retains the immutable material required by reads of this captured publication.
     ///
     /// # Errors
@@ -90,12 +208,106 @@ impl WorkspaceIndex {
             notebooks: self.notebooks.own().clone(),
             semantics: Arc::clone(&self.semantics),
             declarations: Arc::clone(declarations),
+            names: Arc::new(OrderedNames::build(self, declarations, under.as_ref())),
             documentation: Arc::clone(&self.documentation),
             limits: self.limits,
             memory: self.content_cache.syntax_memory.clone(),
             identity_complete: !self.inventory_partial(),
             under,
         })
+    }
+
+    /// Visits sorted runs of sole declarations and any candidate following each
+    /// run. The accessor returns the address and cumulative bytes in query order.
+    ///
+    /// # Errors
+    /// Returns a declaration, source, cancellation or visitor failure.
+    pub fn visit_symbol_names(
+        &self,
+        name: &str,
+        descending: bool,
+        select: impl Fn(&SymbolAddress, &str) -> bool,
+        check: impl Fn() -> Result<(), RiftError>,
+        mut visit: impl FnMut(
+            usize,
+            &dyn Fn(usize) -> (SymbolAddress, usize),
+            Option<&SymbolAddress>,
+        ) -> Result<(), RiftError>,
+    ) -> Result<(), RiftError> {
+        check()?;
+        let view = self.symbol_view()?;
+        let modules = self.undeclared_file_modules_named(name);
+        let mut extra = BTreeSet::from_iter(&modules);
+        let mut base = view.as_ref();
+        while let Some(under) = &base.under {
+            base.declarations.changed_named(name, &mut extra);
+            base = &under.base;
+        }
+        extra.extend(&base.names.failures);
+        extra.extend(base.names.candidates.get(name).into_iter().flatten());
+        let graph = base.normalized_graph();
+        let id = |pos| {
+            #[cfg(any(test, feature = "fixtures"))]
+            count_name_entry();
+            SymbolDeclarations::object_identity(graph, pos)
+        };
+        let mut rows = base.names.matching(graph, name);
+        let mut emit = |run: &[(usize, usize)], candidate: Option<(&SymbolAddress, bool)>| {
+            let at = |i: usize| {
+                let (pos, through) = run[if descending { run.len() - 1 - i } else { i }];
+                let address = id(pos);
+                let bytes = if descending {
+                    run[run.len() - 1].1 - through + address.as_str().len()
+                } else {
+                    through
+                };
+                (address.clone(), bytes)
+            };
+            // An edit can also supply a single declaration between two runs.
+            if let Some((id, true)) = candidate {
+                visit(run.len(), &at, None)?;
+                return visit(1, &|_| (id.clone(), id.as_str().len()), None);
+            }
+            visit(run.len(), &at, candidate.map(|(id, _)| id))
+        };
+        while let Some(address) = if descending {
+            extra.pop_last()
+        } else {
+            extra.pop_first()
+        } {
+            check()?;
+            #[cfg(any(test, feature = "fixtures"))]
+            count_name_entry();
+            // Split out the old address even when the edit removed or renamed it.
+            let at = rows.partition_point(|&(pos, _)| id(pos) < address);
+            let past = at + usize::from(rows.get(at).is_some_and(|&(pos, _)| id(pos) == address));
+            let (left, right) = (&rows[..at], &rows[past..]);
+            let (run, rest) = if descending {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            rows = rest;
+            let candidate = if let Some((address, object)) = view.declarations.object(address) {
+                if object.may_state(|facts| select(address, facts.name())) {
+                    if address.as_str().contains('#')
+                        && let Some((binding, origin)) = object.sole_source()
+                    {
+                        candidates::source_address(binding, origin, &self.files)?;
+                        Some((address, true))
+                    } else {
+                        object.read(address).as_ref().map_err(Clone::clone)?;
+                        Some((address, false))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                modules.get(address).map(|id| (id, false))
+            };
+            emit(run, candidate)?;
+        }
+        emit(rows, None)
     }
 }
 
@@ -105,7 +317,7 @@ impl SymbolDeclarations {
         identity: &SymbolAddress,
         offset: usize,
         limit: usize,
-    ) -> (impl Iterator<Item = &(ProjectPath, usize)>, usize) {
+    ) -> (impl Iterator<Item = &super::Binding>, usize) {
         let total = self.bindings(identity).count();
         let page = self.bindings(identity).skip(offset).take(limit);
         (page, total)
@@ -192,10 +404,15 @@ impl WorkspaceSymbolView {
         (!under.shadowed.contains(path)).then_some(under.base.as_ref())
     }
 
+    fn holding(&self, path: &ProjectPath) -> Option<&Self> {
+        if self.files.contains_key(path) {
+            return Some(self);
+        }
+        self.below(path)?.holding(path)
+    }
+
     fn held_file(&self, path: &ProjectPath) -> Option<&Arc<IndexedFile>> {
-        self.files
-            .get(path)
-            .or_else(|| self.below(path)?.held_file(path))
+        self.holding(path)?.files.get(path)
     }
 
     fn held_text(&self, path: &ProjectPath) -> Option<&Arc<TextSourceFile>> {
@@ -416,7 +633,11 @@ impl WorkspaceSymbolView {
     > + 'view {
         self.declarations
             .held_objects()
-            .filter(move |(identity, object)| object.may_state(|facts| select(identity, facts)))
+            .filter(move |(identity, object)| {
+                #[cfg(any(test, feature = "fixtures"))]
+                ROWS.set(ROWS.get() + 1);
+                object.may_state(|facts| select(identity, facts))
+            })
             .map(|(identity, object)| {
                 let object = object.read(identity).as_ref();
                 (identity, object.map_err(Clone::clone))
@@ -489,7 +710,7 @@ impl WorkspaceSymbolView {
     /// Returns the original provider failure when captured facts cannot be assembled.
     pub fn unestablished_declarations<'view>(
         &'view self,
-        names: Option<&[&str]>,
+        names: Option<&[&'view str]>,
         language: Option<&str>,
     ) -> impl Iterator<Item = Result<ReadableSymbol, RiftError>> + use<'view> {
         self.unestablished(Vec::new(), names, language)
@@ -500,7 +721,7 @@ impl WorkspaceSymbolView {
     fn unestablished<'view>(
         &'view self,
         hidden: Vec<&'view BTreeSet<ProjectPath>>,
-        names: Option<&[&str]>,
+        names: Option<&[&'view str]>,
         language: Option<&str>,
     ) -> Box<dyn Iterator<Item = Result<ReadableSymbol, RiftError>> + 'view> {
         let below = self.under.as_ref().map(|under| {
@@ -510,6 +731,22 @@ impl WorkspaceSymbolView {
         });
         let ranges = &self.declarations.unidentified;
         let selected: Box<dyn Iterator<Item = _> + 'view> = match names {
+            // A single common name may cover every run. Stream the runs in
+            // provider order without materializing the matching positions.
+            Some(&[name]) if language.is_none() => Box::new(ranges.iter().filter(move |range| {
+                let key = &self.declarations.provider[range.start].0;
+                let Some(pos) = self.semantics.record_position(key.as_str()) else {
+                    return false;
+                };
+                let graph = self.semantics.graph();
+                matches!(graph.record_state(pos), Some((_, None)))
+                    && self.declarations.records.as_ref().is_some_and(|records| {
+                        !records.readable(pos)
+                            || graph
+                                .record_member_facts(pos)
+                                .any(|(_, facts)| facts.is_some_and(|facts| facts.name() == name))
+                    })
+            })),
             Some(names) => Box::new(
                 self.declarations
                     .named_unidentified(names, language)
@@ -523,7 +760,7 @@ impl WorkspaceSymbolView {
             .filter(move |rows| {
                 !rows
                     .iter()
-                    .any(|(_, (path, _))| hidden.iter().any(|paths| paths.contains(path)))
+                    .any(|(_, (path, _))| hidden.iter().any(|paths| paths.contains(path.as_ref())))
             })
             .map(|rows| {
                 self.semantics
@@ -563,8 +800,9 @@ impl WorkspaceSymbolView {
         let (bindings, total) = self.declarations.page(identity, offset, limit);
         let page = bindings
             .filter_map(|(path, index)| {
-                let file = self.file(path)?;
-                let symbol = file.syntax().symbols().get(*index)?;
+                let view = self.holding(path)?;
+                let file = view.file(path)?;
+                let symbol = view.semantics.placed_syntax(file).symbols().get(*index)?;
                 let rank = symbol_rank(symbol, &IdentifierMatcher::new(&symbol.qualified_name))?;
                 Some(SymbolMatch { file, symbol, rank })
             })

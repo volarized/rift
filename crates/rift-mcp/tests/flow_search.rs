@@ -152,6 +152,33 @@ async fn static_javascript_finds_a_path_around_the_ranked_middle_step() -> TestR
     ];
     assert_steps(&answer, &expected)?;
 
+    for (anchors, steps) in [
+        (
+            format!(":from <{entry}>; :to <{finish}>"),
+            expected.to_vec(),
+        ),
+        (
+            format!(":from <{middle}>"),
+            vec![(0, middle.as_str()), (1, finish.as_str())],
+        ),
+        (format!(":to <{middle}>"), expected[..2].to_vec()),
+        (
+            format!(":from <{entry}>; :to <{middle}>"),
+            expected[..2].to_vec(),
+        ),
+    ] {
+        let request = sparql(format!(
+            "SELECT ?flow ?score ?index ?symbol {{
+            SERVICE :flows {{
+                ?flow {anchors}; :score ?score; :steps ?step .
+                ?step :index ?index; :value ?symbol
+            }}
+        }} ORDER BY ?index"
+        ));
+        let directed = query_after_population(&client, &request).await?;
+        assert_steps(&directed, &steps)?;
+    }
+
     let seed_score = literal(&ranked_rows[0], "score")?.parse::<f64>()?;
     let flow_score = literal(&rows(&answer)?[0], "score")?.parse::<f64>()?;
     assert_eq!(
@@ -979,6 +1006,87 @@ async fn with_the_global_index_off_a_flow_into_the_standard_library_ends_at_a_na
              \u{21b3} calls | {DOCS_TO}\n"
         )
     );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn flows_and_ranked_flow_search_keep_the_language_server_start_refusal() -> TestResult {
+    use crate::engine_facts::{missing_server, start_refusal};
+
+    let (_directory, client, task) = missing_server().await?;
+    let main = captured_seed(&client, "main", "index.ts").await?;
+    let leaf = captured_seed(&client, "leaf", "index.ts").await?;
+    let request = serde_json::json!({"from": main, "to": leaf});
+    let failure = start_refusal(&client, "flows", &request).await?;
+    let ranked = serde_json::to_value(workspace_client::query::tool_params(&flows(""))?)?;
+    assert_eq!(start_refusal(&client, "search", &ranked).await?, failure);
+    let edges = serde_json::json!({"symbol": main, "direction": "out"});
+    assert_eq!(start_refusal(&client, "edges", &edges).await?, failure);
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn both_open_directions_reach_a_name_only_builtin() -> TestResult {
+    let (_fixture, client, task) =
+        served_workspace(&[("app.py", "def size(): return len([])\n")], None).await?;
+    let size = captured_seed(&client, "size", "app.py").await?;
+    let len = "rift://symbol/python/builtins#len";
+    for anchors in [
+        format!(":from <{size}>"),
+        format!(":to <{len}>"),
+        format!(":from <{size}>; :to <{len}>"),
+    ] {
+        let request = sparql(format!(
+            "SELECT DISTINCT ?index ?symbol {{ SERVICE :flows {{ ?flow {anchors}; :steps ?step . ?step :index ?index; :value ?symbol }} }} ORDER BY ?index"
+        ));
+        let answer = query_after_population(&client, &request).await?;
+        let rows = rows(&answer)?;
+        assert_eq!(iri(&rows[0], "symbol")?, size);
+        assert_eq!(iri(&rows[1], "symbol")?, len);
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn anchored_service_reads_its_own_revision() -> TestResult {
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join("rift.toml"),
+        format!(
+            "{}\n[global]\nenabled=false\n",
+            crate::hermetic_search::HERMETIC_TABLES
+        ),
+    )?;
+    let source =
+        |name: &str| format!("export function entry() {{ {name}(); }}\nfunction {name}() {{}}\n");
+    std::fs::write(root.path().join(JAVASCRIPT_PATH), source("old"))?;
+    rift_history::fixture::init(root.path());
+    rift_history::fixture::commit_all(root.path(), "fixture");
+    std::fs::write(root.path().join(JAVASCRIPT_PATH), source("current"))?;
+    let (client, task) = workspace_client::served_root(root.path()).await?;
+    let entry = captured_seed(&client, "entry", JAVASCRIPT_PATH).await?;
+    for (context, expected) in [(":context 'revision=HEAD';", "old"), ("", "current")] {
+        let request = sparql(format!(
+            "SELECT DISTINCT ?symbol {{ SERVICE :flows {{ ?flow {context} :from <{entry}>; :steps ?step . ?step :index ?index; :value ?symbol }} }}"
+        ));
+        let answer = query_after_population(&client, &request).await?;
+        let names = rows(&answer)?
+            .iter()
+            .map(|row| iri(row, "symbol"))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(names.len(), 2);
+        assert!(
+            names
+                .iter()
+                .any(|name| name.ends_with(&format!("#{expected}")))
+        );
+    }
     client.cancel().await?;
     task.await?;
     Ok(())

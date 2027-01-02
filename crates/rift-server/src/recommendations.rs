@@ -190,6 +190,7 @@ impl LspRecommendationInputs {
             projects,
             &self.registered,
             RecommendationSelection::Complete,
+            crate::configuration::ProjectConfigurations::from_process(),
             std::env::var_os("PATH").as_deref(),
         )
     }
@@ -207,6 +208,7 @@ impl LspRecommendationInputs {
             projects,
             &self.registered,
             RecommendationSelection::Available,
+            crate::configuration::ProjectConfigurations::from_process(),
             std::env::var_os("PATH").as_deref(),
         )
     }
@@ -625,6 +627,7 @@ fn decisions(
     projects: BTreeMap<(PathBuf, String), PathBuf>,
     registered: &BTreeMap<String, PathBuf>,
     selection: RecommendationSelection,
+    mut configurations: crate::configuration::ProjectConfigurations,
     search: Option<&OsStr>,
 ) -> Result<Vec<LspRecommendation>, RiftError> {
     let mut registrations = registered
@@ -636,7 +639,6 @@ fn decisions(
         .collect();
     let mut recommendations = Vec::new();
     let mut pending = Vec::new();
-    let mut configurations = crate::configuration::ProjectConfigurations::from_process();
     for ((project, language), origin) in projects {
         let relative = project_name(root, &project);
         let nested;
@@ -1349,6 +1351,7 @@ mod tests {
             projects,
             &BTreeMap::new(),
             RecommendationSelection::Complete,
+            crate::configuration::ProjectConfigurations::default(),
             None,
         )?;
         assert_eq!(rows.len(), 3);
@@ -1616,6 +1619,7 @@ mod tests {
             projects,
             &BTreeMap::new(),
             RecommendationSelection::Complete,
+            crate::configuration::ProjectConfigurations::default(),
             None,
         )
         .expect_err("shared results must fit the configuration byte bound");
@@ -1651,6 +1655,7 @@ mod tests {
             projects.clone(),
             &BTreeMap::new(),
             RecommendationSelection::Complete,
+            crate::configuration::ProjectConfigurations::default(),
             search,
         )?;
         let steps: Vec<_> = complete
@@ -1704,6 +1709,7 @@ mod tests {
             projects,
             &BTreeMap::new(),
             RecommendationSelection::Available,
+            crate::configuration::ProjectConfigurations::default(),
             search,
         )?;
         assert_eq!(available, complete);
@@ -1775,6 +1781,7 @@ mod tests {
             projects,
             &BTreeMap::new(),
             RecommendationSelection::Complete,
+            crate::configuration::ProjectConfigurations::default(),
             Some(OsStr::new("/missing")),
         )?;
         let steps: Vec<_> = batch
@@ -1851,6 +1858,7 @@ mod tests {
             BTreeMap::from([((root.clone(), "rust".to_owned()), root.join("main.rs"))]),
             &BTreeMap::new(),
             RecommendationSelection::Available,
+            crate::configuration::ProjectConfigurations::default(),
             Some(bin.as_os_str()),
         )?;
         assert_eq!(batch.len(), 1);
@@ -1935,6 +1943,7 @@ mod tests {
             projects.clone(),
             &BTreeMap::new(),
             RecommendationSelection::Complete,
+            crate::configuration::ProjectConfigurations::default(),
             Some(OsStr::new("/missing")),
         )?;
         assert_eq!(
@@ -1951,6 +1960,7 @@ mod tests {
             projects,
             &BTreeMap::new(),
             RecommendationSelection::Available,
+            crate::configuration::ProjectConfigurations::default(),
             Some(OsStr::new("/missing")),
         )?;
         assert_eq!(available, batch, "the map lists the embedded command");
@@ -2021,6 +2031,7 @@ mod tests {
             projects,
             &BTreeMap::new(),
             RecommendationSelection::Available,
+            crate::configuration::ProjectConfigurations::default(),
             Some(bin.as_os_str()),
         )?;
         assert_eq!(batch.len(), 2);

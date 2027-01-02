@@ -367,6 +367,10 @@ impl CargoManifests {
             .map(|&(i, line, unnamed)| (self.manifests[i].path(), line, unnamed))
     }
 
+    pub(crate) fn same_package_configuration(&self, other: &Self, directory: &str) -> bool {
+        self.configurations.get(directory) == other.configurations.get(directory)
+    }
+
     fn held(&self, directory: &str) -> Option<&Arc<CargoManifest>> {
         self.manifests.get(*self.places.get(directory)?)
     }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use rayon::{ThreadPool, ThreadPoolBuilder};
+use rayon::ThreadPool;
 use rift_error::{RiftError, errors};
 use rift_index::repository_generation::WorkCapacity;
 use rift_protocol::configuration::{SERVER_CPU_MAX, ServerConfiguration};
@@ -14,7 +14,7 @@ use rift_search::sparql::QueryCancellation;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::collection_gate::CollectionGate;
+use crate::collection_gate::{CollectionGate, CollectionTurn};
 use crate::metrics::SCOPE;
 
 /// Schedules CPU work without occupying a Tokio blocking thread while the pool is busy.
@@ -23,19 +23,87 @@ pub(crate) async fn on_pool<T: Send + 'static>(
     pool: &ThreadPool,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::sync::oneshot::error::RecvError> {
+    let (job, answer) = worker_job(work);
+    pool.spawn(job);
+    answer.await
+}
+
+/// Only the ready CPU step goes into the read queue. Its blocking
+/// coordinator keeps the permits and any wait for shared preparation.
+fn read_step<T: Send + 'static>(
+    kind: builds::Step,
+    operation: &'static str,
+    workers: Option<&BuildPool>,
+    pool: &ThreadPool,
+    work: impl FnOnce() -> Result<T, RiftError> + Send + 'static,
+) -> Result<T, RiftError> {
+    let parent = rift_tracing::Span::current();
+    let budget = rift_analysis::ResolutionBudget::current();
+    let run = move || budget.enter(|| parent.in_scope(work));
+    let Some(workers) = workers else {
+        return pool.install(run);
+    };
+    workers
+        .submit_step(kind, run)
+        .blocking_recv()
+        .map_err(|_| {
+            errors::server::read_task()
+                .operation(operation)
+                .detail("worker panicked")
+                .error()
+        })?
+}
+
+fn worker_job<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> (
+    impl FnOnce() + Send + 'static,
+    tokio::sync::oneshot::Receiver<T>,
+) {
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    pool.spawn(move || {
+    let job = move || {
         if let Ok(value) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
             let _ = sender.send(value);
         }
-    });
-    receiver.await
+    };
+    (job, receiver)
 }
+
+mod builds;
+pub(crate) use builds::{BuildPool, on_build, prepare_index};
 
 /// Stack bytes of one pool thread. Name lookups at their depth limits take 192 KiB in a release
 /// build; this leaves a debug build, with its larger frames, forty times that. The memory is
 /// committed only as touched.
 pub(crate) const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn flow_token() -> CancellationToken {
+    REQUEST_ENDED
+        .try_with(CancellationToken::child_token)
+        .unwrap_or_default()
+}
+
+/// A request may abandon cold directory preparation as well as a running walk.
+pub(crate) fn flow_uses(
+    index: Arc<rift_index::WorkspaceIndex>,
+    end: std::time::Instant,
+    request: &rift_protocol::mcp_flows::FlowsToolParams,
+) -> impl FnOnce(&CancellationToken) -> Result<(), RiftError> + Send + 'static {
+    let request = request.clone();
+    move |token| {
+        if index.uses_prepared()
+            || index.prepare_uses_cancellable(&|| {
+                token.is_cancelled() || std::time::Instant::now() >= end
+            })
+        {
+            Ok(())
+        } else if token.is_cancelled() {
+            errors::server::read_cancelled().fail()
+        } else {
+            Err(rift_server::ReadService::flow_bound(&request, Some(end)))
+        }
+    }
+}
 
 /// One publication's shared directory build, ended only by server shutdown.
 /// The lane bounds concurrent builders; the publication serializes competing readers.
@@ -55,6 +123,73 @@ pub(crate) fn shared_uses(
 /// One admitted blocking operation's worker permit, recorded under its lane's lock.
 type WorkerPermit = rift_tracing::Held<tokio::sync::OwnedSemaphorePermit>;
 pub(crate) type Admission = (WorkerPermit, crate::memory::Reservation);
+
+// A commit read can be waiting for memory before it reaches the worker
+// queue. Only ready CPU work can borrow a build's place. A blocking
+// coordinator might itself be waiting for that build to finish.
+type Loan =
+    dyn Fn(&mut crate::memory::Reservation) -> Option<Box<dyn FnOnce() + Send>> + Send + Sync;
+
+struct Borrower {
+    readers: Option<Arc<AtomicUsize>>,
+    start: Box<Loan>,
+}
+
+#[derive(Default)]
+struct WaitingReads {
+    ready: std::sync::atomic::AtomicBool,
+    reads: std::sync::Mutex<std::collections::VecDeque<std::sync::Weak<Borrower>>>,
+}
+
+impl WaitingReads {
+    fn offer(&self, read: &Arc<Borrower>) {
+        let mut reads = self
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reads.retain(|entry| entry.strong_count() > 0);
+        reads.push_back(Arc::downgrade(read));
+        self.ready.store(true, Ordering::Release);
+    }
+
+    fn take(&self, memory: &mut crate::memory::Reservation) -> Option<Box<dyn FnOnce() + Send>> {
+        let mut reads = self
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reads.retain(|entry| entry.strong_count() > 0);
+        self.ready.store(!reads.is_empty(), Ordering::Release);
+        let (index, read) = reads.iter().enumerate().find_map(|(index, next)| {
+            let read = next.upgrade()?;
+            if read
+                .readers
+                .as_ref()
+                .is_some_and(|count| count.load(Ordering::Acquire) == 0)
+            {
+                return None;
+            }
+            Some((index, read))
+        })?;
+        let job = (read.start)(memory)?;
+        reads.remove(index);
+        self.ready.store(!reads.is_empty(), Ordering::Release);
+        Some(job)
+    }
+}
+
+fn under_budget<Kind: LaneKind, T>(
+    cancellation: &CancellationToken,
+    work: impl FnOnce(&CancellationToken) -> T,
+) -> T {
+    let token = cancellation.clone();
+    let bytes = if Kind::LARGE {
+        rift_search::sparql::COMPUTED_BYTES_MAX
+    } else {
+        WORKER_STACK_BYTES
+    };
+    let budget = rift_analysis::ResolutionBudget::new(bytes, move || token.is_cancelled());
+    budget.enter(|| work(cancellation))
+}
 
 /// `worker_pool.permit.count`: each lane's worker permits, by `worker_pool.lane` = `read`
 /// or `collection` and `worker_pool.permit.state` = `available` or `used`, read when the
@@ -78,6 +213,7 @@ const _: () = assert!(
 #[derive(Clone, Copy)]
 enum Execution {
     Compute,
+    Edit,
     Blocking,
 }
 
@@ -128,6 +264,31 @@ pub(crate) async fn answered_by<Output>(
             _ => Late::Queued,
         }),
     }
+}
+
+/// Stops the answer if it is waiting for a worker at or after `cutoff`.
+/// A search can be running at the cutoff and queue again for a later page.
+pub(crate) async fn admitted_by<T>(
+    cutoff: tokio::time::Instant,
+    answer: impl Future<Output = T>,
+) -> Option<T> {
+    use std::task::Poll;
+
+    let waits = WORKER_WAITS.try_with(Arc::clone).unwrap_or_default();
+    let mut answer = std::pin::pin!(WORKER_WAITS.scope(Arc::clone(&waits), answer));
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(cutoff));
+    let mut elapsed = false;
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(value) = answer.as_mut().poll(cx) {
+            return Poll::Ready(Some(value));
+        }
+        elapsed = elapsed || timer.as_mut().poll(cx).is_ready();
+        if elapsed && waits.load(Ordering::Relaxed) != 0 {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// One wait for a worker, counted for [`answered_by`] until it ends or is dropped.
@@ -248,6 +409,8 @@ pub(crate) struct Lane<Kind> {
     pub(crate) refuse_work: Arc<std::sync::atomic::AtomicBool>,
     memory: Arc<crate::memory::MemoryBudget>,
     pub(crate) rayon_pool: Arc<ThreadPool>,
+    builds: Option<Arc<BuildPool>>,
+    waiting: Arc<WaitingReads>,
     /// The collection gate a wait for one of the lane's permits withholds turns from, and
     /// which counts the runs that answer a request: the read lane's, none on the collection
     /// lane.
@@ -292,6 +455,8 @@ impl<Kind> Clone for Lane<Kind> {
             refuse_work: Arc::clone(&self.refuse_work),
             memory: Arc::clone(&self.memory),
             rayon_pool: Arc::clone(&self.rayon_pool),
+            builds: self.builds.clone(),
+            waiting: Arc::clone(&self.waiting),
             withholds: self.withholds.clone(),
             kind: PhantomData,
         }
@@ -309,6 +474,10 @@ impl<Kind: LaneKind> std::fmt::Debug for Lane<Kind> {
 }
 
 impl<Kind: LaneKind> Lane<Kind> {
+    pub(crate) fn memory_limit(&self) -> u64 {
+        self.memory.limit()
+    }
+
     fn new(
         workers: usize,
         withholds: Option<CollectionGate>,
@@ -322,6 +491,8 @@ impl<Kind: LaneKind> Lane<Kind> {
             refuse_work: Arc::default(),
             memory: Arc::clone(memory),
             rayon_pool: Arc::clone(pool),
+            builds: None,
+            waiting: Arc::default(),
             withholds,
             kind: PhantomData,
         }
@@ -330,7 +501,9 @@ impl<Kind: LaneKind> Lane<Kind> {
     /// A blocking caller waits outside the CPU pool while a worker computes.
     pub(crate) fn blocking_analysis<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
         let parent = rift_tracing::Span::current();
-        self.rayon_pool.install(move || parent.in_scope(work))
+        let budget = rift_analysis::ResolutionBudget::current();
+        self.rayon_pool
+            .install(move || budget.enter(|| parent.in_scope(work)))
     }
 
     /// Hand analysis from an async request to the same workers as parallel jobs.
@@ -394,25 +567,10 @@ impl<Kind: LaneKind> Lane<Kind> {
             .try_with(CancellationToken::child_token)
             .unwrap_or_default();
         let _ends_with_the_caller = awaited.clone().drop_guard();
-        within_request(operation, async {
-            let (permit, memory) = self
-                .admit_batch(
-                    operation,
-                    true,
-                    &awaited,
-                    Box::pin(self.admitted(operation, &awaited)),
-                )
-                .await?;
-            let reading = self.withholds.as_ref().map(CollectionGate::reading);
-            self.run_guarded(
-                (reading, permit, memory),
-                operation,
-                Execution::Compute,
-                awaited,
-                move |token, _| work(token),
-            )
-            .await
-        })
+        within_request(
+            operation,
+            self.large_read(operation, awaited, true, None, move |token, _| work(token)),
+        )
         .await
     }
 
@@ -445,6 +603,7 @@ impl<Kind: LaneKind> Lane<Kind> {
                 )
                 .await?;
             let reading = self.withholds.as_ref().map(CollectionGate::reading);
+            let workers = self.withholds.as_ref().and_then(CollectionGate::pool);
             self.run_guarded(
                 (reading, permit, memory),
                 operation,
@@ -455,8 +614,19 @@ impl<Kind: LaneKind> Lane<Kind> {
                     if token.is_cancelled() {
                         return errors::server::read_cancelled().fail();
                     }
-                    let parent = rift_tracing::Span::current();
-                    pool.install(move || parent.in_scope(|| work(token)))
+                    let token = token.clone();
+                    read_step(
+                        builds::Step::Read,
+                        operation,
+                        workers.as_deref(),
+                        pool,
+                        move || {
+                            if token.is_cancelled() {
+                                return errors::server::read_cancelled().fail();
+                            }
+                            work(&token)
+                        },
+                    )
                 },
             )
             .await
@@ -489,9 +659,8 @@ impl<Kind: LaneKind> Lane<Kind> {
             rift_tracing::debug!(work = operation, "worker admission started");
         });
         let operations = Arc::clone(&self.operations);
-        // Held until the wait ends either way: meanwhile collection takes a turn only for an
-        // edit and for a build somebody asked for.
-        let _withheld = self.withholds.as_ref().map(CollectionGate::read_waiting);
+        // Only successful admissions count against the head start reads get.
+        let withheld = self.withholds.as_ref().map(CollectionGate::read_waiting);
         let waiting = rift_tracing::lock(Kind::LOCK)
             .acquire_fallible(queue.instrument(permit(operations, operation)));
         let permit = tokio::select! {
@@ -504,6 +673,9 @@ impl<Kind: LaneKind> Lane<Kind> {
                 waited?
             }
         };
+        if let Some(waiting) = withheld {
+            waiting.admitted();
+        }
         Ok(permit)
     }
 
@@ -519,15 +691,8 @@ impl<Kind: LaneKind> Lane<Kind> {
         Output: Send + 'static,
     {
         let permit = self.admit(operation, &cancellation).await?;
-        let reading = self.withholds.as_ref().map(CollectionGate::reading);
-        self.run_guarded(
-            (reading, permit),
-            operation,
-            Execution::Compute,
-            cancellation,
-            move |token, _| work(token),
-        )
-        .await
+        self.run_compute(permit, operation, cancellation, work)
+            .await
     }
 
     /// As [`Self::run_with_cancellation`], for work no request waits on: it waits for its
@@ -541,6 +706,16 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
+        if self.withholds.is_some() {
+            return Box::pin(self.large_read(
+                operation,
+                cancellation,
+                false,
+                None,
+                move |token, _| work(token),
+            ))
+            .await;
+        }
         let permit = self
             .admit_batch(
                 operation,
@@ -549,12 +724,175 @@ impl<Kind: LaneKind> Lane<Kind> {
                 Box::pin(self.readmitted(operation, &cancellation)),
             )
             .await?;
+        self.run_compute(permit, operation, cancellation, work)
+            .await
+    }
+
+    /// A file turn lends the same large reservation to one read on this
+    /// worker. A parallel branch can offer a turn but cannot lend it twice.
+    /// No worker waits for admission, another worker or a blocking thread.
+    fn run_compute<Output: Send + 'static>(
+        &self,
+        (worker, memory): Admission,
+        operation: &'static str,
+        cancellation: CancellationToken,
+        work: impl FnOnce(&CancellationToken) -> Result<Output, RiftError> + Send + 'static,
+    ) -> impl Future<Output = Result<Output, RiftError>> + Send {
+        let reading = self.withholds.as_ref().map(CollectionGate::reading);
+        let builds = self.builds.clone();
+        let waiting = Arc::clone(&self.waiting);
         self.run_guarded(
-            permit,
+            (reading, worker),
             operation,
             Execution::Compute,
             cancellation,
-            move |token, _| work(token),
+            move |token, _| {
+                let Some(builds) = builds else {
+                    let _memory = memory;
+                    return work(token);
+                };
+                let memory = std::sync::Mutex::new(memory);
+                let between = builds.file_turn(move || {
+                    if waiting.ready.load(Ordering::Acquire)
+                        && let Ok(mut held) = memory.try_lock()
+                        && let Some(read) = waiting.take(&mut held)
+                    {
+                        builds::run_step(builds::Step::Read, read);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                rift_index::with_read_turns(Some(between), || work(token))
+            },
+        )
+    }
+
+    /// One loan advances a shared revision by one file. The preparation
+    /// stays queued for normal admission even if the last reader leaves.
+    pub(crate) async fn revision<Output: Send + 'static>(
+        &self,
+        cancellation: CancellationToken,
+        readers: Arc<AtomicUsize>,
+        borrowed: Arc<std::sync::atomic::AtomicBool>,
+        mut job: futures_util::future::BoxFuture<'static, Result<Output, RiftError>>,
+    ) -> Result<Output, RiftError> {
+        use futures_util::FutureExt as _;
+
+        loop {
+            let loan = Arc::clone(&borrowed);
+            let (next, answer) = self
+                .large_read(
+                    "revision workspace read",
+                    cancellation.clone(),
+                    false,
+                    Some(Arc::clone(&readers)),
+                    move |_, lent| {
+                        loan.store(lent, Ordering::Relaxed);
+                        let answer = job.as_mut().now_or_never();
+                        Ok((job, answer))
+                    },
+                )
+                .await?;
+            if let Some(result) = answer {
+                return result;
+            }
+            job = next;
+        }
+    }
+
+    async fn large_read<Output: Send + 'static>(
+        &self,
+        operation: &'static str,
+        cancellation: CancellationToken,
+        awaited: bool,
+        readers: Option<Arc<AtomicUsize>>,
+        work: impl FnOnce(&CancellationToken, bool) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError> {
+        use futures_util::FutureExt as _;
+
+        let gate = self.withholds.as_ref().filter(|_| awaited);
+        let mut reserve = Box::pin(self.reserve(operation, true, &cancellation));
+        let (memory, work) = if let Some(result) = reserve.as_mut().now_or_never() {
+            (result?, work)
+        } else {
+            // Normal admission and the build compete for one closure.
+            // Dropping the future withdraws its weak entry from the queue.
+            let (send, mut started) = tokio::sync::oneshot::channel();
+            let pending = Arc::new(std::sync::Mutex::new(Some((work, send))));
+            let offered = Arc::clone(&pending);
+            let operations = Arc::clone(&self.operations);
+            let counting = gate.cloned();
+            let stop = cancellation.clone();
+            let span = rift_tracing::Span::current();
+            let borrower = Arc::new(Borrower {
+                readers,
+                start: Box::new(move |memory| {
+                    let permit = rift_tracing::lock(Kind::LOCK)
+                        .try_acquire(|| Arc::clone(&operations).try_acquire_owned())
+                        .ok()?;
+                    let mut pending = offered
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let (_, send) = pending.as_ref()?;
+                    if send.is_closed() || !memory.lend_batch() {
+                        return None;
+                    }
+                    let (work, send) = pending.take()?;
+                    drop(pending);
+                    let reading = counting.as_ref().map(CollectionGate::reading);
+                    let token = stop.clone();
+                    let parent = span.clone();
+                    let (run, answer) = worker_job(move || {
+                        let _held = (permit, reading);
+                        if token.is_cancelled() {
+                            return errors::server::read_cancelled().fail();
+                        }
+                        parent
+                            .in_scope(|| under_budget::<Kind, _>(&token, |token| work(token, true)))
+                    });
+                    send.send(answer).ok()?;
+                    Some(Box::new(run))
+                }),
+            });
+            self.waiting.offer(&borrower);
+            let failed = |_| {
+                errors::server::read_task()
+                    .operation(operation)
+                    .detail("worker panicked")
+                    .error()
+            };
+            let result = tokio::select! {
+                answer = &mut started => {
+                    drop(reserve);
+                    return answer.map_err(failed)?.await.map_err(failed)?;
+                },
+                result = &mut reserve => result,
+            };
+            drop(borrower);
+            let remaining = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let Some((work, _)) = remaining else {
+                drop(result);
+                return started.await.map_err(failed)?.await.map_err(failed)?;
+            };
+            (result?, work)
+        };
+        drop(reserve);
+        let permit = if awaited {
+            self.admitted(operation, &cancellation).await?
+        } else {
+            self.readmitted(operation, &cancellation).await?
+        };
+        let reading = gate.map(CollectionGate::reading);
+        self.run_guarded(
+            (reading, permit, memory),
+            operation,
+            Execution::Compute,
+            cancellation,
+            move |token, _| work(token, false),
         )
         .await
     }
@@ -575,7 +913,7 @@ impl<Kind: LaneKind> Lane<Kind> {
     }
 
     /// Queue for the blocking pool before taking any permit a running
-    /// publication needs to resume. The blocking thread stays occupied across batches.
+    /// publication needs to resume. Hold the place until the blocking task returns.
     pub(crate) async fn admit_blocking(
         &self,
         operation: &'static str,
@@ -595,6 +933,7 @@ impl<Kind: LaneKind> Lane<Kind> {
 
     /// Admits one operation under one of the lane's permits. A serial database write runs
     /// on Tokio's blocking thread; its CPU batches can enter the lane's pool.
+    #[cfg(test)]
     pub(crate) async fn run_on_blocking_thread<Output>(
         &self,
         operation: &'static str,
@@ -612,7 +951,7 @@ impl<Kind: LaneKind> Lane<Kind> {
         .await
     }
 
-    /// Admits one operation as [`Self::run_on_blocking_thread`] does and lends it its permit:
+    /// Admits one blocking operation and lends it its permit:
     /// the work gives the permit back before it waits for something other than the lane's
     /// threads, such as a database's write turn, and takes one again before it computes.
     pub(crate) async fn run_lending<Output>(
@@ -630,23 +969,88 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
-        let (place, permit) = self.admit_blocking(operation, &cancellation).await?;
+        self.run_steps(
+            operation,
+            cancellation,
+            || std::future::ready(Ok(None)),
+            move |token, pool, capacity| async move { work(&token, &pool, &capacity) },
+        )
+        .await
+    }
+
+    /// Each batch starts and ends on a blocking thread. CPU steps go through
+    /// the collection lane's build queue. Between batches a save can claim
+    /// the collection turn, blocking place, worker and memory reservation.
+    pub(crate) async fn run_steps<Output, Before, F>(
+        &self,
+        operation: &'static str,
+        cancellation: CancellationToken,
+        mut before: impl FnMut() -> Before,
+        work: impl FnOnce(CancellationToken, Arc<ThreadPool>, Arc<dyn WorkCapacity>) -> F,
+    ) -> Result<Output, RiftError>
+    where
+        Before: Future<Output = Result<Option<CollectionTurn>, RiftError>>,
+        F: Future<Output = Result<Output, RiftError>> + Send + 'static,
+        Output: Send + 'static,
+    {
+        use futures_util::FutureExt as _;
+
         let lent = Arc::new(LentPermit {
             lane: self.clone(),
             operation,
             cancellation: cancellation.clone(),
             runtime: tokio::runtime::Handle::current(),
-            permit: std::sync::Mutex::new(Some(permit)),
+            permit: std::sync::Mutex::new(None),
+            compute: std::sync::atomic::AtomicBool::new(false),
         });
-        let capacity: Arc<dyn WorkCapacity> = Arc::clone(&lent) as Arc<dyn WorkCapacity>;
-        self.run_guarded(
-            (place, lent),
-            operation,
-            Execution::Blocking,
-            cancellation,
-            move |token, pool| work(token, pool, &capacity),
-        )
-        .await
+        let mut task = Box::pin(work(
+            cancellation.clone(),
+            Arc::clone(&self.rayon_pool),
+            Arc::clone(&lent) as Arc<dyn WorkCapacity>,
+        ));
+        loop {
+            let turn = tokio::select! {
+                () = cancellation.cancelled() => return errors::server::read_cancelled().fail(),
+                turn = before() => turn?,
+            };
+            let (place, permit) = self.admit_blocking(operation, &cancellation).await?;
+            *lent.held() = Some(permit);
+            // Keep admission while the same batch moves to the shared CPU pool
+            // and back. Only the blocking thread waits for the database.
+            let guard = Arc::new((turn, place));
+            let mut execution = Execution::Blocking;
+            loop {
+                let (next, answer) = self
+                    .run_guarded(
+                        Arc::clone(&guard),
+                        operation,
+                        execution,
+                        cancellation.clone(),
+                        move |_, _| {
+                            let answer = task.as_mut().now_or_never();
+                            Ok((task, answer))
+                        },
+                    )
+                    .await?;
+                if let Some(answer) = answer {
+                    lent.give_back();
+                    return answer;
+                }
+                task = next;
+                execution = match execution {
+                    Execution::Compute | Execution::Edit => Execution::Blocking,
+                    Execution::Blocking if lent.compute.swap(false, Ordering::Relaxed) => {
+                        if lent.held().is_none() {
+                            let permit = self.resume(operation, &cancellation).await?;
+                            *lent.held() = Some(permit);
+                        }
+                        Execution::Compute
+                    }
+                    Execution::Blocking => break,
+                };
+            }
+            lent.give_back();
+        }
     }
 
     /// Takes a permit before taking any lock the operation needs.
@@ -800,15 +1204,19 @@ impl<Kind: LaneKind> Lane<Kind> {
                 } else {
                     (None, None)
                 };
+                let stop = cancellation.clone();
+                let read = self.withholds.is_some();
                 let run = move || {
                     drop(queued);
                     let _held = permit;
-                    if started.is_some_and(|send| send.send(()).is_err()) {
+                    if started.is_some_and(|send| send.send(()).is_err())
+                        || (read && cancellation.is_cancelled())
+                    {
                         return errors::server::read_cancelled().fail();
                     }
                     parent.in_scope(|| {
                         rift_tracing::debug!(work = operation, "worker execution started");
-                        work(&cancellation, &pool)
+                        under_budget::<Kind, _>(&cancellation, |token| work(token, &pool))
                     })
                 };
                 let mut answer = std::pin::pin!(async move {
@@ -816,9 +1224,17 @@ impl<Kind: LaneKind> Lane<Kind> {
                         Execution::Blocking => tokio::task::spawn_blocking(run)
                             .await
                             .map_err(|error| error.to_string()),
-                        Execution::Compute => on_pool(&rayon_pool, run)
-                            .await
-                            .map_err(|_| "worker panicked".to_owned()),
+                        Execution::Compute | Execution::Edit => match &self.builds {
+                            Some(builds) if matches!(execution, Execution::Edit) => {
+                                builds.submit_step(builds::Step::Edit, run).await
+                            }
+                            Some(builds) => return builds.writer_cpu(operation, stop, run).await,
+                            None => match self.withholds.as_ref().and_then(CollectionGate::pool) {
+                                Some(pool) => pool.submit_read(run).await,
+                                None => on_pool(&rayon_pool, run).await,
+                            },
+                        }
+                        .map_err(|_| "worker panicked".to_owned()),
                     }
                     .map_err(|detail| {
                         errors::server::read_task()
@@ -844,6 +1260,36 @@ impl<Kind: LaneKind> Lane<Kind> {
     }
 }
 
+impl Lane<Collection> {
+    /// Keep the turn with the worker even if the caller leaves. Both capture
+    /// and publication of a saved edit can run between files of a whole build.
+    pub(crate) async fn run_rebuild<T: Send + 'static>(
+        &self,
+        operation: &'static str,
+        turn: Arc<CollectionTurn>,
+        work: impl FnOnce() -> Result<T, RiftError> + Send + 'static,
+    ) -> Result<T, RiftError> {
+        if turn.is_edit() {
+            let token = CancellationToken::new();
+            let permit = self.admit(operation, &token).await?;
+            self.run_guarded(
+                (turn, permit),
+                operation,
+                Execution::Edit,
+                token,
+                move |_, _| work(),
+            )
+            .await
+        } else {
+            self.run(operation, move || {
+                let _turn = turn;
+                work()
+            })
+            .await
+        }
+    }
+}
+
 /// One batch holds its worker and memory together. Between batches an edit
 /// can take both, even when the memory budget admits only one large operation.
 struct LentPermit<Kind> {
@@ -853,6 +1299,7 @@ struct LentPermit<Kind> {
     /// The runtime a blocking thread waits for a permit on.
     runtime: tokio::runtime::Handle,
     permit: std::sync::Mutex<Option<Admission>>,
+    compute: std::sync::atomic::AtomicBool,
 }
 
 impl<Kind> LentPermit<Kind> {
@@ -888,8 +1335,12 @@ impl<Kind: LaneKind> WorkCapacity for LentPermit<Kind> {
         let mut held = self.held();
         held.as_ref()?;
         let charge = self.lane.memory.listing();
-        charge(bytes).ok()?;
+        charge(bytes, 0).ok()?;
         Some((&self.lane.rayon_pool, Box::new((held.take()?, charge))))
+    }
+
+    fn start_compute(&self) {
+        self.compute.store(true, Ordering::Relaxed);
     }
 
     fn give_back(&self) {
@@ -992,8 +1443,7 @@ pub(crate) struct WorkerLanes {
     pub(crate) read: ReadLane,
     pub(crate) collection: CollectionLane,
     pub(crate) validation: ValidationLane,
-    /// The order the process's builds take their collection turns in; a read waiting on
-    /// the read lane withholds those nobody asked for, edits excepted.
+    /// The order the process's builds take their collection turns in.
     pub(crate) gate: CollectionGate,
     /// The graph queries that may run at once, beside the read permits: one fewer than those,
     /// and one at least.
@@ -1042,27 +1492,24 @@ impl WorkerLanes {
     }
 
     fn sized(workers: usize, gate: CollectionGate) -> Result<Self, RiftError> {
-        let rayon_pool = ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .thread_name(|index| format!("rift-worker-{index}"))
-            .stack_size(WORKER_STACK_BYTES)
-            .build()
-            .map_err(|error| {
-                errors::server::read_task()
-                    .operation("server worker pool")
-                    .detail(error.to_string())
-                    .error()
-            })?;
-        let pool = Arc::new(rayon_pool);
-        let gate = gate.beside_with(workers).with_pool(Arc::clone(&pool));
+        let builds = BuildPool::new(workers).map_err(|error| {
+            errors::server::read_task()
+                .operation("server worker pool")
+                .detail(error.to_string())
+                .error()
+        })?;
+        let pool = Arc::clone(&builds.workers);
+        let gate = gate.beside_with(workers).with_pool(Arc::clone(&builds));
         let read = ReadLane::new(workers, Some(gate.clone()), &pool, &gate.memory);
-        let collection = CollectionLane::new(workers, None, &pool, &gate.memory);
+        let mut collection = CollectionLane::new(workers, None, &pool, &gate.memory);
+        collection.builds = Some(Arc::clone(&builds));
+        collection.waiting = Arc::clone(&read.waiting);
         let validation = ValidationLane::new(1, None, &pool, &gate.memory);
         let memory = Arc::clone(&gate.memory);
         let admissions = Arc::clone(&gate.memory);
         let parsers = Arc::clone(&gate.memory);
         let content_cache = rift_index::WorkspaceContentCache::default().with_workers(
-            pool,
+            builds,
             gate.memory.limit(),
             Arc::clone(&gate.memory.pressure),
             move |bytes| memory.syntax(bytes),
@@ -1097,16 +1544,26 @@ impl WorkerLanes {
         Output: Send + 'static,
     {
         let queued = WorkerWait::begin();
+        let workers = self.gate.pool();
         self.run_query(
             operation,
             true,
             self.graph_place(operation),
             move |token, pool| {
-                let parent = rift_tracing::Span::current();
-                pool.install(move || {
-                    drop(queued);
-                    parent.in_scope(|| work(token))
-                })
+                let token = token.clone();
+                read_step(
+                    builds::Step::Graph,
+                    operation,
+                    workers.as_deref(),
+                    pool,
+                    move || {
+                        drop(queued);
+                        if token.is_cancelled() {
+                            return errors::server::read_cancelled().fail();
+                        }
+                        work(&token)
+                    },
+                )
             },
         )
         .await
@@ -1170,7 +1627,12 @@ impl WorkerLanes {
                         Execution::Compute
                     },
                     token,
-                    move |_, pool| work(&cancellation, pool),
+                    move |_, pool| {
+                        if cancellation.is_cancelled() {
+                            return errors::server::read_cancelled().fail();
+                        }
+                        work(&cancellation, pool)
+                    },
                 )
                 .await
         };
@@ -1872,6 +2334,26 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_worker_cutoff_allows_running_work_but_bounds_a_later_queue() -> TestResult {
+        let lane = WorkerLanes::isolated(1).read;
+        let _held = Arc::clone(&lane.operations).acquire_owned().await?;
+        let cutoff = tokio::time::Instant::now() + Duration::from_secs(1);
+        let next_page = cutoff + Duration::from_secs(1);
+        let answer = async {
+            tokio::time::sleep_until(next_page).await;
+            lane.run("next page", || Ok(())).await
+        };
+        let result = tokio::time::timeout_at(
+            next_page + Duration::from_secs(1),
+            super::admitted_by(cutoff, answer),
+        )
+        .await?;
+        assert!(result.is_none());
+        assert!(tokio::time::Instant::now() >= next_page);
+        Ok(())
+    }
+
     /// An answer that runs out of time tells whether a worker was missing: here the lane's one
     /// worker is held, and once it is free the answer takes it and is held by its own work.
     #[tokio::test]
@@ -1983,6 +2465,80 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_worker_joining_a_read_leaves_the_edit_for_a_free_worker() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(60), split_read_and_edit()).await?
+    }
+
+    async fn split_read_and_edit() -> TestResult {
+        const WATCHDOG: Duration = Duration::from_secs(90);
+        let lanes = WorkerLanes::isolated(3);
+        let (ready, mut busy) = tokio::sync::mpsc::unbounded_channel();
+        let (free, waiting) = std::sync::mpsc::channel::<()>();
+        let (finish, held) = std::sync::mpsc::channel::<()>();
+        let lane = lanes.read.clone();
+        let read = tokio::spawn(async move {
+            lane.run("commit read", move || {
+                let origin = rayon::current_thread_index().expect("read worker");
+                let waiting = std::sync::Mutex::new(waiting);
+                let held = std::sync::Mutex::new(held);
+                rayon::broadcast(|worker| {
+                    if worker.index() != origin {
+                        let release = if worker.index() == (origin + 1) % worker.num_threads() {
+                            &waiting
+                        } else {
+                            &held
+                        };
+                        let _ = ready.send(());
+                        let _ = release.lock().expect("one worker").recv_timeout(WATCHDOG);
+                    }
+                });
+                Ok(())
+            })
+            .await
+        });
+        busy.recv().await.ok_or("first part")?;
+        busy.recv().await.ok_or("second part")?;
+
+        // Only the joining worker can take a job. Queue the edit first,
+        // then a marker in Rayon's FIFO of work from outside the pool.
+        let (release, building) = std::sync::mpsc::channel::<()>();
+        let (started, mut next) = tokio::sync::mpsc::unbounded_channel();
+        let marker = started.clone();
+        let token = tokio_util::sync::CancellationToken::new();
+        let root = std::path::Path::new("served");
+        let turn = lanes
+            .gate
+            .edit_turn(root, lanes.gate.priority(root), &token)
+            .await
+            .ok_or("edit turn")?;
+        let edit =
+            lanes
+                .collection
+                .run_rebuild("filesystem index rebuild", Arc::new(turn), move || {
+                    let _ = started.send("edit");
+                    let _ = building.recv_timeout(WATCHDOG);
+                    Ok(())
+                });
+        tokio::pin!(edit);
+        tokio::select! {
+            biased;
+            result = &mut edit => return Err(format!("edit ended before release: {result:?}").into()),
+            () = std::future::ready(()) => {}
+        }
+        lanes.read.rayon_pool.spawn(move || {
+            let _ = marker.send("marker");
+        });
+        assert_eq!(next.recv().await, Some("marker"));
+        free.send(())?;
+        assert_eq!(next.recv().await, Some("edit"));
+        finish.send(())?;
+        read.await??;
+        release.send(())?;
+        edit.await?;
+        Ok(())
+    }
+
     /// A read that split its work and waits for the other part ends once that part does,
     /// while another read still fills a value it shares. In the pool, the waiting thread would
     /// have taken on the filling and held its own read until the end of it.
@@ -2076,6 +2632,144 @@ mod tests {
         workers.sort_unstable();
         assert_eq!(workers, [0, 1]);
         assert_eq!(executor.operations.available_permits(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_import_checks_each_blob_on_the_shared_pool() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().to_path_buf();
+        rift_history::fixture::init(&root);
+        std::fs::write(root.join("a.rs"), "pub fn first() {}")?;
+        rift_history::fixture::commit_all(&root, "first");
+        let lane = WorkerLanes::isolated(1).collection;
+        let import = lane.run_steps(
+            "import",
+            tokio_util::sync::CancellationToken::new(),
+            || std::future::ready(Ok(None)),
+            move |stop, pool, capacity| async move {
+                let cache = rift_index::WorkspaceContentCache::default().for_workspace(&root)?;
+                let index = publish_sources(&root, &cache)?;
+                let view = cache
+                    .repository_view(index.namespace(), "import")?
+                    .expect("repository")
+                    .with_capacity(capacity);
+                let worker = AtomicBool::new(false);
+                let visibility = rift_core::SourceVisibility::default();
+                std::future::poll_fn(index.seed_steps(&visibility, 1, &view, || {
+                    if pool.current_thread_index().is_some() {
+                        worker.store(true, Ordering::Relaxed);
+                    }
+                    stop.is_cancelled()
+                }))
+                .await?;
+                Ok(worker.load(Ordering::Relaxed))
+            },
+        );
+        assert!(tokio::time::timeout(Duration::from_secs(120), import).await??);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_save_takes_the_only_worker_between_history_versions() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(120), history_handoff()).await?
+    }
+
+    async fn history_handoff() -> TestResult {
+        use rift_history::fixture::{commit_all, init};
+        use rift_index::repository_generation::{
+            GenerationChange, PublishResult, RepositoryLexicalBounds,
+        };
+        use tokio_util::sync::CancellationToken;
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_path_buf();
+        init(&root);
+        for name in ["first", "second"] {
+            std::fs::write(root.join("old.rs"), format!("pub fn {name}() {{}}"))?;
+            commit_all(&root, name);
+        }
+        std::fs::remove_file(root.join("old.rs"))?;
+        std::fs::write(root.join("live.rs"), "pub fn live() {}")?;
+        let lane = WorkerLanes::isolated(1).collection;
+        let token = CancellationToken::new();
+        let (index, view, visibility) = lane
+            .run_on_blocking_thread("prepare history", token.clone(), move |_, _| {
+                let visibility = rift_core::SourceVisibility::default();
+                let cache = rift_index::WorkspaceContentCache::default().for_workspace(&root)?;
+                let index = publish_sources(&root, &cache)?;
+                let bounds = RepositoryLexicalBounds {
+                    unit_bytes_max: 65_536,
+                };
+                assert!(index.publish_repository_generation(
+                    "history",
+                    bounds,
+                    false,
+                    None,
+                    (&visibility, 2),
+                    &|| false
+                )?);
+                let view = cache
+                    .repository_view(index.namespace(), "history")?
+                    .expect("repository")
+                    .selecting(&visibility);
+                assert_eq!(view.unfilled_versions()?.len(), 2);
+                Ok((index, view, visibility))
+            })
+            .await?;
+
+        let turns = std::cell::Cell::new(0);
+        let writer = view.clone();
+        let path = rift_core::ProjectPath::new("live.rs")?;
+        let before = || async {
+            let turn = turns.get();
+            turns.set(turn + 1);
+            // The plan and the first version have returned. A second blocking
+            // operation on the same lane must get all three permits here.
+            if turn == 2 {
+                assert_eq!(lane.blocking.available_permits(), 1);
+                assert_eq!(lane.operations.available_permits(), 1);
+                let writer = writer.clone();
+                let path = path.clone();
+                lane.run_on_blocking_thread("save", token.clone(), move |_, _| {
+                    assert_eq!(writer.unfilled_versions()?.len(), 1);
+                    let base = Some(writer.head()?.expect("checkout").id);
+                    let remove = GenerationChange {
+                        path: &path,
+                        file: None,
+                    };
+                    assert!(matches!(
+                        writer.publish(base, base, "saved", None, &[remove])?,
+                        PublishResult::Published(_)
+                    ));
+                    Ok(())
+                })
+                .await
+                .expect("save must finish before the next fill");
+            }
+            Ok(None)
+        };
+        let fill = lane
+            .run_steps(
+                "history",
+                token.clone(),
+                before,
+                move |stop, _, capacity| async move {
+                    index
+                        .history_in_turns(
+                            &visibility,
+                            &view.with_capacity(capacity),
+                            (65_536, None),
+                            (Duration::ZERO, |_| {}),
+                            &|| stop.is_cancelled(),
+                        )
+                        .await
+                },
+            )
+            .await?;
+        assert_eq!(turns.get(), 3);
+        assert_eq!(fill.paths, 2);
+        assert_eq!(writer.head()?.expect("checkout").revision, "saved");
         Ok(())
     }
 
@@ -2313,6 +3007,202 @@ mod tests {
             cache,
             &|| false,
         )
+    }
+
+    #[tokio::test]
+    async fn one_worker_answers_a_read_between_source_files() -> TestResult {
+        read_between_files(&parser_lanes(1, || 0)?, false).await
+    }
+
+    #[tokio::test]
+    async fn two_busy_workers_answer_a_read_between_captured_files() -> TestResult {
+        read_between_files(&parser_lanes(2, || 0)?, true).await
+    }
+
+    #[tokio::test]
+    async fn a_commit_read_borrows_the_only_large_reservation_between_files() -> TestResult {
+        use futures_util::FutureExt as _;
+        use std::sync::atomic::AtomicUsize;
+
+        // Both a shared reservation that fills the budget and an exclusive
+        // one obtained under pressure must be available to a waiting read.
+        for lanes in [
+            parser_lanes(2, || {
+                PARSER_LIMIT - rift_search::sparql::COMPUTED_BYTES_MAX as u64
+            })?,
+            parser_lanes(1, || PARSER_LIMIT)?,
+        ] {
+            let permits = lanes.read.operations.available_permits();
+            let collection = lanes.collection.clone();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let completed = Arc::clone(&reads);
+            let (started, first) = tokio::sync::oneshot::channel();
+            let (resume, next) = std::sync::mpsc::channel();
+            let build = tokio::spawn(async move {
+                collection
+                    .run("file batches", move || {
+                        let _ = started.send(());
+                        next.recv_timeout(FILE_WATCHDOG).expect("resume first file");
+                        Ok(std::array::from_fn::<_, 2, _>(|_| {
+                            rift_index::read_turn();
+                            completed.load(Ordering::Acquire)
+                        }))
+                    })
+                    .await
+            });
+            first.await?;
+            let stop = super::CancellationToken::new();
+            {
+                let mut withdrawn = Box::pin(lanes.read.run_unawaited(
+                    "withdrawn read",
+                    stop.clone(),
+                    |_| -> Result<(), super::RiftError> { panic!("withdrawn read ran") },
+                ));
+                assert!(withdrawn.as_mut().now_or_never().is_none());
+            }
+            let count = Arc::clone(&reads);
+            let workers = Arc::clone(&lanes.read.operations);
+            let mut commit = Box::pin(lanes.read.run_unawaited(
+                "revision workspace read",
+                stop,
+                move |_| {
+                    count.fetch_add(1, Ordering::Release);
+                    Ok(workers.available_permits())
+                },
+            ));
+            let mut other = Box::pin(lanes.read.run_large_while_awaited(
+                "edge publications",
+                move |_| {
+                    reads.fetch_add(1, Ordering::Release);
+                    Ok(())
+                },
+            ));
+            assert!(commit.as_mut().now_or_never().is_none());
+            assert!(other.as_mut().now_or_never().is_none());
+            assert_eq!(lanes.read.operations.available_permits(), permits);
+            resume.send(())?;
+            let order = build.await??;
+            assert_eq!(order, [1, 2], "one waiting read per file");
+            assert_eq!(commit.await?, permits - 1);
+            other.await?;
+            assert_eq!(lanes.memory.peak_reservations(), 1);
+            assert_eq!(lanes.read.operations.available_permits(), permits);
+            assert!(!lanes.memory.has_competing_work());
+        }
+        Ok(())
+    }
+
+    const FILE_WATCHDOG: Duration = Duration::from_secs(60);
+
+    fn pause_file(
+        path: &std::path::Path,
+        hook: fn(&std::path::Path, rift_index::ReadHook),
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        tokio::sync::oneshot::Receiver<std::thread::ThreadId>,
+    ) {
+        let (resume, next) = std::sync::mpsc::channel();
+        let (began, first) = tokio::sync::oneshot::channel();
+        hook(
+            path,
+            Box::new(move || {
+                let _ = began.send(std::thread::current().id());
+                next.recv_timeout(FILE_WATCHDOG).expect("resume first file");
+            }),
+        );
+        (resume, first)
+    }
+
+    async fn read_between_files(lanes: &WorkerLanes, capture: bool) -> TestResult {
+        use tokio::sync::oneshot;
+        use tokio::time::timeout;
+
+        let workers = lanes.read.rayon_pool.current_num_threads();
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().to_owned();
+        let cache = lanes.content_cache();
+        let previous = Arc::new(publish_sources(&root, &cache)?);
+        let file = |number| root.join(format!("file{number}.rs"));
+        for number in 0..3 * workers {
+            std::fs::write(file(number), format!("pub fn item{number}() {{}}"))?;
+        }
+        let hook = if capture {
+            rift_index::on_capture_read
+        } else {
+            rift_index::on_catalog_read
+        };
+        // With two workers keep the caller on the first file. Only its
+        // peer, taking the second half of the same pass, can answer.
+        let other = capture.then(|| pause_file(&file(0), hook));
+        let start = 3 * (workers - 1);
+        let (resume, first) = pause_file(&file(start), hook);
+        let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observe = |number| {
+            let count = Arc::clone(&answered);
+            let (seen, reads) = oneshot::channel();
+            hook(
+                &file(number),
+                Box::new(move || {
+                    let _ = seen.send(count.load(Ordering::Acquire));
+                }),
+            );
+            reads
+        };
+        let second = observe(start + 1);
+        let last = observe(start + 2);
+        let lane = lanes.collection.clone();
+        let build = tokio::spawn(async move {
+            lane.run("file batches", move || {
+                if capture {
+                    let changes = rift_index::capture_changes(
+                        &root,
+                        rift_index::WorkspaceIndexLimits::default(),
+                        &rift_core::SourceVisibility::default(),
+                        &previous,
+                    )?;
+                    assert!(!changes.is_current());
+                } else {
+                    let index = publish_sources(&root, &cache)?;
+                    assert_eq!(index.symbols("item2")?.len(), 1);
+                }
+                Ok(())
+            })
+            .await
+        });
+        let worker = timeout(FILE_WATCHDOG, first).await??;
+        let release = if let Some((release, busy)) = other {
+            assert_ne!(timeout(FILE_WATCHDOG, busy).await??, worker);
+            Some(release)
+        } else {
+            None
+        };
+        let mut reads = Vec::new();
+        for _ in 0..workers {
+            let count = Arc::clone(&answered);
+            let mut read = Box::pin(lanes.read.run("queued read", move || {
+                count.fetch_add(1, Ordering::Release);
+                Ok(std::thread::current().id())
+            }));
+            tokio::select! {
+                biased;
+                result = &mut read => return Err(format!("no worker free: {result:?}").into()),
+                () = std::future::ready(()) => {}
+            }
+            reads.push(read);
+        }
+        assert_eq!(lanes.read.operations.available_permits(), 0);
+        resume.send(())?;
+        let after_one = timeout(FILE_WATCHDOG, second).await??;
+        let after_two = timeout(FILE_WATCHDOG, last).await??;
+        if let Some(release) = release {
+            release.send(())?;
+        }
+        for read in reads {
+            assert_eq!(timeout(FILE_WATCHDOG, read).await??, worker);
+        }
+        timeout(FILE_WATCHDOG, build).await???;
+        assert_eq!((after_one, after_two), (1, workers), "one read per file");
+        Ok(())
     }
 
     fn large_source(name: &str) -> String {

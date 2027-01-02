@@ -89,6 +89,28 @@ pub(super) fn file_rows(file: &File<'_>) -> FileRows {
             classes.entry(class).or_default().insert(&symbol.name);
         }
     }
+    // Imports, loop targets and with targets can hide a method without a symbol.
+    let scopes = file
+        .document
+        .facts
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.kinds.contains(&SymbolKind::Constructible))
+        .map(|symbol| (symbol.item_range, symbol.qualified_name.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    for binding in file.facts.bindings() {
+        if let Some(&class) = scopes.get(&binding.scope)
+            && !matches!(binding.kind, StaticBindingKind::PythonMemberWrite { .. })
+            && let Some(name) = file.text(binding.name)
+        {
+            classes.entry(class).or_default().insert(name);
+        }
+    }
+    for scope in file.unsupported() {
+        if let Some(&class) = scopes.get(scope) {
+            classes.entry(class).or_default().insert("*");
+        }
+    }
     FileRows {
         module: module_file(file),
         writes,
@@ -310,6 +332,19 @@ impl<'source> Index<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        let previous = work.python_importing;
+        work.python_importing = file.python_function_body(call.callee_range).is_none();
+        let result = self.python_call_target(file, call, work);
+        work.python_importing = previous;
+        result
+    }
+
+    fn python_call_target(
+        &self,
+        file: &File<'source>,
+        call: &StaticCall,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
         if matches!(call.callee, StaticCallee::Unsupported) {
             return None;
         }
@@ -413,9 +448,14 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let target = self.edge_python_name(file, range, work)?;
-        self.python_callable_alias(target, work)
-            .filter(|target| target.symbol.kinds.contains(&SymbolKind::Constructible))
+        let earlier = work.python_importing;
+        work.python_importing = file.python_function_body(range).is_none();
+        let base = self
+            .edge_python_name(file, range, work)
+            .and_then(|target| self.python_callable_alias(target, work))
+            .filter(|target| target.symbol.kinds.contains(&SymbolKind::Constructible));
+        work.python_importing = earlier;
+        base
     }
 
     /// Follows unchanged variable aliases (`alias = target`) to the callable or class they name.
@@ -491,7 +531,10 @@ impl<'source> Index<'source> {
                 // which can put another one between the class and its bases.
                 let own = self.python_own_receiver(class, caller, work)?;
                 // `super()` reads class slots; an attribute of the instance is none of them.
-                return self.python_member_behind(own, class, file.text(member)?, work);
+                return self
+                    .python_member_behind(own, class, file.text(member)?, work)
+                    .ok()
+                    .flatten();
             }
         }
         None
@@ -585,6 +628,19 @@ impl<'source> Index<'source> {
     }
 
     pub(super) fn edge_python_binding_target(
+        &self,
+        file: &File<'source>,
+        binding: &StaticBinding,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let earlier = work.python_importing;
+        work.python_importing = file.python_function_body(binding.name).is_none();
+        let found = self.python_import_target_binding(file, binding, work);
+        work.python_importing = earlier;
+        found
+    }
+
+    fn python_import_target_binding(
         &self,
         file: &File<'source>,
         binding: &StaticBinding,
@@ -931,19 +987,25 @@ impl<'source> Index<'source> {
         let (path, imported) = self.python.follow(file.document.path.as_str(), name)?;
         file = self.files.names(path)?;
         name = imported;
-        let mut open = Vec::new();
+        let mut open = names::OpenNames::default();
+        let mut scratch = crate::resolution_budget::Scratch::new();
         loop {
+            scratch.reserve(
+                6 * size_of::<ModuleName<'_>>(),
+                file.document.path.as_str(),
+                name,
+            )?;
             if file.python_module_unread() {
                 return None;
             }
             let at = (file.document.path.as_str(), name);
-            let is_back = names::is_open(&open, at);
+            let is_back = open.contains(at);
             if is_back {
-                let before = names::starred_behind(&mut open, at)?;
+                let before = open.behind(at)?;
                 file = self.files.names(before.0)?;
                 name = before.1;
             } else {
-                open.push(names::OpenName::new(at));
+                open.push(at);
             }
             if !is_back
                 && let StarName::Module(module) = self.python_star_passed_on(file, name, work)
@@ -951,7 +1013,7 @@ impl<'source> Index<'source> {
                 if !self.python_module_slot_available(file, name, work) {
                     return None;
                 }
-                names::wait_for_star(&mut open);
+                open.star(at);
                 file = self.python_export_file(module, name, work)?;
                 continue;
             }
@@ -1169,7 +1231,10 @@ impl<'source> Index<'source> {
             ),
         };
 
-        let later = later_bindings(file, bindings, scope, position, work);
+        let later = match binding_order(file, bindings, scope, position, work) {
+            BindingOrder::EarlierTarget(binding) => return Some(binding),
+            BindingOrder::Later(later) => later,
+        };
         let candidates = bindings.iter().copied().filter(|binding| {
             Scope::of(file, binding) == scope
                 && !later.contains(&binding.name.start)
@@ -1408,18 +1473,25 @@ impl File<'_> {
     }
 }
 
-/// Bindings of one name that cannot have run before a read at `position`.
+enum BindingOrder<'source> {
+    /// A target in this assignment has already replaced all earlier bindings.
+    EarlierTarget(&'source StaticBinding),
+    /// The positions of bindings that cannot have run before the read.
+    Later(BTreeSet<u64>),
+}
+
+/// Which bindings of one name can have run before a read at `position`.
 ///
 /// In the body of the callable whose scope holds the name, and in module code outside callable
 /// bodies and annotations, a binding that starts after the read cannot have run yet unless a
 /// loop holds both, or the read sits in a lambda, comprehension or generator expression.
-fn later_bindings(
+fn binding_order<'source>(
     file: &File<'_>,
-    bindings: &[&StaticBinding],
+    bindings: &[&'source StaticBinding],
     scope: Scope,
     position: u64,
     work: &mut Work,
-) -> BTreeSet<u64> {
+) -> BindingOrder<'source> {
     let mut later = BTreeSet::new();
     let end = position.saturating_add(1);
     let callable = file.enclosing_callable(ByteRange {
@@ -1436,20 +1508,30 @@ fn later_bindings(
         || (scope.module && !in_body && !file.in_python_annotation(position)))
         && file.python_expressions.resolve(position, end).is_none();
     if !ordered {
-        return later;
+        return BindingOrder::Later(later);
     }
+    let mut earlier: Option<&StaticBinding> = None;
     for &binding in bindings {
         work.charge();
+        if Scope::of(file, binding) != scope || binding.available_from <= position {
+            continue;
+        }
+        if file.python_earlier_target(binding, position) {
+            if earlier.is_none_or(|last| last.name.start < binding.name.start) {
+                earlier = Some(binding);
+            }
+            continue;
+        }
         let repeated = file
             .facts
             .loops()
             .iter()
             .any(|range| range.contains(position) && range.contains(binding.name.start));
-        if Scope::of(file, binding) == scope && binding.available_from > position && !repeated {
+        if !repeated {
             later.insert(binding.name.start);
         }
     }
-    later
+    earlier.map_or(BindingOrder::Later(later), BindingOrder::EarlierTarget)
 }
 
 impl File<'_> {
@@ -1571,9 +1653,23 @@ impl File<'_> {
         checks.into_iter().flatten().copied()
     }
 
+    /// Targets are written left to right, before the usual end of the statement. A
+    /// binding inside a target expression (such as a walrus) ends inside it instead.
+    fn python_earlier_target(&self, binding: &StaticBinding, position: u64) -> bool {
+        binding.name.end <= position
+            && position < binding.available_from
+            && self
+                .python_targets
+                .resolve(binding.name.start, position.saturating_add(1))
+                .is_some_and(|targets| targets.end < binding.available_from)
+    }
+
     /// Whether the read at `position` stands in the value `binding` takes, or in the iterable
     /// of its loop. Python evaluates both before it binds the name.
     fn python_read_first(&self, binding: &StaticBinding, position: u64) -> bool {
+        if self.python_earlier_target(binding, position) {
+            return false;
+        }
         binding.available_from > position
             || self.target_at(binding.name).is_some_and(|target| {
                 // Only an assignment starts with the name it binds and holds a value.

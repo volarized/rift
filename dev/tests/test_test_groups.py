@@ -12,8 +12,9 @@ from unittest.mock import patch
 
 import tree_sitter_rust
 from tree_sitter import Language, Node, Parser
+from typer.testing import CliRunner
 
-from rift_dev import rust_source, suites
+from rift_dev import cli, rust_source, suites
 from rift_dev.commands import REPOSITORY, CargoCommand, CommandFailed
 from rift_dev.suites import JOB_GROUPS, TestGroup, TestJob
 
@@ -391,6 +392,92 @@ class TestGroupTests(unittest.TestCase):
         reports = re.findall(r"target/unit-linux-([\w-]+)\.junit\.xml", workflow)
         self.assertEqual(reports, [group.value for group in TestGroup])
 
+    def test_unit_uses_each_ci_job_selection_and_reports_once(self) -> None:
+        for options in ([], ["--report"], ["--no-report"]):
+            with (
+                self.subTest(options=options),
+                patch("rift_dev.suites.coverage_clean") as clean,
+                patch("rift_dev.suites.coverage_report") as report,
+                patch("rift_dev.suites.coverage_merge") as merge,
+                patch("rift_dev.suites.group_selection") as selection,
+                patch("rift_dev.nextest_run.run") as run,
+                patch.dict(os.environ, {"NEXTEST_PROFILE": "ci"}),
+                tempfile.TemporaryDirectory() as path,
+                patch.dict(os.environ, {"RIFT_TEST_REPORT_DIRECTORY": path}),
+            ):
+                selection.return_value = []
+                result = CliRunner().invoke(cli.app, ["test", "unit", *options])
+                self.assertEqual(result.exit_code, 0, result.output)
+                clean.assert_called_once_with()
+                self.assertEqual(
+                    [call.args for call in selection.call_args_list],
+                    [
+                        (group, groups)
+                        for groups in JOB_GROUPS.values()
+                        for group in groups
+                    ],
+                )
+                for invocation in run.call_args_list:
+                    arguments = invocation.args[0].arguments
+                    self.assertEqual(
+                        arguments[:3], ["llvm-cov", "nextest", "--no-report"]
+                    )
+                    self.assertEqual(
+                        arguments[-4:], ["--profile", "ci", "--no-tests", "fail"]
+                    )
+                if "--no-report" in options:
+                    report.assert_not_called()
+                    merge.assert_not_called()
+                else:
+                    lcov = Path(path) / "lcov.info"
+                    report.assert_called_once_with(
+                        [
+                            "--ignore-filename-regex",
+                            suites.GENERATED_CLIENT,
+                            "--lcov",
+                            "--output-path",
+                            str(lcov),
+                        ]
+                    )
+                    merge.assert_called_once_with(lcov, [lcov])
+
+    def test_unit_lists_failed_groups_and_still_runs_the_last_job(self) -> None:
+        failing = (TestGroup.MCP, TestGroup.CLI_PROXY)
+        ran: list[TestGroup] = []
+
+        def run_group(
+            group: TestGroup, _built: tuple[TestGroup, ...], *, coverage: bool
+        ) -> None:
+            self.assertTrue(coverage)
+            ran.append(group)
+            if group in failing:
+                status = 100 if group is failing[0] else 101
+                raise CommandFailed(
+                    CargoCommand("nextest", "run"), status, "a test failed"
+                )
+
+        with (
+            tempfile.TemporaryDirectory() as path,
+            patch.dict(os.environ, {"RIFT_TEST_REPORT_DIRECTORY": path}),
+            patch("rift_dev.suites.coverage_clean"),
+            patch("rift_dev.suites.group_run", side_effect=run_group),
+            patch("rift_dev.suites.coverage_report") as report,
+            patch("rift_dev.suites.coverage_merge") as merge,
+            patch("rift_dev.nextest_run.run"),
+        ):
+            result = CliRunner().invoke(
+                cli.app, ["test", "unit"], standalone_mode=False
+            )
+        self.assertIsInstance(result.exception, CommandFailed)
+        assert isinstance(result.exception, CommandFailed)
+        self.assertEqual(result.exception.status, 100)
+        self.assertIn("failed test groups: mcp, cli-proxy", result.output)
+        self.assertEqual(
+            ran, [group for groups in JOB_GROUPS.values() for group in groups]
+        )
+        report.assert_not_called()
+        merge.assert_not_called()
+
     def run_analysis_job(self, failing: TestGroup | None, repository: Path) -> int:
         """Run the `analysis` job with runs that write their group's name as results.
 
@@ -413,7 +500,9 @@ class TestGroupTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"NEXTEST_PROFILE": "ci"}),
-            patch("rift_dev.suites.REPOSITORY", repository),
+            patch(
+                "rift_dev.suites.output_directory", return_value=repository / "target"
+            ),
             patch("rift_dev.suites.group_selection", side_effect=selection),
             patch("rift_dev.suites.coverage_clean"),
             patch("rift_dev.suites.coverage_report") as report,

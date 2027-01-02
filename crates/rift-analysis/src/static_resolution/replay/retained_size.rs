@@ -48,22 +48,7 @@ impl StaticReplay {
                 let imports = std::mem::size_of_val(phase.macro_imports.as_ref());
                 (entry.saturating_add(imports).saturating_add(late), tracker)
             });
-        let (javascript, tracker) = match &self.javascript {
-            Some(context) => {
-                let (modules, tracker) = retained_arc_material(
-                    &context.modules,
-                    tracker,
-                    super::ModuleContext::retained_size,
-                );
-                let (packages, tracker) = retained_arc_material(
-                    &context.packages,
-                    tracker,
-                    super::super::external::NpmPackages::retained_size,
-                );
-                (modules.saturating_add(packages), tracker)
-            }
-            None => (0, tracker),
-        };
+        let (javascript, tracker) = self.javascript_size(tracker);
         let (rust, tracker) = match &self.rust {
             Some(context) => context.retained_size(tracker),
             None => (0, tracker),
@@ -113,6 +98,26 @@ impl StaticReplay {
                 .saturating_add(portable),
             tracker,
         )
+    }
+
+    fn javascript_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (javascript, tracker) = match &self.javascript {
+            Some(context) => {
+                let (modules, tracker) = retained_arc_material(
+                    &context.modules,
+                    tracker,
+                    super::ModuleContext::retained_size,
+                );
+                let (packages, tracker) = retained_arc_material(
+                    &context.packages,
+                    tracker,
+                    super::super::external::NpmPackages::retained_size,
+                );
+                (modules.saturating_add(packages), tracker)
+            }
+            None => (0, tracker),
+        };
+        (javascript, tracker)
     }
 }
 
@@ -285,6 +290,10 @@ impl Source {
             .saturating_add(identity)
             .saturating_add(self.package_binding_admission.capacity())
             .saturating_add(std::mem::size_of_val(self.conditions.as_ref()))
+            .saturating_add(self.predicates.iter().fold(
+                std::mem::size_of_val(self.predicates.as_ref()),
+                |sum, text| sum.saturating_add(text.len()),
+            ))
             .saturating_add(self.chain_modules.iter().fold(
                 std::mem::size_of_val(self.chain_modules.as_ref()),
                 |bytes, (module, _)| bytes.saturating_add(module.len()),

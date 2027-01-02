@@ -433,3 +433,88 @@ fn branch_borrows_join_at_the_shared_receiver() {
         assert_eq!(calls(&body, "k.go()"), [format!("{ROOT}#{expected}")]);
     }
 }
+
+#[test]
+fn the_argument_selects_the_shared_default_or_its_override() {
+    for (argument, target) in [
+        ("1_u8", Some("Convert/change")),
+        ("1u8 + 2u8", Some("Convert/change")),
+        ("1u16 + 2u16", Some("K/change")),
+        ("unknown() + 2u16", None),
+        ("short", Some("K/change")),
+        ("unknown()", None),
+    ] {
+        let body = format!(
+            "pub trait Convert<T> {{ fn change(&self, _: T) {{}} }}
+ impl Convert<u8> for K {{}}
+ impl Convert<u16> for K {{fn change(&self,_:u16){{}}}}
+ pub fn run(k: K, short:u16){{ k.change({argument}); }}"
+        );
+        assert_eq!(
+            calls(&body, &format!("k.change({argument})")),
+            target
+                .map(|name| format!("{ROOT}#{name}"))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_conditional_default_can_precede_a_borrowed_inherent_method() {
+    for (condition, expected) in [
+        ("custom", None),
+        ("all()", Some("Go/go")),
+        ("any()", Some("K/go")),
+    ] {
+        let source=format!("pub struct K; impl K{{pub fn go(&self){{}}}} pub trait Go{{fn go(self) where Self:Sized{{}}}}
+ #[cfg({condition})] impl Go for K{{}} pub fn run(k:K){{k.go();}}");
+        assert_eq!(
+            super::rust_read_values::calls_in(&[("src/lib.rs", &source)], "src/lib.rs", "k.go()"),
+            expected
+                .map(|name| format!("{ROOT}#{name}"))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "{condition}"
+        );
+    }
+}
+
+#[test]
+fn distinct_defaults_do_not_hide_an_ambiguity() {
+    let mut body = String::new();
+    for i in 0..64 {
+        use std::fmt::Write as _;
+        write!(
+            body,
+            "trait Go{i} {{fn act(&self){{}}}} impl Go{i} for K {{}} "
+        )
+        .expect("write to string");
+    }
+    assert!(calls(&format!("{body} fn run(k:K){{k.act();}}"), "k.act()").is_empty());
+    assert_eq!(
+        calls(
+            "trait One<T>{fn act(&self,_:T){}} impl One<u8> for K{} impl One<u16> for K{} fn run(k:K){k.act(1u8);}",
+            "k.act(1u8)"
+        ),
+        [format!("{ROOT}#One/act")]
+    );
+}
+
+#[test]
+fn arithmetic_arguments_keep_the_type_of_every_operand() {
+    for (term, owner) in [("1u16", "K"), ("1u8", "Convert")] {
+        let expression = std::iter::repeat_n(term, 65)
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let site = format!("k.change({expression})");
+        let body = format!(
+            "pub trait Convert<T> {{ fn change(&self, _: T) {{}} }}
+             impl Convert<u8> for K {{}}
+             impl Convert<u16> for K {{fn change(&self,_:u16){{}}}}
+             pub fn run(k: K){{ {site}; }}"
+        );
+        assert_eq!(calls(&body, &site), [format!("{ROOT}#{owner}/change")]);
+    }
+}

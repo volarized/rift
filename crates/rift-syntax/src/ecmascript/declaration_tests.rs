@@ -44,6 +44,23 @@ fn javascript(text: &str) -> SyntaxDocument {
 }
 
 #[test]
+fn only_type_parameters_ask_for_a_type_parameter_owner() {
+    let count = |text| {
+        type_parameters::OWNER_CHECKS.set(0);
+        let document = typescript(text);
+        assert!(document.symbols().iter().any(|symbol| symbol.name == "T"));
+        type_parameters::OWNER_CHECKS.get()
+    };
+    let one = count("interface Task<T> { value: T }");
+    assert!(one > 0);
+    let mut source = String::from("interface Task<T> { value: T }\n");
+    source.push_str("function useTask(task: Task<number>) {\n");
+    source.push_str(&"if (task.value) { task.value++; }\n".repeat(100));
+    source.push('}');
+    assert_eq!(count(&source), one);
+}
+
+#[test]
 fn test_javascript_this_assignments_in_decorators_at_top_level() {
     assert_decorator_assignments(javascript, false);
 }

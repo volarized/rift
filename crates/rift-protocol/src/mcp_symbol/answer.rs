@@ -40,10 +40,14 @@ pub struct SymbolEntry {
     /// The declared name. Absent when no source declares the symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// The sources on this page. Empty when the symbol does not exist.
+    /// The sources on this page.
     pub sources: Vec<SymbolSourceEntry>,
-    /// The standard library the address belongs to, when Rift does not read that library
-    /// here and so cannot check whether the symbol exists.
+    /// The project uses this symbol, but Rift cannot read its declaration. Ask `edges`
+    /// for the uses in the project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undeclared: bool,
+    /// The package or standard library the address belongs to, when Rift cannot read its
+    /// declaration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<SymbolLibrary>,
     /// What keeps Rift from checking whether the symbol exists: the file or folder the address
@@ -199,6 +203,7 @@ impl SymbolEntry {
             fqdn,
             candidates,
             pagination,
+            undeclared,
             library,
             unreadable,
             closest,
@@ -221,7 +226,9 @@ impl SymbolEntry {
             symbol: fqdn,
             name,
             sources,
-            closest: (missing && library.is_none() && unreadable.is_none()).then_some(closest),
+            undeclared,
+            closest: (missing && !undeclared && library.is_none() && unreadable.is_none())
+                .then_some(closest),
             library,
             unreadable,
             page: (!missing).then_some(pagination.page),
@@ -233,6 +240,7 @@ impl SymbolEntry {
         let missing = self.page.is_none();
         self.page.is_some() == self.pages.is_some()
             && (!missing || self.sources.is_empty())
+            && (!self.undeclared || (missing && self.closest.is_none()))
             && (self.unreadable.is_none() || (missing && self.library.is_none()))
             && (self.closest.is_none()
                 || (missing && self.library.is_none() && self.unreadable.is_none()))

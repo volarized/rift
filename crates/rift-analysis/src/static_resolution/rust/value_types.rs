@@ -7,7 +7,7 @@
 //! holds it. A type alias of the package is followed to the type it stands for. A type behind
 //! an alias of another package is not known.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rift_syntax::{ByteRange, RustStdName, RustSymbolKind, StaticBindingKind, StaticRustUse};
 
@@ -16,7 +16,6 @@ use super::receiver_owners::{PreludeName, Receiver, receiver};
 use super::receivers::{
     Reference, UndeclaredType, argument_ranges, arguments_after, split_references, subrange,
 };
-use super::reference_owners::VALUES_FOLLOWED_MAX;
 use super::references::ReceiverOwner;
 use super::{
     Around, Namespaces, ReadCrate, inner_value, is_type_binding, is_value_binding, path_segments,
@@ -24,18 +23,6 @@ use super::{
 };
 use crate::static_resolution::external::RUST_RUNTIME_CRATES;
 use crate::static_resolution::{Binding, File, Target, Work};
-
-/// Most aliases and arguments one written type is followed through. An alias that uses another
-/// one twice doubles the steps of that one, so a few lines can ask for any number of them.
-const ALIASES_FOLLOWED_MAX: usize = 1 << 10;
-
-/// Most imports of a file that are read to know that none gives a name of the standard
-/// prelude, such as `Result`. Every `?` of the file reads them again.
-pub(super) const IMPORTS_READ_MAX: usize = 1 << 10;
-
-/// Most modules of a file whose imports are read for one glob import, each through a glob of
-/// the one before it.
-const MODULES_READ_MAX: usize = 8;
 
 /// The standard types whose first type argument is what `?` gives.
 const TRIED: [RustStdName; 3] = [
@@ -109,7 +96,7 @@ impl<'index, 'source> BehindAliases<'index, 'source> {
 
     /// Goes on with the argument where the type is a parameter of the innermost alias, and
     /// tells whether it is one. `None` for a parameter whose argument is not known.
-    fn take_argument(&mut self, work: &mut Work) -> Option<bool> {
+    pub(super) fn take_argument(&mut self, work: &mut Work) -> Option<bool> {
         let (file, range) = self.written;
         let name = file.text(range)?;
         let Some(alias) = self.aliases.last_mut() else {
@@ -203,7 +190,7 @@ impl<'source> Namespaces<'source> {
             self.take_tried(&mut behind, work)?;
         }
         let mut crossed = false;
-        for _ in 0..ALIASES_FOLLOWED_MAX {
+        loop {
             work.charge();
             let (references, named) = self.through_aliases(&mut behind, work)?;
             if let Some((owner, declared)) = named {
@@ -235,7 +222,15 @@ impl<'source> Namespaces<'source> {
                     .as_ref()
                     .and_then(super::reference_owners::ValueReferences::known)
                     .unwrap_or(&references);
-                return self.pointer_trait_method(file, receiver, member, &behind, forms, work);
+                return self
+                    .written_trait_method(
+                        (file, receiver.start),
+                        behind.written,
+                        member,
+                        forms,
+                        work,
+                    )
+                    .map(|method| (method, ReadCrate::reader(file)));
             }
             let pointer = self.pointer_kind(behind.written, work)?;
             behind.take_first_argument(work)?;
@@ -283,8 +278,6 @@ impl<'source> Namespaces<'source> {
             }
             crossed = true;
         }
-        work.rust_owners.end_walk(file, "pointer types");
-        None
     }
 
     /// Resolve the wrapper once. A glob must name the same pointer as the written path.
@@ -321,31 +314,6 @@ impl<'source> Namespaces<'source> {
             .then_some(pointer)
     }
 
-    fn pointer_trait_method(
-        &self,
-        file: &File<'source>,
-        receiver: ByteRange,
-        member: &str,
-        behind: &BehindAliases<'_, 'source>,
-        references: &[Reference],
-        work: &mut Work,
-    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
-        if !behind.aliases.is_empty()
-            && super::trait_objects::is_object_type(behind.written.0.text(behind.written.1)?)
-        {
-            // Inherent methods written on object aliases are not indexed.
-            return None;
-        }
-        self.written_trait_method(
-            (file, receiver.start),
-            behind.written,
-            member,
-            references,
-            work,
-        )
-        .map(|method| (method, ReadCrate::reader(file)))
-    }
-
     /// The owner of `tried?`.
     pub(super) fn tried_owner(
         &self,
@@ -353,13 +321,42 @@ impl<'source> Namespaces<'source> {
         tried: ByteRange,
         work: &mut Work,
     ) -> Option<ReceiverOwner<'source>> {
+        let ((owner, ended), _) = self.tried_value(file, tried, work)?;
+        (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended))
+    }
+
+    pub(super) fn tried_value(
+        &self,
+        file: &File<'source>,
+        tried: ByteRange,
+        work: &mut Work,
+    ) -> Option<((Target<'source>, ReadCrate<'source>), Vec<Reference>)> {
         let (written, count) = self.written_type(file, tried, WrittenUse::Try, work)?;
         let mut taken = BehindAliases::new(written);
         for _ in 0..count {
             self.take_tried(&mut taken, work)?;
         }
-        let (owner, ended) = self.through_aliases(&mut taken, work)?.1?;
-        (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended))
+        let (references, named) = self.through_aliases(&mut taken, work)?;
+        Some((named?, references))
+    }
+
+    pub(super) fn element_type_at<'index>(
+        &'index self,
+        written: Written<'index, 'source>,
+        among: &[RustStdName],
+        work: &mut Work,
+    ) -> Option<(Written<'index, 'source>, Vec<Reference>, Named<'source>)> {
+        let mut behind = BehindAliases::new(written);
+        behind.split_references()?;
+        if !behind.enter_elements() {
+            let (_, found) = self.through_aliases(&mut behind, work)?;
+            if !behind.enter_elements() {
+                found.is_none().then_some(())?;
+                self.take_first(&mut behind, among, work)?;
+            }
+        }
+        let (references, named) = self.through_aliases(&mut behind, work)?;
+        Some((behind.written, references, named))
     }
 
     /// The owner of the items of a container whose type is written at `written`: a slice, an
@@ -370,16 +367,7 @@ impl<'source> Namespaces<'source> {
         among: &[RustStdName],
         work: &mut Work,
     ) -> Option<ReceiverOwner<'source>> {
-        let mut behind = BehindAliases::new(written);
-        behind.split_references()?;
-        if !behind.enter_elements() {
-            let (_, found) = self.through_aliases(&mut behind, work)?;
-            if !behind.enter_elements() {
-                found.is_none().then_some(())?;
-                self.take_first(&mut behind, among, work)?;
-            }
-        }
-        let (owner, ended) = self.through_aliases(&mut behind, work)?.1?;
+        let (owner, ended) = self.element_type_at(written, among, work)?.2?;
         (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended))
     }
 
@@ -519,11 +507,37 @@ impl<'source> Namespaces<'source> {
             ALIAS_WALKS.set(ALIAS_WALKS.get() + 1);
         }
         let mut references = Vec::new();
-        for _ in 0..ALIASES_FOLLOWED_MAX {
+        // A use which returns one of its arguments can recur exponentially
+        // in nested aliases. Remember that substitution at its written site.
+        let mut entries = Vec::new();
+        let mut returned = BTreeMap::new();
+        let mut scratch = None;
+        loop {
             work.charge();
             let original = behind.written;
             references.extend(behind.split_references()?);
+            let depth = behind.aliases.len();
             if behind.take_argument(work)? {
+                if behind.aliases.len() < depth
+                    && let Some((key, start)) = entries.pop()
+                {
+                    returned.insert(key, (behind.written, start..references.len()));
+                }
+                continue;
+            }
+            let key = place(behind.written);
+            if let Some((argument, added)) = returned.get(&key) {
+                if !added.is_empty() {
+                    scratch
+                        .get_or_insert_with(crate::resolution_budget::Scratch::new)
+                        .at(
+                            added.len() * size_of::<Reference>(),
+                            behind.written.0,
+                            behind.written.1,
+                        )?;
+                    references.extend_from_within(added.clone());
+                }
+                behind.written = *argument;
                 continue;
             }
             let (file, range) = behind.written;
@@ -545,10 +559,9 @@ impl<'source> Namespaces<'source> {
             if !self.is_read_in_own_crate(declared, alias) {
                 return None;
             }
+            entries.push((key, references.len()));
             behind.enter(self.alias_use(alias, Some(behind.written), work)?)?;
         }
-        work.rust_owners.end_walk(behind.written.0, "aliases");
-        None
     }
 
     /// Keep the aliases enclosing a field until its pattern selects a parameter.
@@ -579,8 +592,13 @@ impl<'source> Namespaces<'source> {
         // A nongeneric constructor also starts a scope. Its fields
         // cannot refer to a type parameter of the enclosing pattern.
         let (file, range) = behind.written;
-        let arguments = arguments_after(file, range, work)
-            .and_then(|range| argument_ranges(file, range))
+        let arguments = file
+            .facts
+            .rust_generics(range)
+            .map(<[ByteRange]>::to_vec)
+            .or_else(|| {
+                arguments_after(file, range, work).and_then(|range| argument_ranges(file, range))
+            })
             .unwrap_or_default();
         behind.aliases.push(AliasUse {
             used: Some(behind.written),
@@ -616,6 +634,21 @@ impl<'source> Namespaces<'source> {
         Some((written, alias))
     }
 
+    /// The type of a value used as an operator argument, after each `?`.
+    pub(super) fn operand_type<'index>(
+        &'index self,
+        file: &'index File<'source>,
+        value: ByteRange,
+        work: &mut Work,
+    ) -> Option<Written<'index, 'source>> {
+        let (written, tries) = self.written_type(file, value, WrittenUse::Method, work)?;
+        let mut behind = BehindAliases::new(written);
+        for _ in 1..tries {
+            self.take_tried(&mut behind, work)?;
+        }
+        Some(behind.written)
+    }
+
     /// The type written for the value behind every `?` of `tried?`, and their number.
     fn written_type<'index>(
         &'index self,
@@ -625,7 +658,8 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<(Written<'index, 'source>, usize)> {
         let mut tries = 1;
-        for _ in 0..VALUES_FOLLOWED_MAX {
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(value) {
             work.charge();
             let call = self.initializer(file, value);
             if !matches!(call, rift_syntax::StaticCallMatch::Missing) {
@@ -642,9 +676,9 @@ impl<'source> Namespaces<'source> {
                 continue;
             }
             if purpose == WrittenUse::Method
-                && let Some(field) = self.field_read(file, value, work)
+                && let Some(written) = self.field_annotation(file, value, work)
             {
-                return Some((self.field_type_text(field)?, tries));
+                return Some((written, tries));
             }
             let name = file.text(value)?;
             let Binding::Found(binding) = file.binding(name, value.start, is_value_binding, work)
@@ -662,7 +696,6 @@ impl<'source> Namespaces<'source> {
                 _ => return None,
             }
         }
-        work.rust_owners.end_walk(file, "values");
         None
     }
 
@@ -845,10 +878,6 @@ impl<'source> Namespaces<'source> {
                         .is_some_and(|(path, module)| super::test_build::same_module(path, module))
             })
             .collect::<Vec<_>>();
-        if imports.len() > IMPORTS_READ_MAX {
-            work.rust_owners.end_walk(file, "imports");
-            return PreludeName::Unknown;
-        }
         let mut gives = |file: &File<'source>, import: &StaticRustUse, work: &mut Work| {
             // Which names a glob of the standard library has is not known here.
             let binding = file.rust_imports().binding(import.range);
@@ -984,14 +1013,6 @@ impl<'source> Namespaces<'source> {
             if read.contains(&module) {
                 continue;
             }
-            if read.len() >= MODULES_READ_MAX {
-                work.rust_owners.end_walk(file, "glob imports");
-                return true;
-            }
-            if module_file.facts.rust_uses().len() > IMPORTS_READ_MAX {
-                work.rust_owners.end_walk(module_file, "imports");
-                return true;
-            }
             for import in module_file.facts.rust_uses() {
                 work.charge();
                 if !visible(module_file, import.range)
@@ -1018,7 +1039,7 @@ impl<'source> Namespaces<'source> {
     }
 
     /// The source selected at a module base, with missing and changed rows recorded.
-    fn glob_module_file(&self, module: &[String]) -> Option<&File<'source>> {
+    pub(super) fn glob_module_file(&self, module: &[String]) -> Option<&File<'source>> {
         let row = self.stated.row(super::TableName::Bases, module);
         super::super::replay::lookups::record_row(
             super::TableName::Bases.into(),

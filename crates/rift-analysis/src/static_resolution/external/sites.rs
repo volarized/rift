@@ -166,22 +166,37 @@ impl<'source> Index<'source> {
     pub(in crate::static_resolution) fn record_module_import(
         &self,
         file: &File<'source>,
-        (range, module): (ByteRange, ByteRange),
+        (range, module, kind): (ByteRange, ByteRange, super::ImportKind),
         occurrence: Option<StaticOccurrence>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
         let external = occurrence
             .is_none()
-            .then(|| self.javascript_module_target(file, file.text(module)?))
+            .then(|| self.javascript_module_target(file, file.text(module)?, kind, work))
             .flatten()
             .and_then(|target| {
                 Self::external_site(file, range, range, ReferenceRole::Import, target)
             });
-        if external.is_some() {
-            self.push_module_import(file, external, work, result);
+        let from = if kind == super::ImportKind::Dynamic {
+            self.javascript_site_from(file, range, work, true)
         } else {
-            result.record_kind(occurrence, EdgeKind::Imports);
+            self.javascript_module_identity(file, work)
+        };
+        if let Some(mut external) = external {
+            external.edge_from = from;
+            result.external.push(external);
+        } else {
+            result.record_kind(
+                occurrence.map(|mut occurrence| {
+                    // A re-export inside a declared module already names its owner.
+                    if kind == super::ImportKind::Dynamic || occurrence.edge_from.is_none() {
+                        occurrence.edge_from = from;
+                    }
+                    occurrence
+                }),
+                EdgeKind::Imports,
+            );
         }
     }
 
@@ -230,12 +245,24 @@ impl<'source> Index<'source> {
         if occurrence.is_none() {
             let external = export.local.and_then(|name| {
                 let import = (file.text(module)?, Some(file.text(name)?));
-                let target = self.javascript_import_target(file, import, &[])?;
+                let target = self.javascript_import_target(
+                    file,
+                    import,
+                    &[],
+                    super::ImportKind::Static,
+                    work,
+                )?;
                 Self::external_site(file, name, name, ReferenceRole::Import, target)
             });
             self.push_module_import(file, external, work, result);
         }
-        self.record_module_import(file, (export.range, module), occurrence, work, result);
+        self.record_module_import(
+            file,
+            (export.range, module, super::ImportKind::Static),
+            occurrence,
+            work,
+            result,
+        );
     }
 
     /// Records one Rust glob import: the selected declaration its path names, else the
@@ -357,6 +384,7 @@ impl<'source> Index<'source> {
     ) -> Option<ExternalOccurrence> {
         let mut occurrence = Self::external_site(file, range, callee_range, role, target)?;
         occurrence.edge_from = self.external_from(file, range, role, work);
+        occurrence.role = self.occurrence_role(file, range, role);
         Some(occurrence)
     }
 

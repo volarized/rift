@@ -22,6 +22,8 @@ use crate::{
 /// them, attached documentation, parser errors, and omission counts unchanged.
 #[derive(Debug, Clone)]
 pub struct SyntaxFactsParts {
+    /// Parent positions and item roots captured during parsing.
+    pub places: crate::SyntaxPlaces,
     /// Recorded provider or framework origin, retained through checked construction.
     pub origin: crate::SyntaxOrigin,
     /// Actual provider language and dialect.
@@ -858,6 +860,9 @@ impl SyntaxFacts {
         {
             return errors::syntax::facts_structure_invalid().fail();
         }
+        if !parts.places.valid(source, limits, parts.symbols.len()) {
+            return errors::syntax::facts_structure_invalid().fail();
+        }
         validate_symbols(source, limits, &parts)?;
         validate_export_bindings(source, limits, &parts)?;
         validate_macro_invocations(source, limits, &parts)?;
@@ -1236,9 +1241,6 @@ fn validate_scope(
     for (index, (place, children)) in scopes.iter().rev().enumerate() {
         crate::work::check(index)?;
         if let Some(children) = children {
-            if parts.has_errors {
-                return errors::syntax::facts_structure_invalid().fail();
-            }
             ordered(children.iter().copied())?;
             if !groups.children_valid(source, *place, children, delimiter_depth(source, limits)) {
                 return errors::syntax::facts_range_invalid().fail();

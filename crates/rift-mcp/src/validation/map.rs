@@ -38,6 +38,21 @@ impl PreparedMap {
     }
 }
 
+#[cfg(test)]
+impl PublishedWorkspace {
+    /// Replace the ranking alone. A Git snapshot would discard the checkout's
+    /// source policy, making the next folder check report changed rules.
+    pub(crate) fn with_test_map(&self, map: CachedMap) -> Self {
+        let mut current = self.under(self.configuration.clone(), self.epoch);
+        current.map_structure = Arc::new(PreparedMap {
+            structure: OnceLock::from(map),
+            ..PreparedMap::default()
+        });
+        current.map = Arc::default();
+        current
+    }
+}
+
 struct Waiting(Arc<PreparedMap>, bool);
 impl Drop for Waiting {
     fn drop(&mut self) {

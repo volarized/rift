@@ -328,14 +328,17 @@ impl EditShift {
             qualified_name,
             declaration_ordinal,
             container,
-            kind,
-            syntax_element_kind,
-            kinds,
-            visibility,
             range,
             item_range,
             name_range,
             body_range,
+            attributes,
+        } = old;
+        let crate::SyntaxAttributes {
+            kind,
+            syntax_element_kind,
+            kinds,
+            visibility,
             signatures,
             documentation,
             documentation_ranges,
@@ -343,7 +346,7 @@ impl EditShift {
             python_overload,
             rust_structural_impl,
             ecmascript_implicit_export,
-        } = old;
+        } = attributes.as_ref();
         *name == new.name
             && *qualified_name == new.qualified_name
             && *declaration_ordinal == new.declaration_ordinal
@@ -497,7 +500,10 @@ impl<'source> Containers<'source> {
         let items = || {
             // Such a symbol is the type a header names.
             let of_header = |symbol: &&SyntaxSymbol| RustSymbolKind::Impl.matches(symbol.kind);
-            declared(&facts.symbols).filter(move |symbol| !of_header(symbol))
+            // The synthetic crate root spans the file. Text before its first item
+            // can be a file comment and is not a header of every declaration.
+            declared(&facts.symbols)
+                .filter(move |symbol| !of_header(symbol) && !symbol.is_rust_library_root())
         };
         let bodies = items().filter(|symbol| symbol.body_range.is_some());
         let bodies = bodies.map(|symbol| symbol.item_range);
@@ -699,7 +705,17 @@ impl SyntaxFacts {
             || self.left_out_declarations != new.left_out_declarations
             // Which macros and attributes the names of the file stand for.
             || old_facts.rust_crate_prelude() != new_facts.rust_crate_prelude()
-            || old_facts.rust_file_prelude() != new_facts.rust_file_prelude()
+            // A file-local macro import changes the meaning of an existing
+            // declaration only where a prelude macro can expand. Readers of
+            // another module in the same file can keep their declarations.
+            || (old_facts.rust_file_prelude() != new_facts.rust_file_prelude()
+                && [old_facts, new_facts].iter().any(|facts| {
+                    !facts.rust_textual_macro_calls().is_empty()
+                        || !facts.rust_root_macro_calls().is_empty()
+                        || facts.rust_macro_barriers().iter().any(|barrier| {
+                            barrier.prelude != crate::RustPreludeMacros::NONE
+                        })
+                }))
         {
             return None;
         }
@@ -1080,14 +1096,17 @@ fn declares_alike(
         qualified_name,
         declaration_ordinal,
         container,
-        kind,
-        syntax_element_kind,
-        kinds,
-        visibility,
         range,
         item_range,
         name_range,
         body_range,
+        attributes,
+    } = old;
+    let crate::SyntaxAttributes {
+        kind,
+        syntax_element_kind,
+        kinds,
+        visibility,
         signatures,
         documentation,
         documentation_ranges,
@@ -1096,7 +1115,7 @@ fn declares_alike(
         python_overload: _,
         rust_structural_impl: _,
         ecmascript_implicit_export,
-    } = old;
+    } = attributes.as_ref();
     let edited_inside = match EcmaScriptSymbolKind::parse(kind) {
         Some(EcmaScriptSymbolKind::Function | EcmaScriptSymbolKind::Method) => true,
         Some(EcmaScriptSymbolKind::Variable) => {
@@ -1728,8 +1747,7 @@ mod tests {
     /// Items the grammar does not know. The second has the error in its body.
     const UNKNOWN: [&str; 2] = [
         "pub macro Unknown($item:item) { /* built in */ }\n",
-        "pub fn last(list: &mut Vec<u8>) -> &mut u8 {\n    'found: {\n        \
-         break 'found &mut list[0];\n    }\n}\n",
+        "pub fn last() {\n    let = ;\n}\n",
     ];
 
     #[test]

@@ -2,11 +2,11 @@
 //! inside the request, joining a running comparison when the key matches.
 
 use super::RiftMcp;
-use crate::stored_answers::Store;
+use crate::stored_answers::{Comparison, Store};
 use notify::Watcher as _;
 use rift_error::{RiftError, errors};
 use rift_protocol::change::{ChangeResult, ChangeSelection};
-use rift_server::{CommitComparison, CommitPage, CommitPair, ComparedCheckout};
+use rift_server::{CommitPage, CommitPair, ComparedCheckout};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, watch};
@@ -14,8 +14,54 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const IDLE: Duration = Duration::from_secs(300);
-type Answer = Result<Arc<(CommitComparison, crate::memory::Reservation)>, RiftError>;
+type Answer = Result<Arc<(Comparison, crate::memory::Reservation)>, RiftError>;
 type Key = Arc<[u8]>;
+
+tokio::task_local! {
+    pub(super) static CLIENT: Client;
+}
+
+#[derive(Clone)]
+pub(super) enum Client {
+    Direct(rmcp::service::Peer<rmcp::RoleServer>),
+    Proxy(std::path::PathBuf, String),
+}
+
+impl Client {
+    pub(super) fn of(
+        server: &RiftMcp,
+        context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Self {
+        match context
+            .meta
+            .get(crate::proxy::COMPARISON_CLIENT)
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(name) => {
+                let root = server
+                    .validation
+                    .workspace
+                    .get()
+                    .and_then(|workspace| workspace.repository.as_ref())
+                    .map_or(server.root.as_path(), |repo| repo.common_directory());
+                Self::Proxy(
+                    root.join(rift_core::constants::RIFT_STATE_DIRECTORY),
+                    name.to_owned(),
+                )
+            }
+            None => Self::Direct(context.peer.clone()),
+        }
+    }
+
+    async fn disconnected(&self) {
+        while match self {
+            Self::Direct(peer) => !peer.is_transport_closed(),
+            Self::Proxy(directory, name) => crate::proxy::client_connected(directory, name),
+        } {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
 
 struct Job {
     key: Key,
@@ -83,7 +129,44 @@ impl RiftMcp {
         awaited: &mut Option<rift_server::AwaitedCommit>,
         asked: SystemTime,
     ) -> Result<Option<ChangeResult>, RiftError> {
-        let mut page = CommitPage::change(&selection)?;
+        let page = CommitPage::change(&selection)?;
+        let Some((pair, mut page)) = self
+            .commit_page((root, asked), selection, current, awaited, page)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let children = if page.submodules.iter().any(|links| !links.is_empty()) {
+            let recorded = std::mem::take(&mut page.submodules);
+            let check = self.workspace_check();
+            let selected = Arc::clone(&pair);
+            self.lanes
+                .read
+                .run_while_awaited("comparison submodules", move |token| {
+                    check()?;
+                    let children = selected.submodules(recorded, &|| token.is_cancelled())?;
+                    check()?;
+                    Ok(children)
+                })
+                .await?
+        } else {
+            Vec::new()
+        };
+        if !pair.current() || crate::blocking::request_cancelled() {
+            return errors::server::read_cancelled().fail();
+        }
+        Ok(Some(page.finish(children)))
+    }
+
+    pub(super) async fn commit_page<P: crate::stored_answers::Page>(
+        &self,
+        (root, asked): (std::path::PathBuf, SystemTime),
+        selection: ChangeSelection,
+        current: ComparedCheckout,
+        awaited: &mut Option<rift_server::AwaitedCommit>,
+        mut page: P,
+    ) -> Result<Option<(Arc<CommitPair>, P)>, RiftError> {
+        let check = self.workspace_check();
         let settings = self
             .validation
             .server_settings()
@@ -99,6 +182,8 @@ impl RiftMcp {
             .lanes
             .read
             .run_while_awaited("comparison lookup", move |token| {
+                check()?;
+                rift_server::comparison_settings(&root, &selection)?;
                 let pair = Arc::new(CommitPair::capture(&root, selection, current, asked)?);
                 if !pair.reusable {
                     return Ok(None);
@@ -108,6 +193,7 @@ impl RiftMcp {
                 let hit = store
                     .as_ref()
                     .is_some_and(|store| store.read(&pair.key, &mut page, &ended));
+                check()?;
                 if ended() || !pair.current() {
                     return errors::server::read_cancelled().fail();
                 }
@@ -126,24 +212,20 @@ impl RiftMcp {
                 ticket,
             ))
             .await?;
-            page.select(&answer.0);
-        }
-        let children = if page.submodules.iter().any(|links| !links.is_empty()) {
-            let recorded = std::mem::take(&mut page.submodules);
-            let selected = Arc::clone(&pair);
-            self.lanes
-                .read
-                .run_while_awaited("comparison submodules", move |token| {
-                    selected.submodules(recorded, &|| token.is_cancelled())
+            let token = crate::blocking::flow_token();
+            let _cancel = token.clone().drop_guard();
+            page = self
+                .lanes
+                .comparison_step(token, move |token| {
+                    page.select(&answer.0, &|| token.is_cancelled());
+                    Ok(page)
                 })
-                .await?
-        } else {
-            Vec::new()
-        };
+                .await?;
+        }
         if !pair.current() || crate::blocking::request_cancelled() {
             return errors::server::read_cancelled().fail();
         }
-        Ok(Some(page.finish(children)))
+        Ok(Some((pair, page)))
     }
 
     async fn build_comparison(
@@ -157,6 +239,7 @@ impl RiftMcp {
         let lanes = self.lanes.clone();
         let store_root = self.root.clone();
         let changed = Arc::clone(&self.validation.changed);
+        let check = self.workspace_check();
         self.comparison(Arc::clone(&selected.key), move |token| async move {
             // The server already watches its own checkout. Other selected
             // worktrees may have no server, so listen at their roots only.
@@ -171,16 +254,20 @@ impl RiftMcp {
                     None
                 };
                 let inputs = Arc::clone(&selected);
+                let reserve = lanes.memory.listing();
                 lanes
                     .comparison_step(token.clone(), move |stop| {
                         let _held = (guard, awaited);
                         let ended = || stop.is_cancelled();
-                        let answer = inputs.build(&ended)?;
+                        check()?;
+                        let (change, hits) = inputs.build_with_hits(&reserve, &ended)?;
+                        let answer = Comparison { change, hits };
+                        check()?;
                         if ended() || !inputs.current() {
                             return errors::server::read_cancelled().fail();
                         }
                         if let Some(ticket) = ticket
-                            && answer.complete
+                            && answer.change.complete
                             && let Some(store) = Store::open(&store_root, settings)
                             && !ended()
                         {
@@ -211,10 +298,10 @@ impl RiftMcp {
         start: impl FnOnce(CancellationToken) -> F + Send + 'static,
     ) -> Answer
     where
-        F: Future<Output = Result<CommitComparison, RiftError>> + Send + 'static,
+        F: Future<Output = Result<Comparison, RiftError>> + Send + 'static,
     {
         let registry = &self.lanes.comparisons;
-        let mut answer = loop {
+        let answer = loop {
             let available = registry.available.notified();
             {
                 let mut jobs = registry.lock();
@@ -293,22 +380,44 @@ impl RiftMcp {
                 () = crate::blocking::request_ended() => return errors::server::read_cancelled().fail(),
             }
         };
-        tokio::select! {
-            biased;
-            () = crate::blocking::request_ended() => {},
-            result = answer.wait_for(Option::is_some) => return result.ok()
-                .and_then(|value| value.clone())
-                .unwrap_or_else(|| errors::server::read_cancelled().fail()),
-        }
-        // An explicit cancellation stops the last waiter's work. A reply
-        // deadline drops this future without cancelling the comparison.
-        let jobs = registry.lock();
-        if let Some(job) = jobs.iter().find(|job| {
-            job.answer.receiver_count() == 1 && answer.same_channel(&job.answer.subscribe())
-        }) {
-            job.stop.cancel();
-        }
-        drop(answer);
-        errors::server::read_cancelled().fail()
+        Self::wait_for_comparison(Arc::clone(registry), answer).await
+    }
+
+    async fn wait_for_comparison(
+        registry: Arc<Comparisons>,
+        mut answer: watch::Receiver<Option<Answer>>,
+    ) -> Answer {
+        let client = CLIENT.try_with(Clone::clone).ok();
+        let ended = crate::blocking::flow_token();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        // rmcp cancels the request token on sending any reply. Once the
+        // reply deadline drops the receiver, only the connection owns this wait.
+        tokio::spawn(async move {
+            let finished = tokio::select! {
+                biased;
+                () = async {
+                    ended.cancelled().await;
+                    if send.is_closed() && let Some(client) = client {
+                        client.disconnected().await;
+                    }
+                } => None,
+                result = answer.wait_for(Option::is_some) => result.ok().and_then(|value| value.clone()),
+            };
+            if finished.is_none() {
+                let jobs = registry.lock();
+                if let Some(job) = jobs.iter().find(|job| {
+                    job.answer.receiver_count() == 1 && answer.same_channel(&job.answer.subscribe())
+                }) {
+                    job.stop.cancel();
+                }
+                drop(answer);
+            }
+            let _ = send.send(finished);
+        });
+        receive
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| errors::server::read_cancelled().fail())
     }
 }

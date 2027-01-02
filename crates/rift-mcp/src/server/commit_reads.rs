@@ -61,12 +61,15 @@ pub(super) struct CommitSnapshot {
     pub(super) source_key: SourceStateKey,
     pub(super) configuration: ConfigurationFileState,
     pub(super) documentation: rift_index::SnapshotDocumentation,
+    /// The queue that holds this result until a reader takes it.
+    pub(super) store: Weak<CommitSnapshots>,
     /// Only memory lookups can join an unfinished probe. A queued preparation
     /// can use its result once ready, but must never wait for a cancelled reader.
     pub(super) memory_probe: Option<tokio::sync::OnceCell<bool>>,
     pub(super) reads: OnceLock<Result<Arc<ReadService>, RiftError>>,
     pub(super) changed: tokio::sync::Notify,
     pub(super) files: Arc<AtomicUsize>,
+    pub(super) readers: Arc<AtomicUsize>,
     pub(super) build: Mutex<Option<CommitBuild>>,
     pub(super) started: std::sync::atomic::AtomicBool,
 }
@@ -78,6 +81,34 @@ impl CommitSnapshot {
             && self.source_key == wanted.source_key
             && self.configuration == wanted.configuration
             && self.documentation.serves(wanted.documentation)
+    }
+
+    fn limited(&self) -> bool {
+        self.reads.get().is_some_and(|result| {
+            result
+                .as_ref()
+                .is_ok_and(|reads| reads.workspace_index_handle().has_limited_lookups())
+        })
+    }
+
+    /// The first delivery releases the queue's copy. Readers that already
+    /// joined this preparation still own their handles to the same result.
+    fn delivered(&self) {
+        let Some(store) = self.store.upgrade() else {
+            return;
+        };
+        let mut state = store
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .ready
+            .as_ref()
+            .is_some_and(|(_, ready)| std::ptr::eq(ready.as_ref(), self))
+        {
+            state.ready = None;
+            store.changed.notify_one();
+        }
     }
 
     pub(super) fn progress(&self) -> String {
@@ -111,19 +142,36 @@ impl CommitSnapshot {
     }
 
     pub(super) async fn wait(&self, end: Instant) -> Result<Arc<ReadService>, ToolFailure> {
+        struct Reader<'a>(&'a AtomicUsize);
+        impl Drop for Reader<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+
+        self.readers.fetch_add(1, Ordering::AcqRel);
+        let _reader = Reader(&self.readers);
         let ready = async {
             loop {
                 let changed = self.changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 if let Some(reads) = self.reads.get() {
+                    if self.limited() {
+                        self.delivered();
+                    }
                     return reads
                         .clone()
                         .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read));
                 }
                 #[cfg(test)]
                 let _ = tests::WAITING.try_with(|waiting| waiting.notify_one());
-                changed.await;
+                tokio::select! {
+                    () = &mut changed => {},
+                    () = crate::blocking::request_ended() => {
+                        return errors::server::read_cancelled().error().mcp().tool_failure(wire::ErrorPhase::Read).fail();
+                    }
+                }
             }
         };
         Box::pin(tokio::time::timeout_at(end, ready))
@@ -154,11 +202,13 @@ impl Snapshots {
             .iter()
             .cloned()
             .chain(self.waiting.iter().cloned())
+            .chain(self.ready.iter().map(|(_, ready)| Arc::clone(ready)))
             .chain(
                 self.held
                     .iter()
                     .filter_map(Weak::upgrade)
-                    .filter(|held| wanted.memory_probe.is_some() || held.reads.get().is_some()),
+                    .filter(|held| wanted.memory_probe.is_some() || held.reads.get().is_some())
+                    .filter(|held| !held.limited()),
             )
             .find(|held| held.serves(wanted))
         {
@@ -252,7 +302,7 @@ impl CommitSnapshots {
                     resolved,
                     wanted.selection.clone(),
                     wanted.documentation,
-                    Arc::clone(&wanted.files),
+                    (Arc::clone(&wanted.files), Arc::clone(&wanted.readers)),
                     wanted.policy,
                     wanted.source_key.clone(),
                 )
@@ -266,7 +316,7 @@ impl CommitSnapshots {
 
     fn register(
         self: &Arc<Self>,
-        wanted: CommitSnapshot,
+        mut wanted: CommitSnapshot,
         stopping: CancellationToken,
         idle: Duration,
         build: impl FnOnce(&CommitSnapshot) -> Result<CommitBuild, ToolFailure>,
@@ -289,6 +339,7 @@ impl CommitSnapshots {
                 .tool_failure(wire::ErrorPhase::Read)
                 .fail();
         }
+        wanted.store = Arc::downgrade(self);
         let build = build(&wanted)?;
         *wanted
             .build
@@ -373,15 +424,19 @@ impl CommitSnapshots {
                         .error())
                 });
                 let success = result.is_ok();
-                let _ = snapshot.reads.set(result);
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Publish and retain under the same lock that delivery takes.
+                // A fast reader cannot release a result before it is retained.
+                let _ = snapshot.reads.set(result);
                 state.active = state.waiting.pop_front();
                 if success && !stopping.is_cancelled() {
                     state.ready = Some((Instant::now() + idle, Arc::clone(&snapshot)));
-                    state.held.push(Arc::downgrade(&snapshot));
+                    if !snapshot.limited() {
+                        state.held.push(Arc::downgrade(&snapshot));
+                    }
                 }
                 drop(state);
                 snapshot.changed.notify_waiters();
@@ -431,12 +486,14 @@ mod tests {
             },
             policy: 0,
             source_key: SourceStateKey::Commit,
-            configuration: ConfigurationFileState::MissingOrUnreadable,
+            configuration: ConfigurationFileState::Missing,
             documentation: rift_index::SnapshotDocumentation::LeftOut,
+            store: std::sync::Weak::new(),
             memory_probe: None,
             reads: OnceLock::new(),
             changed: tokio::sync::Notify::new(),
             files: Arc::default(),
+            readers: Arc::default(),
             build: Mutex::new(None),
             started: std::sync::atomic::AtomicBool::new(false),
         }
@@ -742,7 +799,7 @@ mod tests {
                     &resolved,
                     snapshot.selection.clone(),
                     snapshot.documentation,
-                    Arc::clone(&snapshot.files),
+                    (Arc::clone(&snapshot.files), Arc::clone(&snapshot.readers)),
                     snapshot.policy,
                     snapshot.source_key.clone(),
                 )?;
@@ -910,7 +967,7 @@ mod tests {
                 &resolved,
                 selection,
                 rift_index::SnapshotDocumentation::Collected,
-                Arc::default(),
+                (Arc::default(), Arc::default()),
                 server.validation.commit_policy.load(Ordering::SeqCst),
                 staged,
             )?;
@@ -1010,7 +1067,7 @@ mod tests {
                 &resolved,
                 wanted.selection.clone(),
                 wanted.documentation,
-                Arc::clone(&wanted.files),
+                (Arc::clone(&wanted.files), Arc::clone(&wanted.readers)),
                 wanted.policy,
                 wanted.source_key.clone(),
             )?;
@@ -1049,6 +1106,158 @@ mod tests {
             stop.cancel();
             task.ok_or("owned snapshot task")?.await?;
         }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_limited_commit_waits_for_its_readers() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("run.ts"),
+            "function leaf() {} export function run() { leaf(); }",
+        )?;
+        let partial =
+            rift_analysis::ResolutionBudget::new(1, || false).enter(|| reads(directory.path()))?;
+        assert!(partial.workspace_index_handle().has_limited_lookups());
+        let store = Arc::new(CommitSnapshots::default());
+        let stop = CancellationToken::new();
+        let idle = Duration::from_secs(60);
+        let built = Arc::clone(&partial);
+        let (release, held) = tokio::sync::oneshot::channel();
+        let (first, task) = store.register(wanted("HEAD"), stop.clone(), idle, |_| {
+            Ok(Box::pin(async move {
+                let _ = held.await;
+                Ok(built)
+            }))
+        })?;
+        let refusal = first
+            .wait(Instant::now())
+            .await
+            .expect_err("the reader times out");
+        assert!(refusal.to_string().contains("Asking again"));
+        drop(first);
+        release.send(()).map_err(|()| "release the build")?;
+        while active_revision(&store).is_some() {
+            tokio::task::yield_now().await;
+        }
+        let ask_again = || {
+            store.register(wanted("HEAD"), stop.clone(), idle, |_| {
+                panic!("the finished commit must be handed to the reader")
+            })
+        };
+        let (later, _) = ask_again()?;
+        let (joined, _) = ask_again()?;
+        assert!(Arc::ptr_eq(&later, &joined));
+        for reader in [&later, &joined] {
+            assert!(Arc::ptr_eq(&reader.wait(Instant::now()).await?, &partial));
+        }
+        assert!(store.state.lock().expect("state").ready.is_none());
+        let complete = reads(directory.path())?;
+        let built = Arc::clone(&complete);
+        let (next, another) = store.register(wanted("HEAD"), stop.clone(), idle, |_| {
+            Ok(Box::pin(async move { Ok(built) }))
+        })?;
+        assert!(Arc::ptr_eq(
+            &next.wait(Instant::now() + idle).await?,
+            &complete
+        ));
+        stop.cancel();
+        task.ok_or("first task")?.await?;
+        if let Some(task) = another {
+            task.await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_revision_returns_the_worker_between_files() -> TestResult {
+        borrowed_revision(true).await
+    }
+
+    #[tokio::test]
+    async fn a_revision_without_a_reader_stops_borrowing() -> TestResult {
+        borrowed_revision(false).await
+    }
+
+    async fn borrowed_revision(wait_for_file: bool) -> TestResult {
+        use futures_util::FutureExt as _;
+        use rift_protocol::configuration::{ByteSize, ServerConfiguration};
+
+        let (directory, mut server, resolved) = fixture("").await?;
+        let root = directory.path();
+        for n in 0..3 {
+            std::fs::write(root.join(format!("more{n}.ts")), "export const beacon = 1;")?;
+        }
+        rift_history::fixture::commit_all(root, "more files");
+        let commit = rift_history::Repository::open(root)?
+            .resolve("HEAD")?
+            .commit_id();
+        let mut settings = ServerConfiguration::default();
+        settings.limits.cpu = 1;
+        settings.limits.memory =
+            ByteSize::from_bytes(rift_search::sparql::COMPUTED_BYTES_MAX as u64);
+        server.lanes = crate::blocking::WorkerLanes::for_configuration(&settings, None)?;
+        let snapshot = wanted(&commit);
+        let mut job = server.build_source_state(
+            &resolved,
+            snapshot.selection.clone(),
+            rift_index::SnapshotDocumentation::Collected,
+            (Arc::clone(&snapshot.files), Arc::clone(&snapshot.readers)),
+            server.validation.commit_policy.load(Ordering::SeqCst),
+            SourceStateKey::Commit,
+        )?;
+        let files = Arc::clone(&snapshot.files);
+        let collection = server.lanes.collection.clone();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (offer, turns) = std::sync::mpsc::channel();
+        let (first, borrowed) = tokio::sync::oneshot::channel();
+        let build = tokio::spawn(async move {
+            collection
+                .run("file turns", move || {
+                    let _ = entered.send(());
+                    turns.recv().expect("offer first turn");
+                    rift_index::read_turn();
+                    let _ = first.send(files.load(Ordering::Acquire));
+                    turns.recv().expect("offer second turn");
+                    rift_index::read_turn();
+                    Ok(files.load(Ordering::Acquire))
+                })
+                .await
+        });
+        started.await?;
+        let mut reader = Some(Box::pin(
+            snapshot.wait(Instant::now() + Duration::from_secs(60)),
+        ));
+        assert!(
+            reader
+                .as_mut()
+                .expect("reader")
+                .as_mut()
+                .now_or_never()
+                .is_none()
+        );
+        assert!(job.as_mut().now_or_never().is_none());
+        if !wait_for_file {
+            drop(reader.take());
+        }
+        offer.send(())?;
+        let expected = usize::from(wait_for_file);
+        assert_eq!(borrowed.await?, expected, "files read on the first loan");
+        assert!(job.as_mut().now_or_never().is_none());
+        drop(reader);
+        let count = Arc::clone(&snapshot.files);
+        let mut current = Box::pin(
+            server
+                .lanes
+                .read
+                .run_while_awaited("current symbol", move |_| Ok(count.load(Ordering::Acquire))),
+        );
+        assert!(current.as_mut().now_or_never().is_none());
+        offer.send(())?;
+        assert_eq!(build.await??, expected);
+        assert_eq!(current.await?, expected);
+        job.await?;
+        assert!(snapshot.files.load(Ordering::Acquire) >= 3);
         Ok(())
     }
 }

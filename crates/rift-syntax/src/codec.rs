@@ -20,6 +20,8 @@ pub const SYNTAX_FACTS_BYTES_MAX: usize = 16 << 20;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CapturedFacts {
+    #[serde(default)]
+    places: crate::SyntaxPlaces,
     origin: SyntaxOrigin,
     language: Language,
     symbols: Vec<CapturedSymbol>,
@@ -66,24 +68,26 @@ impl CapturedSymbol {
             qualified_name: self.qualified_name,
             declaration_ordinal: self.declaration_ordinal,
             container: self.container,
-            kind: names.symbol_kind(&self.kind).ok_or_else(invalid)?,
-            syntax_element_kind: self
-                .syntax_element_kind
-                .map(|name| names.syntax_element_kind(&name).ok_or_else(invalid))
-                .transpose()?,
-            kinds: self.kinds,
-            visibility: self.visibility,
             range: self.range,
             item_range: self.item_range,
             name_range: self.name_range,
             body_range: self.body_range,
-            signatures: self.signatures,
-            documentation: self.documentation,
-            documentation_ranges: self.documentation_ranges,
-            module_path: self.module_path,
-            python_overload: self.python_overload,
-            rust_structural_impl: self.rust_structural_impl,
-            ecmascript_implicit_export: self.ecmascript_implicit_export,
+            attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+                kind: names.symbol_kind(&self.kind).ok_or_else(invalid)?,
+                syntax_element_kind: self
+                    .syntax_element_kind
+                    .map(|name| names.syntax_element_kind(&name).ok_or_else(invalid))
+                    .transpose()?,
+                kinds: self.kinds,
+                visibility: self.visibility,
+                signatures: self.signatures,
+                documentation: self.documentation,
+                documentation_ranges: self.documentation_ranges,
+                module_path: self.module_path,
+                python_overload: self.python_overload,
+                rust_structural_impl: self.rust_structural_impl,
+                ecmascript_implicit_export: self.ecmascript_implicit_export,
+            }),
         })
     }
 }
@@ -184,6 +188,7 @@ impl SyntaxFacts {
             source,
             limits,
             SyntaxFactsParts {
+                places: facts.places,
                 origin: facts.origin,
                 language: facts.language,
                 symbols,
@@ -226,7 +231,7 @@ mod tests {
                 limits,
             )
             .expect("document");
-        let bytes = document.facts().encode().expect("encoded");
+        let bytes = document.into_package_facts().encode().expect("encoded");
         let decode = |bytes: &[u8]| SyntaxFacts::decode(text, identity.clone(), limits, bytes);
         let changed = SyntaxLimits::new(limits.source_bytes_max(), limits.syntax_elements_max(), 1)
             .expect("bounded");
@@ -236,6 +241,15 @@ mod tests {
         let unscoped = serde_json::json!([value[0][0], value[1]]);
         assert!(decode(&serde_json::to_vec(&unscoped).expect("record")).is_err());
         assert!(SyntaxFacts::decode(text, identity.clone(), limits.for_index(), &bytes).is_err());
+        let mut bad_parent = value.clone();
+        bad_parent[1]["places"][1] = serde_json::json!(1);
+        assert!(decode(&serde_json::to_vec(&bad_parent).expect("record")).is_err());
+        let mut bad_item = value.clone();
+        let first_root =
+            1 + usize::try_from(bad_item[1]["places"][0].as_u64().expect("place count"))
+                .expect("count fits");
+        bad_item[1]["places"][first_root] = serde_json::json!(100_000);
+        assert!(decode(&serde_json::to_vec(&bad_item).expect("record")).is_err());
         value[1]["symbols"][0]["kind"] = serde_json::json!("unknown");
         assert!(decode(&serde_json::to_vec(&value).expect("record")).is_err());
         value[1]["symbols"][0]["kind"] = serde_json::json!("function");

@@ -41,11 +41,15 @@ impl<'source> Index<'source> {
                 continue;
             }
             work.charge();
+            let earlier = work.python_importing;
+            work.python_importing = reference.role == ReferenceRole::Read
+                && file.python_function_body(reference.target).is_none();
             let target = if reference.role == ReferenceRole::Type {
                 self.python_type(file, reference.target, work)
             } else {
                 self.edge_python_name(file, reference.target, work)
             };
+            work.python_importing = earlier;
             let target = target.or_else(|| {
                 (reference.role == ReferenceRole::Write)
                     .then(|| self.python_written_module_name(file, reference.target, work))
@@ -89,10 +93,20 @@ impl<'source> Index<'source> {
                 result.record(self.python_edge(file, range, EdgeKind::Contains, parent, target));
                 if symbol.kinds.contains(&SymbolKind::Callable)
                     && parent.symbol.kinds.contains(&SymbolKind::Constructible)
-                    && let Some(base) = self.python_declared_base_member(parent, &symbol.name, work)
-                    && base.symbol.kinds.contains(&SymbolKind::Callable)
                 {
-                    result.record(self.python_edge(file, range, EdgeKind::Overrides, target, base));
+                    match self.python_member_behind(parent, parent, &symbol.name, work) {
+                        Ok(Some(base)) if base.symbol.kinds.contains(&SymbolKind::Callable) => {
+                            result.record(self.python_edge(
+                                file,
+                                range,
+                                EdgeKind::Overrides,
+                                target,
+                                base,
+                            ));
+                        }
+                        Err(()) => result.record_kind(None, EdgeKind::Overrides),
+                        Ok(_) => {}
+                    }
                 }
             }
         }
@@ -119,7 +133,10 @@ impl<'source> Index<'source> {
             {
                 qualifiers.push((name, call));
             } else {
+                let earlier = work.python_importing;
+                work.python_importing = file.python_function_body(name).is_none();
                 self.python_name_read(file, name, work, result);
+                work.python_importing = earlier;
             }
         }
         qualifiers

@@ -223,16 +223,16 @@ fn member_function<'walk, 'tree>(
     }
     let value = kinds.expression_value(kinds.child(assignment, EcmaScriptGrammarField::Right)?);
     (kinds.function_values.contains(&value.kind_id())
-        || (prototype && value.kind_id() == kinds.identifier))
-        .then_some(MemberFunction {
-            visited,
-            assignment,
-            receiver,
-            name,
-            value,
-            prototype,
-            this_member: false,
-        })
+        || (prototype && !value.is_missing() && !value.has_error()))
+    .then_some(MemberFunction {
+        visited,
+        assignment,
+        receiver,
+        name,
+        value,
+        prototype,
+        this_member: false,
+    })
 }
 
 /// A prototype receiver initialized by an ordinary function earlier in the same statement list.
@@ -386,6 +386,28 @@ pub(super) fn written(root: Node<'_>, source: &str, facts: &StaticFacts) -> bool
         .any(|&target| errors || named(target))
 }
 
+fn member_owner(
+    rules: &EcmaScriptRules<'_>,
+    function: MemberFunction<'_, '_>,
+    bindings: &Bindings<'_>,
+    source: &str,
+    visits: &Visits<'_>,
+    symbols: &[SyntaxSymbol],
+) -> Option<(usize, bool)> {
+    if function.this_member {
+        this_owner(rules, function, &bindings.symbols)
+    } else {
+        bindings
+            .owner(function, source, rules, visits, symbols)
+            .map(|owner| {
+                (
+                    owner,
+                    !function.prototype && declares(&symbols[owner], &STATIC_OWNERS),
+                )
+            })
+    }
+}
+
 pub(super) fn record(
     rules: &EcmaScriptRules<'_>,
     source: &str,
@@ -416,19 +438,9 @@ pub(super) fn record(
     // declarations in a callable's source interval, at most once per admitted ancestor depth.
     for function in functions {
         let assignment = function.assignment;
-        let owner = if function.this_member {
-            this_owner(rules, function, &bindings.symbols)
-        } else {
-            bindings
-                .owner(function, source, rules, visits, symbols)
-                .map(|owner| {
-                    (
-                        owner,
-                        !function.prototype && declares(&symbols[owner], &STATIC_OWNERS),
-                    )
-                })
-        };
-        let Some((owner, static_member)) = owner else {
+        let Some((owner, static_member)) =
+            member_owner(rules, function, &bindings, source, visits, symbols)
+        else {
             continue;
         };
         if (function.this_member && !declares(&symbols[owner], &STATIC_OWNERS))
@@ -438,10 +450,22 @@ pub(super) fn record(
             continue;
         }
         let target = if function.prototype && function.value.kind_id() == rules.kinds.identifier {
-            let Some(target) = bindings.prototype_target(function, source, symbols) else {
-                continue;
-            };
-            Some(target)
+            let target = bindings.prototype_target(function, source, symbols);
+            if target.is_none() {
+                let Some(name) = source.get(function.value.byte_range()) else {
+                    continue;
+                };
+                let Some((binding, index)) = bindings.lexical_owner(function.visited, name) else {
+                    continue;
+                };
+                if bindings.replaced.contains(name)
+                    || binding.available_from > extract::byte_range(assignment)?.start
+                    || symbols[index].kinds.contains(&SymbolKind::Callable)
+                {
+                    continue;
+                }
+            }
+            target
         } else {
             None
         };
@@ -617,10 +641,14 @@ fn record_aliases(
             item_range: range,
             name_range: Some(alias),
             body_range: None,
-            signatures: Arc::default(),
-            documentation: Arc::default(),
-            documentation_ranges: Vec::new(),
-            ..target.clone()
+            declaration_ordinal: target.declaration_ordinal,
+            container: target.container.clone(),
+            attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+                signatures: Arc::default(),
+                documentation: Arc::default(),
+                documentation_ranges: Vec::new(),
+                ..(*target.attributes).clone()
+            }),
         });
         aliases.push(StaticMemberAlias {
             name: alias,
@@ -878,10 +906,6 @@ fn method(
         qualified_name,
         declaration_ordinal: 0,
         container: Some(container),
-        kind: declaration.kind,
-        syntax_element_kind: Some(EcmaScriptNodeKind::AssignmentExpression.as_str()),
-        kinds: declaration.kinds,
-        visibility: None,
         range: ByteRange {
             start,
             end: item_range.end,
@@ -889,13 +913,19 @@ fn method(
         item_range,
         name_range: Some(extract::byte_range(function.name)?),
         body_range: declaration.body_range,
-        signatures: Arc::from(signatures),
-        documentation: Arc::from(declaration.documentation),
-        documentation_ranges: declaration.documentation_ranges,
-        module_path: None,
-        python_overload: None,
-        rust_structural_impl: false,
-        ecmascript_implicit_export: false,
+        attributes: std::sync::Arc::new(crate::SyntaxAttributes {
+            kind: declaration.kind,
+            syntax_element_kind: Some(EcmaScriptNodeKind::AssignmentExpression.as_str()),
+            kinds: declaration.kinds,
+            visibility: None,
+            signatures: Arc::from(signatures),
+            documentation: Arc::from(declaration.documentation),
+            documentation_ranges: declaration.documentation_ranges,
+            module_path: None,
+            python_overload: None,
+            rust_structural_impl: false,
+            ecmascript_implicit_export: false,
+        }),
     })
 }
 

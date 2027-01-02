@@ -82,13 +82,16 @@ fn added_directory(event: &Event, recursive: &[Option<PathBuf>]) -> bool {
             .paths
             .iter()
             .any(|path| is_below_root(path, recursive)),
-        EventKind::Modify(ModifyKind::Name(RenameMode::To)) => event.paths.iter().any(|path| {
-            is_below_root(path, recursive)
-                && fs::symlink_metadata(path).map_or_else(
-                    |error| error.kind() != std::io::ErrorKind::NotFound,
-                    |metadata| metadata.is_dir(),
-                )
-        }),
+        // The parent also reports a permission change on a previously closed child.
+        EventKind::Modify(ModifyKind::Name(RenameMode::To) | ModifyKind::Metadata(_)) => {
+            event.paths.iter().any(|path| {
+                is_below_root(path, recursive)
+                    && fs::symlink_metadata(path).map_or_else(
+                        |error| error.kind() != std::io::ErrorKind::NotFound,
+                        |metadata| metadata.is_dir(),
+                    )
+            })
+        }
         _ => false,
     }
 }

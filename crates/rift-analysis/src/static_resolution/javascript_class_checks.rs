@@ -159,7 +159,7 @@ impl<'source> Index<'source> {
         if checks.is_empty() {
             return None;
         }
-        work.javascript_lookup(|work| {
+        work.javascript_lookup(file, range, |work| {
             let member = member.and_then(|member| member.split('.').next());
             let member = member.map(str::trim);
             let mut held = self.javascript_held_type(file, range, work);
@@ -200,7 +200,7 @@ impl<'source> Index<'source> {
         class: Target<'source>,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        work.javascript_lookup(|work| {
+        work.javascript_chain(file, range, |work, range, next| {
             if file.members.contains_key(&range) {
                 let held = self.javascript_held_class(file, range, Some(class), None, work)?;
                 return is_same_type(held, class).then_some(class);
@@ -209,7 +209,8 @@ impl<'source> Index<'source> {
             let (start, role) = (range.start, ReferenceRole::Read);
             let binding = js_binding(file, &self.javascript, name, start, role, work)?;
             let value = Self::javascript_copied_value(file, binding)?;
-            self.javascript_checked_value(file, value, class, work)
+            *next = Some(value);
+            None
         })
     }
 
@@ -547,7 +548,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Held<'source>> {
-        work.javascript_lookup(|work| {
+        work.javascript_chain(file, range, |work, range, next| {
             let chain = file.javascript_member_chain(range, work)?;
             if file.javascript_holds_value(chain.root) {
                 return None;
@@ -581,7 +582,8 @@ impl<'source> Index<'source> {
             class.map(Held::one).or_else(|| {
                 // `const bus = this.bus` has the type written for the member.
                 let value = Self::javascript_copied_value(file, binding)?;
-                self.javascript_held_type(file, value, work)
+                *next = Some(value);
+                None
             })
         })
     }

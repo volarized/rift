@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use futures_util::FutureExt as _;
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind};
 use rift_core::ProjectPath;
@@ -634,12 +633,10 @@ async fn a_switch_that_changes_an_ignore_file_moves_the_files_its_rules_name() -
     Ok(())
 }
 
-/// A branch switch lands inside a running capture, after the capture's paths were named and
-/// before it reads them, so the candidate holds one file of the new branch beside another
-/// of the old one. It publishes, the comparison of the commits names the file it missed,
-/// and the index then equals one built from nothing.
+/// A branch switch inside a named capture mixes two branches. The retry must
+/// read both files before publishing, leaving no file for Git comparison to repair.
 #[tokio::test]
-async fn a_switch_inside_a_capture_is_completed_by_the_commit_comparison() -> TestResult {
+async fn a_switch_inside_a_capture_is_completed_before_publication() -> TestResult {
     let directory = pinned_workspace()?;
     let root = fs::canonicalize(directory.path())?;
     init(&root);
@@ -663,35 +660,45 @@ async fn a_switch_inside_a_capture_is_completed_by_the_commit_comparison() -> Te
     prepare_initial_workspace(&context).await?;
     let validation = &context.validation;
 
-    let named = validation.observe_paths([ProjectPath::new("read.rs")?])?;
+    let epoch = validation.observe_paths([ProjectPath::new("read.rs")?])?;
     let request = validation.take_pending();
     let observing = Arc::clone(validation);
     let roots = Arc::new(WatchRoots::resolve(&root)?);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::clone(&attempts);
+    let initial = current(&context).await.reads.workspace_index_handle();
     let capture = move |root: &Path, limits: WorkspaceIndexLimits, request: &RebuildRequest| {
-        git(root, &["switch", "-q", "feature"]);
-        report_control_file(&roots, &observing, &root.join(".git/HEAD"));
+        let previous = request.previous.as_ref().expect("published checkout");
+        assert!(std::ptr::eq(
+            previous.reads.workspace_index(),
+            initial.as_ref()
+        ));
+        if recorded.fetch_add(1, Ordering::SeqCst) == 0 {
+            assert!(!request.work.covers_whole_workspace());
+            git(root, &["switch", "-q", "feature"]);
+            report_control_file(&roots, &observing, &root.join(".git/HEAD"));
+        } else {
+            assert!(request.work.covers_whole_workspace());
+        }
         build_workspace_candidate(root, limits, request)
     };
     assert_eq!(
         rebuild_workspace(&context, request, capture).await?,
         RebuildOutcome::Published
     );
-    let mixed = current(&context).await;
-    assert_eq!(mixed.epoch, named);
-    let index = mixed.reads.workspace_index();
-    assert_eq!(index.symbols("read_on_feature")?.len(), 1);
-    assert_eq!(index.symbols("missed_on_main")?.len(), 1);
-
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let published = current(&context).await;
+    assert_eq!(published.epoch, epoch);
+    let index = published.reads.workspace_index();
+    for name in ["read", "missed"] {
+        assert_eq!(index.symbols(&format!("{name}_on_feature"))?.len(), 1);
+        assert!(index.symbols(&format!("{name}_on_main"))?.is_empty());
+    }
     compare_commits(&context).await?;
-    let request = validation.take_pending();
-    assert_eq!(
-        request.work.paths().cloned().collect::<BTreeSet<_>>(),
-        paths(&["missed.rs"])?
-    );
-    assert_eq!(
-        rebuild_workspace(&context, request, workspace_capture()).await?,
-        RebuildOutcome::Published
-    );
+    let pending = validation.take_pending();
+    assert_eq!(pending.epoch, epoch);
+    assert!(!pending.work.covers_whole_workspace());
+    assert_eq!(pending.work.paths().count(), 0);
     let completed = with_read_context(&root, current(&context).await)?;
     assert_eq!(
         published_facts(&completed)?,
@@ -847,11 +854,18 @@ async fn the_supervisor_prepares_head_for_the_next_comparison() -> TestResult {
     let turn = gate.turn(&root, gate.priority(&root), &validation.cancellation);
     let turn = turn.await.ok_or("the gate grants a turn")?;
     git(&root, &["commit", "-q", "--allow-empty", "-m", "second"]);
+    // A queued preparation has claimed the commit but has no worker or
+    // comparison lock yet. Asking to compare would give it priority.
+    let second = head(&root)?;
+    let (second, claimed) = validation
+        .watched_preparation
+        .get_or_init(|| (second, tokio::sync::Notify::new()));
     report_control_file(&roots, &validation, &branch);
-    until("the second commit is under preparation", async || {
-        reads.comparing().now_or_never().is_none()
-    })
-    .await?;
+    tokio::time::timeout(STEP_MAX, claimed.notified())
+        .await
+        .map_err(|_| "the second commit is under preparation")?;
+    assert!(reads.owes_commit(second));
+    assert!(reads.begin_preparation(second).is_none());
     git(&root, &["commit", "-q", "--allow-empty", "-m", "third"]);
     let third = head(&root)?;
     report_control_file(&roots, &validation, &branch);

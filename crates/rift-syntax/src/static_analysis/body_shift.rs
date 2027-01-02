@@ -474,6 +474,8 @@ impl StaticFacts {
             jvm_methods: _,
             javascript_module_syntax,
             commonjs_writes,
+            unbound_imports,
+            object_writes,
             skippable,
             javascript_module_statement,
             typescript_module_imports,
@@ -503,6 +505,7 @@ impl StaticFacts {
             call_object_selectors,
             function_values,
             javascript_wrapped_arrow_bodies,
+            javascript_default_properties,
             function_scopes,
             static_blocks,
             heritage_edges,
@@ -525,6 +528,7 @@ impl StaticFacts {
             spread_values,
             constructed_members,
             valueless_fields,
+            unread_places,
             unsupported_bindings,
             conditional_items,
             // Only Rust and Python fill the rest.
@@ -562,6 +566,7 @@ impl StaticFacts {
             python_operations: _,
             closure_calls: _,
             rust_branch_values: _,
+            rust_lists: _,
             rust_operators: _,
             rust_pattern_bindings: _,
         } = &self.0;
@@ -578,6 +583,14 @@ impl StaticFacts {
                 && *commonjs_expression_export == now.commonjs_expression_export
                 && edit.rows(commonjs_writes, &now.commonjs_writes, |edit, old, new| {
                     edit.same(old.0, new.0) && old.1 == new.1
+                })
+                && edit.rows(object_writes, &now.object_writes, |edit, old, new| {
+                    edit.same(old.0, new.0)
+                        && edit.same(old.1, new.1)
+                        && edit.same_optional(old.2, new.2)
+                })
+                && edit.rows(unbound_imports, &now.unbound_imports, |edit, old, new| {
+                    edit.same(old.0, new.0) && edit.same_optional(old.1, new.1) && old.2 == new.2
                 })
                 && edit.all_placed(skippable, &now.skippable)
                 && edit.all_kept(typescript_module_imports, &now.typescript_module_imports)
@@ -710,6 +723,10 @@ impl StaticFacts {
                     javascript_wrapped_arrow_bodies,
                     &now.javascript_wrapped_arrow_bodies,
                 )
+                && edit.all_kept(
+                    javascript_default_properties,
+                    &now.javascript_default_properties,
+                )
                 && edit.rows_beside(
                     (function_scopes, &now.function_scopes),
                     |locals, row| locals.holds(*row),
@@ -786,6 +803,7 @@ impl StaticFacts {
                 && edit.pairs_kept_beside(spread_values, &now.spread_values)
                 && edit.pairs_kept(constructed_members, &now.constructed_members)
                 && edit.all_kept(valueless_fields, &now.valueless_fields)
+                && edit.all_placed(unread_places, &now.unread_places)
                 && edit.all_placed(unsupported_bindings, &now.unsupported_bindings)
                 && conditional_items.is_empty()
                 && now.conditional_items.is_empty()

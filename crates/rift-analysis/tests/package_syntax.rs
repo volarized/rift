@@ -242,6 +242,7 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
         syntax.identity().limits,
         SyntaxFactsParts {
             origin: facts.origin(),
+            places: facts.places().clone(),
             language: facts.language().clone(),
             symbols,
             left_out_symbols: facts.left_out_symbols().to_vec(),
@@ -398,6 +399,14 @@ fn every_package_provider_keeps_canonical_facts_and_reports_actual_calls() {
         assert_eq!(canonical(&restored_reused), canonical(&fresh), "{path}");
         assert_eq!(restored_reused.syntax_work().provider_calls, 0, "{path}");
         assert_eq!(restored_reused.syntax_work().reused_files, 2, "{path}");
+        let places = |package: &rift_analysis::PackageAnalysis| {
+            package
+                .declaration_places()
+                .map(|(_, rows)| rows)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(places(&reused), places(&fresh), "{path}");
+        assert_eq!(places(&restored_reused), places(&fresh), "{path}");
         assert!(Arc::ptr_eq(
             reused.files()[0].file().syntax_facts(),
             retained[1].facts()
@@ -1048,4 +1057,28 @@ fn a_member_name_no_record_retains_is_left_out_of_the_package() {
             checked_restored(syntax, &text);
         }
     }
+}
+
+#[test]
+fn anonymous_default_signatures_publish_one_public_function() {
+    let package = analyze(
+        "1.0.0",
+        ShippedLanguage::TypeScript,
+        &[(
+            "index.d.ts",
+            "export default function (a: string): void; export default function (): { a: string };",
+        )],
+        SyntaxLimits::default(),
+        |_| None,
+    )
+    .expect("declaration package");
+    let functions = package
+        .publication()
+        .declarations
+        .iter()
+        .filter(|row| row.symbol.as_str() == "rift://symbol/typescript/beacon#default")
+        .collect::<Vec<_>>();
+    assert_eq!(functions.len(), 1);
+    assert!(functions[0].public);
+    assert_eq!(functions[0].signature_indices.len(), 2);
 }

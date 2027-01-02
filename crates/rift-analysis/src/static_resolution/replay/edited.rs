@@ -313,8 +313,17 @@ impl Source {
             && held.unit() == placement.unit()
             && held.identity_path() == placement.identity_path()
             && held.module() == placement.module()
-            && held.module_path() == placement.module_path();
-        if !is_placed_alike || !self.same_chain_modules(file) {
+            && held.module_path() == placement.module_path()
+            && held.rust_inherited_macros() == placement.rust_inherited_macros()
+            && held.rust_package() == placement.rust_package();
+        if !is_placed_alike
+            || !self.same_chain_modules(file)
+            || !self
+                .predicates
+                .iter()
+                .map(AsRef::as_ref)
+                .eq(file.condition_texts())
+        {
             return None;
         }
         let (facts, old) = self.facts.upgrade().zip(self.content.upgrade())?;
@@ -380,6 +389,8 @@ impl Source {
             && held.identity_path() == placement.identity_path()
             && held.module() == placement.module()
             && held.module_path() == placement.module_path()
+            && held.rust_inherited_macros() == placement.rust_inherited_macros()
+            && held.rust_package() == placement.rust_package()
             && held.logical_identity(".") == placement.logical_identity(".");
         if is_dependency || !is_placed_alike || !self.same_conditions(file) {
             return None;
@@ -455,8 +466,8 @@ fn admissions_in(
 /// Whether the configuration admits each conditional item outside the edit as before. An
 /// item inside it came or went, or is touched.
 fn conditions_follow(
-    before: &[(ByteRange, crate::analyzer::module::RustAdmission)],
-    now: &[(ByteRange, crate::analyzer::module::RustAdmission)],
+    before: &[(ByteRange, super::super::ItemCondition)],
+    now: &[(ByteRange, super::super::ItemCondition)],
     shift: EditShift,
 ) -> bool {
     let (gone, came) = (shift.old_inside(), shift.new_inside());

@@ -1,9 +1,11 @@
 //! Immutable file generations shared by the checkouts of a Git repository.
 
+mod baseline;
 mod pinned;
 mod read;
 mod schema;
 mod stage;
+mod templates;
 mod write;
 
 use std::collections::BTreeMap;
@@ -24,6 +26,42 @@ pub(crate) use schema::{
     compact, compact_checkouts, initialize, prune_checkouts, release_unreferenced, retire,
 };
 pub(crate) use stage::{BusyWait, StagedGeneration};
+pub(crate) use templates::CommitTemplates;
+pub(crate) use write::CommitWindow;
+
+/// Drive the same write on a caller that owns its thread. These futures
+/// only suspend at explicit turn boundaries, never on an external event.
+pub fn complete<T>(write: impl Future<Output = T>) -> T {
+    let mut write = std::pin::pin!(write);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(result) = write.as_mut().poll(&mut cx) {
+            return result;
+        }
+    }
+}
+
+/// One turn borrows the checkout until its pending save finishes. The
+/// worker can move the future between threads when the caller can do so.
+pub(crate) trait PendingSave {
+    fn apply(&mut self) -> impl Future<Output = Result<bool, RiftError>> + '_;
+}
+
+/// A standalone history import has no checkout to write.
+impl<F: FnMut() -> Result<bool, RiftError>> PendingSave for F {
+    fn apply(&mut self) -> impl Future<Output = Result<bool, RiftError>> + '_ {
+        std::future::ready(self())
+    }
+}
+
+/// Give one pending save its own turn, then resume the background work.
+pub(crate) async fn next_turn(save: &mut impl PendingSave) -> Result<(), RiftError> {
+    tokio::task::yield_now().await;
+    if save.apply().await? {
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
 
 /// The longest wait on another process that seeds commits or writes between two
 /// transactions of a staged generation.
@@ -103,6 +141,34 @@ pub trait WorkCapacity: std::fmt::Debug + Send + Sync {
     fn lend_projection(&self, _bytes: usize) -> Option<(&rayon::ThreadPool, Box<dyn Send>)> {
         None
     }
+
+    /// Run the next poll on the shared workers. The following poll resumes the writer.
+    fn start_compute(&self) {}
+}
+
+/// Borrow the batch's inputs on the shared CPU pool. Standalone callers drive
+/// the same operation on their own thread. No lock guard crosses either yield.
+pub(crate) async fn compute<T>(
+    capacity: Option<&Arc<dyn WorkCapacity>>,
+    work: impl FnOnce() -> Result<T, RiftError>,
+) -> Result<T, RiftError> {
+    on_workers(capacity).await;
+    let answer = work();
+    resume_writer(capacity).await;
+    answer
+}
+
+pub(crate) async fn on_workers(capacity: Option<&Arc<dyn WorkCapacity>>) {
+    if let Some(capacity) = capacity {
+        capacity.start_compute();
+        tokio::task::yield_now().await;
+    }
+}
+
+pub(crate) async fn resume_writer(capacity: Option<&Arc<dyn WorkCapacity>>) {
+    if capacity.is_some() {
+        tokio::task::yield_now().await;
+    }
 }
 
 /// Edits queued behind a staged checkout write.
@@ -110,14 +176,24 @@ pub trait PublicationEdits: std::fmt::Debug + Sync {
     /// Wake searches after all rows of one edit have committed.
     fn visible(&self) {}
 
-    /// Returns the newest publication and all paths changed since the write started.
+    /// Takes the paths changed since the last replacement on this checkout commit.
     fn pending(
         &self,
         revision: &crate::WorkspaceRevision,
+        commit: Option<&str>,
     ) -> Option<(
         Arc<crate::WorkspaceIndex>,
         std::collections::BTreeSet<ProjectPath>,
     )>;
+}
+
+/// Which `HEAD` belongs to the files being published.
+#[derive(Debug)]
+pub enum CheckoutHead {
+    /// Resolve `HEAD` when the writer opens the repository.
+    Current,
+    /// The commit at capture, including a checkout with no commit yet.
+    Captured(Option<String>),
 }
 
 /// What a publication derives its lexical projections with.
@@ -211,6 +287,8 @@ pub struct GenerationFile<'a> {
     pub source_key: FileKey,
     /// Executable state at capture.
     pub executable: bool,
+    /// Whether this file is an Angular template in the tree that holds it.
+    pub angular: bool,
     /// Lexical facts under this view's policy.
     pub lexical: Option<LexicalRows<'a>>,
     /// File classification and framework inputs for these lexical facts.
@@ -227,6 +305,7 @@ impl<'a> GenerationFile<'a> {
             source,
             source_key,
             executable,
+            angular: false,
             lexical: None,
             lexical_context: None,
             semantic: None,
@@ -243,6 +322,8 @@ pub struct HistoryGap {
     pub source: String,
     /// The key the commit recorded for `source`.
     pub source_key: FileKey,
+    /// Whether this version is an Angular template.
+    pub angular: bool,
     /// Executable state in the commit.
     pub executable: bool,
 }
@@ -256,6 +337,8 @@ pub struct UnfilledVersion {
     pub path: String,
     /// The key the commit recorded for the version's text.
     pub source: FileKey,
+    /// Whether this version is an Angular template.
+    pub angular: bool,
     /// Byte length of the version's text.
     pub bytes: usize,
 }
@@ -522,7 +605,7 @@ pub struct RepositoryView {
     /// Counts each path a publication writes rows for under one step, when set.
     files: Option<(Arc<crate::FileProgress>, crate::WriteStep)>,
     /// Given back before a wait for the database's write turn, when set.
-    capacity: Option<Arc<dyn WorkCapacity>>,
+    pub(crate) capacity: Option<Arc<dyn WorkCapacity>>,
     common: Arc<Path>,
     scope: Arc<[u8]>,
     selection: Arc<str>,
@@ -626,14 +709,23 @@ impl RepositoryView {
 
     /// Serializes default-branch window selection and retention across this scope's worktrees.
     /// The file is retained after unlocking so every process contends for the same inode.
+    #[cfg(test)]
     pub(crate) fn claim_commit_seed(
         &self,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<std::fs::File, RiftError> {
+        complete(self.claim_seed(cancelled, &mut || Ok(false)))
+    }
+
+    pub(crate) async fn claim_seed(
+        &self,
+        cancelled: impl Fn() -> bool,
+        between: &mut impl PendingSave,
+    ) -> Result<std::fs::File, RiftError> {
         use std::fs::{File, TryLockError};
         use std::time::Instant;
 
-        let scope = self.seed_scope(&BusyWait::new(cancelled))?;
+        let scope = self.seed_scope(&BusyWait::new(&cancelled))?;
         let path = self
             .store
             .path
@@ -663,6 +755,8 @@ impl RepositoryView {
                         )));
                     }
                     std::thread::sleep(POLL.min(remaining));
+                    // A different checkout holding this lock can need our only worker.
+                    next_turn(between).await?;
                 }
             }
         }
@@ -765,7 +859,7 @@ impl RepositoryView {
     /// Returns a database error if the commit cannot be read.
     pub fn commit(&self, oid: &str) -> Result<Option<GenerationHead>, RiftError> {
         self.read("read commit generation", |connection| {
-            self.committed(connection, oid)
+            Ok(self.committed(connection, oid)?.map(|(head, _)| head))
         })
     }
 
@@ -806,13 +900,17 @@ impl RepositoryView {
         .optional()
     }
 
-    fn committed(&self, db: &Connection, oid: &str) -> rusqlite::Result<Option<GenerationHead>> {
+    fn committed(
+        &self,
+        db: &Connection,
+        oid: &str,
+    ) -> rusqlite::Result<Option<(GenerationHead, Option<i64>)>> {
         db.query_row(
-            "SELECT g.id,g.revision,g.git_commit FROM repo_commits c
+            "SELECT g.id,g.revision,g.git_commit,g.parent FROM repo_commits c
             JOIN repo_generations g ON g.id=c.generation
             WHERE c.scope=?1 AND c.selection=?2 AND c.oid=?3",
             params![self.scope.as_ref(), self.selection, oid],
-            head,
+            |row| Ok((head(row)?, row.get(3)?)),
         )
         .optional()
     }

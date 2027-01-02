@@ -603,8 +603,8 @@ fn javascript_shorthand_members_call_only_names_bound_to_functions() {
 
 #[test]
 fn commonjs_literal_members_need_a_pair_and_closed_require_uses() {
-    let library = "module.exports = { run: function () {}, go() {} };\n";
-    let closed = "const lib = require('./lib.cjs');\nfunction use() { lib.run(); }\n";
+    let library = "module.exports = { run: function () {}, arrow: () => {}, go() {} };\n";
+    let closed = "const lib = require('./lib.cjs');\nfunction use() { lib.run(); lib.arrow(); }\n";
     let method = "const lib = require('./lib.cjs');\nfunction use() { lib.go(); }\n";
     let open =
         "const lib = require('./lib.cjs');\nfunction use() { lib.run(); }\nconst load = require;\n";
@@ -629,10 +629,39 @@ fn commonjs_literal_members_need_a_pair_and_closed_require_uses() {
         reads("closed.cjs", closed, "lib.run"),
         ["rift://symbol/javascript/lib#default/run"]
     );
+    assert_eq!(
+        reads("closed.cjs", closed, "lib.arrow"),
+        ["rift://symbol/javascript/lib#default/arrow"]
+    );
     // A method definition is not a settled pair a new literal member can name.
     assert_eq!(reads("method.cjs", method, "lib.go"), Vec::<String>::new());
     // Another use of `require` can acquire and change the same module value.
     assert_eq!(reads("open.cjs", open, "lib.run"), Vec::<String>::new());
+}
+
+#[test]
+fn commonjs_calls_to_another_literal_member_can_replace_the_selected_property() {
+    let source = "const lib = require('./lib.cjs');\nfunction use() { lib.run(); lib.arrow(); }\n";
+    for (body, stable) in [("return 1;", true), ("this.arrow = () => {};", false)] {
+        let library = format!(
+            "module.exports = {{ run: function () {{ {body} }}, arrow: () => {{}}, go() {{}} }};"
+        );
+        let result = resolution(
+            "javascript",
+            &[("main.cjs", source), ("lib.cjs", &library)],
+            &[],
+        );
+        let found = written(&result, "main.cjs", source);
+        for property in ["lib.run", "lib.arrow"] {
+            assert_eq!(
+                found
+                    .iter()
+                    .any(|(name, role, _)| *name == property && *role == ReferenceRole::Read),
+                stable,
+                "{library}: {found:?}"
+            );
+        }
+    }
 }
 
 #[test]

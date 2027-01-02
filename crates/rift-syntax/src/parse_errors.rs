@@ -66,8 +66,23 @@ fn checked_declarations(
     })?;
     // Validation reads the tree extraction read: a recovered ECMAScript document.
     let tree = if is_ecmascript(language) {
-        crate::ecmascript::recovery::parse(&mut parser, source.text, limits, None)
-            .map(|(tree, _)| tree)
+        crate::ecmascript::recovery::parse(&mut parser, source.text, limits, None).map(
+            |(tree, _)| {
+                if tree.root_node().has_error()
+                    && crate::ecmascript::syntax_cache_path_mode(language, source.path) != 0
+                {
+                    crate::ecmascript::recovery::anonymous_defaults(
+                        &mut parser,
+                        tree.root_node(),
+                        source.text,
+                        limits,
+                    )
+                    .unwrap_or(tree)
+                } else {
+                    tree
+                }
+            },
+        )
     } else if ShippedLanguage::Rust.language() == *language {
         crate::rust::parse_tree(&mut parser, source.text, limits, None)
     } else {
@@ -151,8 +166,7 @@ fn declarations_with_errors(
         &declarations,
         HeaderRules {
             whole_item,
-            root_items: *language == ShippedLanguage::Python.language(),
-            rust_root: *language == ShippedLanguage::Rust.language(),
+            language: ShippedLanguage::of(language),
             terminator: header_terminator,
             recovered: recovered_header,
             parameters: is_ecmascript(language)
@@ -183,10 +197,8 @@ fn declarations_with_errors(
 struct HeaderRules {
     /// Whether errors anywhere in the declaration's subtree invalidate the item.
     whole_item: bool,
-    /// A recovered file root can still hold independently readable declarations.
-    root_items: bool,
-    /// Rust may retain file items below an ERROR root.
-    rust_root: bool,
+    /// The grammar determines which recovered roots and headers still name an item.
+    language: Option<ShippedLanguage>,
     /// Token that ends a header before an optional body.
     terminator: Option<u16>,
     /// Header field whose own errors leave the name and the other header parts intact.
@@ -209,7 +221,9 @@ fn invalid_ranges(
     rules: HeaderRules,
 ) -> Result<BTreeSet<ByteRange>, RiftError> {
     // Python can hold a declaration below another one than the source has it in.
-    let unread = if rules.root_items {
+    let root_items = rules.language == Some(ShippedLanguage::Python);
+    let rust_root = rules.language == Some(ShippedLanguage::Rust);
+    let unread = if root_items {
         unread_text(root, source.text)
     } else {
         UnreadText::default()
@@ -234,11 +248,32 @@ fn invalid_ranges(
                 .fail();
         }
         let range = extract::byte_range(syntax_element)?;
-        let recovered_root = rules.rust_root && syntax_element == root && root.is_error();
+        let recovered_root = rust_root && syntax_element == root && root.is_error();
+        let anonymous = rust_root
+            && ((syntax_element.kind_id() == RustGrammarSyntaxKind::ModItem.id()
+                && syntax_element
+                    .child_by_field_name("name")
+                    .is_none_or(|name| name.is_missing() || name.has_error()))
+                || (syntax_element.child(0).is_some_and(|open| {
+                    open.kind() == "{" || open.kind_id() == RustGrammarSyntaxKind::Block.id()
+                }) && std::iter::successors(syntax_element.prev_named_sibling(), |node| {
+                    node.prev_named_sibling()
+                })
+                .find(|node| !node.is_extra() || node.is_error())
+                .is_some_and(|previous| {
+                    let mut cursor = previous.walk();
+                    previous.is_error()
+                        && previous
+                            .children(&mut cursor)
+                            .filter(|child| !child.is_extra())
+                            .last()
+                            .is_some_and(|token| crate::RustKeyword::Mod.matches(token.kind()))
+                })));
         let in_error = in_error
+            || anonymous
             || (syntax_element.is_error()
                 && !recovered_root
-                && (syntax_element != root || !rules.root_items))
+                && (syntax_element != root || !root_items))
             || syntax_element.is_missing();
         if declarations.contains(&range)
             && (in_error
@@ -248,6 +283,9 @@ fn invalid_ranges(
                     } else {
                         header_has_error(syntax_element, body_field, rules)
                             && !opaque_macro_body(syntax_element)
+                            && !(rules.language == Some(ShippedLanguage::Cpp)
+                                && crate::native::recovered_attribute(syntax_element, source.text)
+                                    .is_some())
                     }))
         {
             invalid.insert(range);
@@ -437,6 +475,40 @@ fn opaque_macro_body(element: Node<'_>) -> bool {
         .filter(|child| !RustGrammarSyntaxKind::Semicolon.matches(child.kind()))
         .last()
         .is_some_and(|last| last.kind() == close && !last.is_missing())
+}
+
+/// Only complete file items before the first loose token have a known parent.
+pub(crate) fn rust_prefix(root: Node<'_>) -> usize {
+    use RustGrammarSyntaxKind as K;
+    let mut cursor = root.walk();
+    root.children(&mut cursor)
+        .take_while(|child| {
+            !child.has_error()
+                && (child.is_extra()
+                    || matches!(
+                        K::from_id(child.kind_id()),
+                        Some(
+                            K::FunctionItem
+                                | K::ModItem
+                                | K::StructItem
+                                | K::EnumItem
+                                | K::UnionItem
+                                | K::TraitItem
+                                | K::ImplItem
+                                | K::TypeItem
+                                | K::StaticItem
+                                | K::ConstItem
+                                | K::MacroDefinition
+                                | K::ForeignModItem
+                                | K::ExternCrateDeclaration
+                                | K::UseDeclaration
+                                | K::AttributeItem
+                                | K::InnerAttributeItem
+                        )
+                    ))
+        })
+        .last()
+        .map_or(root.start_byte(), |child| child.end_byte())
 }
 
 #[cfg(test)]

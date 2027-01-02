@@ -10,13 +10,20 @@ mod workspace_client;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use global_api::{FixtureOptions, GlobalFixture, SymbolFixture};
 use rift_history::fixture::{commit_all_at, git, init};
-use rift_protocol::error::ErrorCode;
+use rift_protocol::error::{ErrorCode, RetryDirective};
 use rift_protocol::identity::{SourceAddress, SymbolAddress};
 use rift_protocol::revision::Revision;
-use rmcp::{RoleClient, model::ReadResourceRequestParams, service::RunningService};
+use rmcp::{
+    RoleClient, RoleServer, ServiceExt as _,
+    model::{CallToolRequestParams, CallToolResponse, CallToolResult, ReadResourceRequestParams},
+    service::{RequestContext, RunningService},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use workspace_client::{
@@ -413,13 +420,43 @@ impl Example {
     }
 }
 
+/// Maximum calls for one question, including the first.
+const TEMPORARY_ATTEMPTS: usize = 5;
+/// The pause before the capture asks such a question again.
+const TEMPORARY_DELAY: Duration = Duration::from_millis(500);
+
+/// Asks again while the server answers that it is temporarily unavailable, as that answer tells
+/// an agent to do. Every other refusal is the answer at once, and the temporary one is the
+/// answer after the last attempt.
+async fn call_when_available(
+    client: &RunningService<RoleClient, ()>,
+    tool: &'static str,
+    arguments: &Value,
+) -> TestResult<CallToolResult> {
+    let request = tool_request(tool, arguments);
+    for _attempt in 1..TEMPORARY_ATTEMPTS {
+        let response = client.call_tool(request.clone()).await?;
+        if response.is_error != Some(true) {
+            return Ok(response);
+        }
+        let failure = workspace_client::tool_failure(&response)?;
+        if failure.code != ErrorCode::TemporarilyUnavailable
+            || failure.retry != RetryDirective::SameRequest
+        {
+            return Ok(response);
+        }
+        tokio::time::sleep(TEMPORARY_DELAY).await;
+    }
+    Ok(client.call_tool(request).await?)
+}
+
 /// Captures the text and structured answer. Check before removing client metadata.
 async fn capture_tool(
     client: &RunningService<RoleClient, ()>,
     tool: &'static str,
     arguments: Value,
 ) -> TestResult<Value> {
-    let response = client.call_tool(tool_request(tool, &arguments)).await?;
+    let response = call_when_available(client, tool, &arguments).await?;
     let text = response
         .content
         .first()
@@ -908,9 +945,7 @@ async fn check_addresses(
                 if let Some(context) = context {
                     arguments["context"] = context.clone();
                 }
-                let response = client
-                    .call_tool(tool_request("symbols", &arguments))
-                    .await?;
+                let response = call_when_available(client, "symbols", &arguments).await?;
                 let text = response
                     .content
                     .first()
@@ -1684,14 +1719,20 @@ fn check_map_example(map: &Value) -> TestResult {
         languages,
         [
             json!(["markdown", 1, 1]),
-            json!(["rust", 4, 10]),
+            json!(["rust", 4, 11]),
             json!(["toml", 2, 11])
         ],
         "{map}"
     );
-    let referenced: Vec<_> = answer["hubs"]
-        .as_array()
-        .ok_or("map hubs")?
+    let hubs = answer["hubs"].as_array().ok_or("map hubs")?;
+    // The crate root is a module alongside the config and error modules.
+    assert!(
+        hubs.iter().any(|hub| {
+            hub["symbol"] == "rift://symbol/rust/example_project" && hub["kind"] == "module"
+        }),
+        "{map}"
+    );
+    let referenced: Vec<_> = hubs
         .iter()
         .take(3)
         .map(|hub| json!([hub["symbol"], hub["references"]]))
@@ -1707,7 +1748,7 @@ fn check_map_example(map: &Value) -> TestResult {
     );
     let text = map["text"].as_str().ok_or("map text")?;
     for section in [
-        "\trust: 4 files | 10 symbols\n",
+        "\trust: 4 files | 11 symbols\n",
         "directories:\n\tsrc | 4 files\n",
         "entry points:\n\trift://symbol/rust/example_project#main\n",
         "documentation:\n\tREADME.md\n",
@@ -1740,11 +1781,13 @@ fn check_fixed_answers(capture: &Value) -> TestResult {
             "Document configuration loading\n"
         ]
     );
+    // The library root is also a candidate. Its shorter address wins
+    // the tie with data_dir after the close match for beacon.
     assert_eq!(
         queries["missing-symbol"]["json"]["symbols"][0]["closest"],
         json!([
             "rift://symbol/rust/docs_example#beacon",
-            "rift://symbol/rust/docs_example#data_dir"
+            "rift://symbol/rust/docs_example"
         ])
     );
     let [all, first, next] = ["full", "first", "next"].map(|page| {
@@ -2039,6 +2082,86 @@ fn docs_checker_reports_the_symbols_refusal() {
         failure.contains(address) && failure.contains(refusal),
         "{failure}"
     );
+}
+
+/// A server that refuses its first `refused` calls with `code` and answers every later one.
+#[derive(Clone)]
+struct RefusingServer {
+    code: ErrorCode,
+    retry: RetryDirective,
+    refused: usize,
+    calls: Arc<AtomicUsize>,
+}
+
+impl rmcp::ServerHandler for RefusingServer {
+    fn call_tool(
+        &self,
+        _request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<CallToolResponse, rmcp::ErrorData>> {
+        let answer = if self.calls.fetch_add(1, Ordering::SeqCst) < self.refused {
+            json!({
+                "content": [{"type": "text", "text": "error - refused\ncannot complete edges now"}],
+                "isError": true,
+                "_meta": {"rift/error": {
+                    "code": self.code,
+                    "retry": self.retry,
+                }},
+            })
+        } else {
+            json!({
+                "content": [{"type": "text", "text": "edges:"}],
+                "structuredContent": {"symbols": []},
+            })
+        };
+        let answer: CallToolResult = serde_json::from_value(answer).expect("tool answer");
+        std::future::ready(Ok(answer.into()))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn docs_capture_asks_again_only_after_a_temporary_refusal() -> TestResult {
+    use ErrorCode::{InternalError, StorageFailure, TemporarilyUnavailable};
+    use RetryDirective::{OperatorAction, SameRequest};
+    for (code, retry, refused, asked, error) in [
+        (TemporarilyUnavailable, SameRequest, 2, 3, None),
+        (
+            TemporarilyUnavailable,
+            OperatorAction,
+            1,
+            1,
+            Some(TemporarilyUnavailable),
+        ),
+        (
+            TemporarilyUnavailable,
+            SameRequest,
+            usize::MAX,
+            5,
+            Some(TemporarilyUnavailable),
+        ),
+        (StorageFailure, SameRequest, 1, 1, Some(StorageFailure)),
+        (InternalError, SameRequest, 1, 1, Some(InternalError)),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler = RefusingServer {
+            code,
+            retry,
+            refused,
+            calls: Arc::clone(&calls),
+        };
+        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let service = handler.serve(server_transport).await.expect("server");
+            service.waiting().await.expect("server must stop cleanly");
+        });
+        let client = ().serve(client_transport).await?;
+        let example = capture_tool(&client, "edges", json!({})).await?;
+        assert_eq!(example["_error"], json!(error), "{code:?}: {example}");
+        assert_eq!(calls.load(Ordering::SeqCst), asked, "{code:?}");
+        client.cancel().await?;
+        server.await?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -2705,3 +2828,9 @@ fn docs_capture_without_rust_src_reports_the_install_command() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(test)]
+use rift_server::serve_python_engine;
+#[cfg(test)]
+#[path = "../../rift-server/tests/internal_python_engine.rs"]
+mod internal_python_engine;

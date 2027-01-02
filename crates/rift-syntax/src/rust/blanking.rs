@@ -17,7 +17,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use super::{RustGrammarSyntaxKind as K, RustKeyword};
+use super::RustKeyword;
 
 /// The source with each keyword the grammar lacks blanked: the const-trait forms and
 /// `safe` before `fn` or `static`. Borrowed when none occurs.
@@ -64,56 +64,6 @@ fn blank_keyword(
             Cow::Owned(target)
         }
     }
-}
-
-/// The pinned grammar parses the empty supertrait list in `trait T: where ...`
-/// as a bounds error. Blank its checked colon and preserve authored byte offsets.
-pub(super) fn blank_empty_trait_bounds(
-    text: &str,
-    root: tree_sitter::Node<'_>,
-    limits: crate::SyntaxLimits,
-) -> Option<String> {
-    if !root.has_error() || !text.contains(RustKeyword::Where.as_str()) {
-        return None;
-    }
-    let mut pending = vec![root];
-    let mut budget = 0;
-    let mut result = None;
-    while let Some(node) = pending.pop() {
-        budget = limits.advance(budget, 1, limits.syntax_elements_max())?;
-        if node.is_error()
-            && node
-                .parent()
-                .is_some_and(|parent| parent.kind_id() == K::TraitItem.id())
-            && let Some(colon) = empty_supertrait_colon(node, text)
-        {
-            result
-                .get_or_insert_with(|| text.to_owned())
-                .replace_range(colon, " ");
-        }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            budget = limits.advance(budget, 1, limits.syntax_elements_max())?;
-            if child.has_error() {
-                pending.push(child);
-            }
-        }
-    }
-    result
-}
-
-fn empty_supertrait_colon(node: tree_sitter::Node<'_>, text: &str) -> Option<Range<usize>> {
-    let bounds = node
-        .child(0)
-        .filter(|child| child.kind_id() == K::TraitBounds.id())?;
-    let colon = bounds
-        .child(0)
-        .filter(|child| child.kind_id() == K::Colon.id())?;
-    let keyword = bounds.child(1).filter(tree_sitter::Node::is_error)?;
-    (colon.start_byte() == node.start_byte()
-        && text.get(colon.byte_range()) == Some(K::Colon.as_str())
-        && text.get(keyword.byte_range()) == Some(RustKeyword::Where.as_str()))
-    .then_some(colon.byte_range())
 }
 
 /// The bytes to blank for the `const` spelled at `start`; `None` when it is

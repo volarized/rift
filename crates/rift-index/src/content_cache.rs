@@ -49,7 +49,7 @@ struct ContentCacheState {
 const CACHE_PRUNE_INTERVAL: usize = 1_024;
 
 /// Estimated space for a declaration in the graph and its read tables.
-const DECLARATION_BYTES: u64 = 3 << 10;
+pub(crate) const DECLARATION_BYTES: u64 = 3 << 10;
 
 /// What the build manifest at one path requests, for the text it was read from.
 #[derive(Debug)]
@@ -67,6 +67,52 @@ struct BuildPathRequests {
     insertions_since_prune: usize,
 }
 
+type Turn = Arc<dyn Fn() + Send + Sync>;
+
+thread_local! {
+    static READ_TURN: std::cell::RefCell<Option<Turn>> = const { std::cell::RefCell::new(None) };
+}
+
+struct RestoreTurn(Option<Turn>);
+
+impl Drop for RestoreTurn {
+    fn drop(&mut self) {
+        READ_TURN.replace(self.0.take());
+    }
+}
+
+/// Let the calling worker answer one queued read between build batches.
+/// A read itself runs without this callback, including on unwind.
+pub fn with_read_turns<T>(turn: Option<Turn>, work: impl FnOnce() -> T) -> T {
+    let _restore = RestoreTurn(READ_TURN.replace(turn));
+    work()
+}
+
+/// Capture the build's callback once, before Rayon divides the files.
+/// A worker that takes a branch can offer a turn between files too.
+pub(crate) fn file_turn() -> impl Fn() + Sync {
+    let turn = READ_TURN.with_borrow(Clone::clone);
+    move || {
+        if let Some(run) = &turn {
+            run();
+        }
+    }
+}
+
+/// Offer a turn between phases, once the previous phase has released its locks.
+pub fn read_turn() {
+    file_turn()();
+}
+
+/// The server's CPU workers and the queue for building a published index's tables.
+pub trait WorkspaceWorkers: std::fmt::Debug + Send + Sync {
+    /// Workers shared by the index and its readers.
+    fn pool(&self) -> &rayon::ThreadPool;
+
+    /// Starts a whole preparation when a worker is free.
+    fn submit(&self, build: Box<dyn FnOnce() + Send>);
+}
+
 /// Source content and syntax facts shared by workspace builds and byte reads.
 ///
 /// Syntax entries hold weak references and release files with their workspace snapshots.
@@ -76,7 +122,7 @@ struct BuildPathRequests {
 pub struct WorkspaceContentCache {
     pub(crate) path_rules: Arc<crate::WorkspacePathRules>,
     state: Arc<RwLock<ContentCacheState>>,
-    workers: Option<Arc<rayon::ThreadPool>>,
+    workers: Option<Arc<dyn WorkspaceWorkers>>,
     pub(crate) memory_limit: Option<u64>,
     pub(crate) syntax_memory: crate::syntax_memory::SyntaxMemory,
     pressure: Arc<std::sync::atomic::AtomicUsize>,
@@ -86,6 +132,8 @@ pub struct WorkspaceContentCache {
     /// Edited files that were parsed with a tree at hand.
     #[cfg(test)]
     pub(crate) edits_through_a_tree: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(crate) html_parses: Arc<AtomicU64>,
     build_path_requests: Arc<Mutex<BuildPathRequests>>,
     entry_count: Arc<AtomicU64>,
     _entry_count_reading: Option<Arc<rift_tracing::ObservationGuard>>,
@@ -124,6 +172,8 @@ impl Default for WorkspaceContentCache {
             held_size: HeldSizeReading::default(),
             #[cfg(test)]
             edits_through_a_tree: Arc::default(),
+            #[cfg(test)]
+            html_parses: Arc::default(),
             build_path_requests: Arc::default(),
             entry_count,
             _entry_count_reading: entry_count_reading,
@@ -144,6 +194,15 @@ struct AttachedRepository {
 }
 
 impl WorkspaceContentCache {
+    /// A separate history cache with the same parser ceiling as the served tree.
+    #[must_use]
+    pub fn for_history(limits: crate::WorkspaceIndexLimits) -> Self {
+        Self {
+            syntax_memory: crate::syntax_memory::SyntaxMemory::local(limits.server_memory),
+            ..Self::default()
+        }
+    }
+
     /// Path matchers shared with the workspace configuration that owns this cache.
     #[must_use]
     pub fn path_rules(&self) -> &crate::WorkspacePathRules {
@@ -161,7 +220,7 @@ impl WorkspaceContentCache {
     #[must_use]
     pub fn with_workers(
         mut self,
-        workers: Arc<rayon::ThreadPool>,
+        workers: Arc<dyn WorkspaceWorkers>,
         memory_limit: u64,
         pressure: Arc<std::sync::atomic::AtomicUsize>,
         reserve: impl Fn(u64) -> Option<Box<dyn Send>> + Send + Sync + 'static,
@@ -198,10 +257,16 @@ impl WorkspaceContentCache {
         if self.under_pressure() { 1 } else { usual }
     }
 
+    /// The workers that prepare tables after publication, absent for standalone indexes.
+    #[must_use]
+    pub fn workers(&self) -> Option<&dyn WorkspaceWorkers> {
+        self.workers.as_deref()
+    }
+
     /// Runs on the attached server pool, or on the caller for standalone indexes.
     pub fn on_workers<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
         match &self.workers {
-            Some(pool) => pool.install(work),
+            Some(workers) => workers.pool().install(work),
             None => work(),
         }
     }
@@ -571,26 +636,6 @@ impl WorkspaceContentCache {
         {
             repository.remember(identity, context, provider, facts, entries_max, reused);
         }
-    }
-
-    /// A single file may use up to an eighth of the budget for declarations.
-    /// Apply this to the complete file, including facts from an earlier build.
-    pub(crate) fn check_declarations(
-        &self,
-        path: &ProjectPath,
-        count: usize,
-    ) -> Result<(), RiftError> {
-        let declarations = u64::try_from(count).unwrap_or(u64::MAX);
-        let limit = self
-            .memory_limit
-            .unwrap_or(rift_protocol::configuration::SERVER_MEMORY_DEFAULT);
-        if declarations.saturating_mul(DECLARATION_BYTES) > limit / 8 {
-            return errors::index::workspace_syntax()
-                .path(path)
-                .cause(errors::core::server_memory_limit().error())
-                .fail();
-        }
-        Ok(())
     }
 
     /// Evict optional walks before assembling a large graph across all files.

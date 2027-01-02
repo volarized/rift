@@ -16,6 +16,10 @@ const UNIT: &str = r"pub mod api {
 ";
 
 fn analyze(source: &str) -> PackagePublication {
+    analysis(source).into_parts().0
+}
+
+fn analysis(source: &str) -> crate::PackageAnalysis {
     let mut package = fixture::identity();
     package.name = "neutral-expansion".to_owned();
     let owner = package.namespace().expect("package owner");
@@ -40,10 +44,27 @@ fn analyze(source: &str) -> PackagePublication {
     .expect("manifest")
     .with_library(&owner, metadata[0], sources[0])
     .expect("Cargo library");
-    PackageAnalyzer::analyze(input, 1)
-        .expect("publication")
-        .into_parts()
-        .0
+    PackageAnalyzer::analyze(input, 1).expect("publication")
+}
+
+#[test]
+fn placement_gives_the_library_and_macro_argument_distinct_holders() {
+    let result = analysis(&format!("// Header\n{UNIT}"));
+    let (file, places) = result.declaration_places().next().expect("library");
+    for name in ["neutral_expansion", "Produced", "make"] {
+        let slot = file
+            .declaration_symbols()
+            .position(|symbol| symbol.name == name)
+            .expect("placed declaration");
+        assert!(
+            places.contains(&rift_syntax::SyntaxPlace {
+                holder: rift_syntax::SyntaxHolder::Declaration(slot),
+                index: 0,
+                parent: None
+            }),
+            "{name}"
+        );
+    }
 }
 
 fn produced() -> String {

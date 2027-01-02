@@ -198,11 +198,14 @@ impl RiftMcp {
             return Ok(Vec::new());
         }
         let selection = self.source_selection();
+        let names = crate::context::QueryRevisions::current();
+        let check = self.workspace_check();
         let cache = self.lanes.content_cache();
         self.lanes
             .read
             .run_while_awaited("local source text", move |ended| {
-                let mut files = selection.files()?;
+                check()?;
+                let mut files = selection.files(names.0)?;
                 let mut outcomes = Vec::with_capacity(addresses.len());
                 for (position, address) in addresses {
                     if ended.is_cancelled() {
@@ -213,6 +216,7 @@ impl RiftMcp {
                     });
                     outcomes.push((position, SourceOutcome::of(address, text, lines)));
                 }
+                check()?;
                 Ok(outcomes)
             })
             .await
@@ -274,6 +278,7 @@ impl RiftMcp {
             root: self.root.clone(),
             source_root: self.source_root.clone(),
             limits: self.limits,
+            memory: self.lanes.memory.limit(),
         }
     }
 
@@ -299,16 +304,19 @@ impl RiftMcp {
         let selected = connection_source(address).map_err(|error| refused(error.to_string()))?;
         let request = ReadSourceParams::bytes(selected);
         let deadline = self.request_deadline().await;
-        let resolved = self
-            .published_for_revisions(
-                wire::ErrorPhase::Read,
-                deadline,
-                crate::server::StoreRead::Code,
-            )
-            .await
-            .map_err(ErrorData::from)?;
+        let read = crate::server::StoreRead::Code;
+        let resolved = if address.namespace() == SourceNamespace::Local
+            && address.selector("revision").is_some()
+        {
+            self.revision_workspace(deadline, read).await
+        } else {
+            self.published_for_revisions(wire::ErrorPhase::Read, deadline, read)
+                .await
+        }
+        .map_err(ErrorData::from)?;
         let result = if address.namespace() == SourceNamespace::Local {
             let selection = self.source_selection();
+            let check = self.workspace_check();
             let cache = self.lanes.content_cache();
             let reads = std::sync::Arc::clone(&resolved.published.reads);
             #[cfg(test)]
@@ -316,14 +324,17 @@ impl RiftMcp {
             self.lanes
                 .read
                 .run_while_awaited("local source bytes", move |ended| {
+                    check()?;
                     let policy = selection.policy_of(&request.uri)?;
-                    reads.read_source_until(&request, &policy, &cache, &|| {
+                    let answer = reads.read_source_until(&request, &policy, &cache, &|| {
                         #[cfg(test)]
                         if let Some(observe) = &observe {
                             observe(ended);
                         }
                         ended.is_cancelled()
-                    })
+                    })?;
+                    check()?;
+                    Ok(answer)
                 })
                 .await
                 .map_err(|error| refused(error.to_string()))?
@@ -361,31 +372,52 @@ struct SourceSelection {
     root: std::path::PathBuf,
     source_root: std::path::PathBuf,
     limits: rift_index::WorkspaceIndexLimits,
+    memory: u64,
 }
 
 impl SourceSelection {
+    fn configuration(&self) -> ConfigurationState {
+        ConfigurationState {
+            startup_memory: Some(self.memory),
+            ..ConfigurationState::accept(&self.root)
+        }
+    }
+
     /// The policy of the current configuration, which reads the files selected in it.
-    fn policy(&self) -> Result<rift_index::WorkspaceSourcePolicy, RiftError> {
-        let configuration = ConfigurationState::accept(&self.root);
-        let _ = configuration
+    fn policy<'a>(
+        &self,
+        configuration: &'a ConfigurationState,
+    ) -> Result<
+        (
+            rift_index::WorkspaceSourcePolicy,
+            &'a rift_protocol::configuration::WorkspaceConfiguration,
+        ),
+        RiftError,
+    > {
+        let settings = configuration
             .accepted
             .as_ref()
             .map_err(|error| error.as_ref().clone())?;
         let limits = configuration.index_limits(self.limits)?;
-        rift_index::WorkspaceSourcePolicy::for_sources(
+        let policy = rift_index::WorkspaceSourcePolicy::for_sources(
             &self.root,
             limits,
             &configuration.source_visibility(),
             &configuration.text_inclusion(),
-        )
+        )?;
+        Ok((policy, settings))
     }
 
     /// A reader of local files under the current configuration; `None` when the served root is
     /// no longer the accepted one.
-    fn files(&self) -> Result<Option<rift_server::SourceFiles>, RiftError> {
-        let policy = self.policy()?;
+    fn files(
+        &self,
+        names: rift_history::RevisionNames,
+    ) -> Result<Option<rift_server::SourceFiles>, RiftError> {
+        let configuration = self.configuration();
+        let (policy, settings) = self.policy(&configuration)?;
         let accepted = policy.source_root() == self.source_root;
-        Ok(accepted.then(|| rift_server::SourceFiles::new(policy)))
+        Ok(accepted.then(|| rift_server::SourceFiles::new(policy).with_context(names, settings)))
     }
 
     /// The policy of the current configuration that reads the file of `address` alone.
@@ -393,7 +425,7 @@ impl SourceSelection {
         &self,
         address: &SourceAddress,
     ) -> Result<rift_index::WorkspaceSourcePolicy, RiftError> {
-        let mut policy = self.policy()?;
+        let (mut policy, _) = self.policy(&self.configuration())?;
         let SourceTarget::Path(path) = address.target() else {
             return Err(unavailable(address));
         };

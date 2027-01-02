@@ -1011,7 +1011,7 @@ fn test_a_joined_symbol_keeps_the_module_signature_when_no_stub_form_renders_one
     );
 }
 
-/// Each declaration file joins its explicitly selected package export observation.
+/// Matching declaration files share the holder while implementations remain distinct.
 #[test]
 fn test_a_declaration_file_joins_its_esm_and_commonjs_builds() {
     let publication = conditional_analysis(vec![
@@ -1057,7 +1057,8 @@ fn test_a_declaration_file_joins_its_esm_and_commonjs_builds() {
         ["function load(path, flag)"]
     );
     assert_eq!(esm_stub.symbol, esm.symbol);
-    assert_eq!(commonjs_stub.symbol, commonjs.symbol);
+    assert_eq!(commonjs_stub.symbol, esm_stub.symbol);
+    assert_ne!(commonjs.symbol, esm.symbol);
     assert_unique_identities(&publication);
 }
 
@@ -1424,5 +1425,66 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
         documented
             .iter()
             .any(|unit| unit.ends_with("docs/internal/notes.md"))
+    );
+}
+
+#[test]
+fn conditional_declaration_builds_keep_both_locations_of_the_holder() {
+    let analysis = super::fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        vec![
+            ("i.js", "export function open() {}"),
+            ("i.cjs", "function open() { extra(); } function extra() {} module.exports = { open, extra };"),
+            ("i.d.cts", "export interface Options { label: string }"),
+            ("i.d.ts", "export interface Options { label: string }"),
+        ],
+        None,
+        Some(("package.json",r#"{"name":"beacon","version":"1.0.0","exports":{".":{"types":"./i.d.cts","import":"./i.js","require":"./i.cjs"}}}"#)),
+    ).expect("dual build");
+    analysis
+        .publication()
+        .validate_facts()
+        .expect("valid build locations");
+    let holder = symbol_at(&analysis, "i.d.cts", "Options").expect("types condition");
+    let other = symbol_at(&analysis, "i.d.ts", "Options").expect("additional location");
+    assert_ne!(holder.unit, other.unit);
+    assert_eq!(holder.symbol, other.symbol);
+    assert_eq!(
+        holder.symbol.as_str(),
+        "rift://symbol/typescript/beacon#Options"
+    );
+    let extra = symbol_at(&analysis, "i.cjs", "extra").expect("unique implementation declaration");
+    assert_eq!(extra.symbol.path().specifier(), "beacon/i.cjs");
+    let secondary = symbol_at(&analysis, "i.cjs", "open").expect("secondary implementation");
+    assert_eq!(secondary.symbol.path().specifier(), "beacon/i.cjs");
+    assert!(
+        analysis
+            .publication()
+            .edges
+            .iter()
+            .any(|edge| edge.from == secondary.symbol
+                && edge.to == extra.symbol
+                && edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls))
+    );
+    let other_build = analysis
+        .files()
+        .iter()
+        .find(|file| file.file().path().as_str() == "i.cjs")
+        .expect("second build");
+    assert!(
+        other_build
+            .file()
+            .syntax()
+            .symbols()
+            .iter()
+            .any(|symbol| symbol.qualified_name == "open")
+    );
+    assert_eq!(
+        symbol_at(&analysis, "i.js", "open")
+            .expect("import holder")
+            .symbol
+            .path()
+            .specifier(),
+        "beacon"
     );
 }

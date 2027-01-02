@@ -22,6 +22,49 @@ pub(super) struct Instance<'source> {
     unresolved_constructor: bool,
 }
 
+// A type argument can itself be the result of a project-sized alias chain.
+impl Drop for Instance<'_> {
+    fn drop(&mut self) {
+        let mut pending = std::mem::take(&mut self.arguments);
+        while let Some((_, argument)) = pending.pop() {
+            if let Some(mut child) = argument.and_then(Arc::into_inner) {
+                pending.append(&mut child.arguments);
+            }
+        }
+    }
+}
+
+struct TypeRead<'index, 'source> {
+    file: &'index File<'source>,
+    annotation: ByteRange,
+    inherited: Arc<[Substitution<'source>]>,
+    bounds: bool,
+}
+
+impl TypeRead<'_, '_> {
+    /// An explicit argument inherits the substitutions of the use site.
+    fn written_argument(&self, position: usize) -> Option<Self> {
+        let annotation = *self.file.type_arguments(self.annotation)?.get(position)?;
+        Some(Self {
+            file: self.file,
+            annotation,
+            inherited: Arc::clone(&self.inherited),
+            bounds: self.bounds,
+        })
+    }
+}
+
+enum TypeStep<'index, 'source> {
+    Read(TypeRead<'index, 'source>),
+    End((usize, ByteRange)),
+    Parameters(
+        TypeRead<'index, 'source>,
+        Target<'source>,
+        Vec<Substitution<'source>>,
+        bool,
+    ),
+}
+
 impl<'source> Instance<'source> {
     fn new(class: Target<'source>, arguments: Vec<Substitution<'source>>) -> Self {
         let proven = arguments
@@ -129,65 +172,137 @@ impl<'source> Index<'source> {
         bounds: bool,
         work: &mut Work,
     ) -> Option<Instance<'source>> {
-        work.javascript_lookup(|work| {
-            let binding = js_binding(
+        work.javascript_lookup(file, annotation, |work| {
+            let mut active = std::collections::BTreeSet::new();
+            let mut scratch = crate::resolution_budget::Scratch::new();
+            scratch.at(std::mem::size_of_val(inherited), file, annotation)?;
+            let mut pending = vec![TypeStep::Read(TypeRead {
                 file,
-                &self.javascript,
-                file.text(annotation)?.trim(),
-                annotation.start,
-                ReferenceRole::Type,
-                work,
-            );
-            if let Some(binding) =
-                binding.filter(|binding| binding.kind == StaticBindingKind::Shadow)
-            {
-                if let Some((_, argument)) = inherited
-                    .iter()
-                    .find(|((path, name), _)| *path == file.document.path && *name == binding.name)
-                {
-                    return argument.as_deref().cloned();
-                }
-                if !bounds {
-                    return None;
-                }
-                let constraint = file.declared_types.get(&binding.name).copied().flatten()?;
-                return self.javascript_generic_type(file, constraint, inherited, true, work);
-            }
-            let named = self.javascript_target(file, annotation, ReferenceRole::Type, work)?;
-            let declared = self.files.of(named)?;
-            let parameters = declared.type_parameters(named.symbol.name_range?);
-            let mut arguments = Vec::new();
-            for (position, parameter) in parameters.unwrap_or_default().iter().enumerate() {
-                work.charge();
-                let supplied = file
-                    .type_arguments(annotation)
-                    .and_then(|arguments| arguments.get(position));
-                let argument = match supplied {
-                    Some(written) => {
-                        self.javascript_generic_type(file, *written, inherited, bounds, work)
+                annotation,
+                inherited: inherited.into(),
+                bounds,
+            })];
+            let mut answer = None;
+            while let Some(step) = pending.pop() {
+                scratch.ready()?;
+                match step {
+                    TypeStep::End(key) => {
+                        active.remove(&key);
                     }
-                    None => declared
-                        .type_arguments(*parameter)
-                        .and_then(<[_]>::first)
-                        .and_then(|default| {
-                            self.javascript_generic_type(
-                                declared, *default, &arguments, false, work,
-                            )
-                        }),
-                };
-                arguments.push(((declared.document.path, *parameter), argument.map(Arc::new)));
+                    TypeStep::Read(read) => {
+                        answer = None;
+                        let file = read.file;
+                        let at = read.annotation;
+                        let key = (file.document.path.as_str().as_ptr() as usize, at);
+                        scratch.at(5 * size_of::<TypeStep<'_, '_>>(), file, at)?;
+                        if !active.insert(key) {
+                            continue;
+                        }
+                        pending.push(TypeStep::End(key));
+                        answer = self.read_type_step(read, &mut pending, work);
+                    }
+                    TypeStep::Parameters(read, named, mut arguments, returning) => {
+                        let Some(declared) = self.files.of(named) else {
+                            answer = None;
+                            continue;
+                        };
+                        let Some(name) = named.symbol.name_range else {
+                            answer = None;
+                            continue;
+                        };
+                        let parameters = declared.type_parameters(name).unwrap_or_default();
+                        if returning {
+                            let parameter = parameters[arguments.len()];
+                            arguments.push((
+                                (declared.document.path, parameter),
+                                answer.take().map(Arc::new),
+                            ));
+                        }
+                        if let Some(parameter) = parameters.get(arguments.len()) {
+                            work.charge();
+                            scratch.at(
+                                size_of::<Instance<'_>>() + 2 * size_of::<Substitution<'_>>(),
+                                read.file,
+                                read.annotation,
+                            )?;
+                            let child =
+                                if let Some(argument) = read.written_argument(arguments.len()) {
+                                    Some(argument)
+                                } else if let Some(&annotation) =
+                                    declared.type_arguments(*parameter).and_then(<[_]>::first)
+                                {
+                                    scratch.at(
+                                        std::mem::size_of_val(arguments.as_slice()),
+                                        declared,
+                                        *parameter,
+                                    )?;
+                                    Some(TypeRead {
+                                        file: declared,
+                                        annotation,
+                                        inherited: arguments.as_slice().into(),
+                                        bounds: false,
+                                    })
+                                } else {
+                                    None
+                                };
+                            pending.push(TypeStep::Parameters(read, named, arguments, true));
+                            if let Some(next) = child {
+                                pending.push(TypeStep::Read(next));
+                            }
+                        } else if rift_syntax::EcmaScriptSymbolKind::TypeAlias
+                            .matches(named.symbol.kind)
+                            && let Some(annotation) =
+                                declared.declared_types.get(&name).copied().flatten()
+                        {
+                            pending.push(TypeStep::Read(TypeRead {
+                                file: declared,
+                                annotation,
+                                inherited: arguments.into(),
+                                bounds: false,
+                            }));
+                        } else {
+                            answer = Some(Instance::new(named, arguments));
+                        }
+                    }
+                }
             }
-            if rift_syntax::EcmaScriptSymbolKind::TypeAlias.matches(named.symbol.kind)
-                && let Some(written) = declared
-                    .declared_types
-                    .get(&named.symbol.name_range?)
-                    .copied()
-                    .flatten()
-            {
-                return self.javascript_generic_type(declared, written, &arguments, false, work);
-            }
-            Some(Instance::new(named, arguments))
+            answer
         })
+    }
+
+    fn read_type_step<'index>(
+        &'index self,
+        read: TypeRead<'index, 'source>,
+        pending: &mut Vec<TypeStep<'index, 'source>>,
+        work: &mut Work,
+    ) -> Option<Instance<'source>> {
+        let file = read.file;
+        let at = read.annotation;
+        let text = file.text(at)?;
+        let binding = js_binding(
+            file,
+            &self.javascript,
+            text.trim(),
+            at.start,
+            ReferenceRole::Type,
+            work,
+        );
+        if let Some(binding) = binding.filter(|b| b.kind == StaticBindingKind::Shadow) {
+            if let Some((_, argument)) = read
+                .inherited
+                .iter()
+                .find(|((path, name), _)| *path == file.document.path && *name == binding.name)
+            {
+                return argument.as_deref().cloned();
+            } else if read.bounds
+                && let Some(annotation) = file.declared_types.get(&binding.name).copied().flatten()
+            {
+                pending.push(TypeStep::Read(TypeRead { annotation, ..read }));
+            }
+        } else if let Some(named) = self.javascript_target(file, at, ReferenceRole::Type, work) {
+            pending.push(TypeStep::Parameters(read, named, Vec::new(), false));
+        }
+        None
     }
 
     pub(super) fn javascript_generic_field(
@@ -222,7 +337,8 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Option<Instance<'source>>> {
-        work.javascript_lookup(|work| {
+        let mut members = Vec::new();
+        let mut result = work.javascript_chain(file, range, |work, range, next| {
             if let Some(value) = file.javascript_values().get(&range)
                 && value.kind == StaticValueKind::Index
                 && let Some(element) = self.javascript_generic_element(file, value.value, work)
@@ -242,16 +358,16 @@ impl<'source> Index<'source> {
                         | StaticValueKind::Satisfies
                 )
             {
-                return self.javascript_generic_receiver(file, value.value, work);
+                *next = Some(value.value);
+                return None;
             }
             if file.callbacks.is_call(range) {
                 return self.javascript_generic_call(file, range, work);
             }
             if let Some(member) = file.members.get(&range).copied().flatten() {
-                let receiver = self.javascript_generic_receiver(file, member.receiver, work)?;
-                return Some(receiver.and_then(|receiver| {
-                    self.javascript_generic_field(&receiver, file.text(member.member?)?, work)
-                }));
+                members.push(member.member);
+                *next = Some(member.receiver);
+                return None;
             }
             let binding = js_binding(
                 file,
@@ -295,8 +411,15 @@ impl<'source> Index<'source> {
             if !file.takes_type_of(binding.name, value) {
                 return None;
             }
-            self.javascript_generic_receiver(file, value, work)
-        })
+            *next = Some(value);
+            None
+        })?;
+        for member in members.into_iter().rev() {
+            result = result.and_then(|receiver| {
+                self.javascript_generic_field(&receiver, file.text(member?)?, work)
+            });
+        }
+        Some(result)
     }
 
     #[allow(clippy::option_option)]
@@ -306,7 +429,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Option<Instance<'source>>> {
-        work.javascript_lookup(|work| {
+        work.javascript_lookup(file, range, |work| {
             let call = file.callbacks.calls.get(&range)?;
             let callee = self.javascript_call(file, call, work)?;
             let declared = self.files.of(callee)?;
@@ -385,12 +508,26 @@ impl<'source> Index<'source> {
         let declared = self.files.of(callee)?;
         let parameters = declared.type_parameters(callee.symbol.name_range?);
         let written = file.called_type_arguments(call.callee_range);
+        // Only a generic owner can supply substitutions. Resolving the receiver
+        // of a concrete method here would walk back through every preceding call,
+        // even when the lookup already knows the method and its result type.
+        let generic_owner = || {
+            callee
+                .symbol
+                .container
+                .as_deref()
+                .and_then(|owner| declared.qualified_target(owner))
+                .and_then(|owner| owner.symbol.name_range)
+                .is_none_or(|name| declared.type_parameters(name).is_some())
+        };
         let mut arguments = match call.callee {
-            StaticCallee::Member { receiver, .. } => self
+            StaticCallee::Member { receiver, .. } if generic_owner() => self
                 .javascript_generic_receiver(file, receiver, work)
                 .flatten()
                 .and_then(|receiver| self.javascript_generic_declaring(&receiver, callee, work))
-                .map_or_else(Vec::new, |receiver| receiver.arguments),
+                .map_or_else(Vec::new, |mut receiver| {
+                    std::mem::take(&mut receiver.arguments)
+                }),
             _ => Vec::new(),
         };
         for (parameter, argument) in parameters
@@ -468,6 +605,29 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Option<Target<'source>>> {
+        let mut range = range;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut scratch = crate::resolution_budget::Scratch::new();
+        while !file.callbacks.calls.contains_key(&range) {
+            scratch.at(3 * size_of::<ByteRange>(), file, range)?;
+            if !seen.insert(range) {
+                return None;
+            }
+            if let Some(binding) = js_binding(
+                file,
+                &self.javascript,
+                file.text(range)?,
+                range.start,
+                ReferenceRole::Read,
+                work,
+            ) && let Some(call) = file.callbacks.bound_call(binding.name)
+                && file.takes_type_of(binding.name, call)
+            {
+                range = call;
+            } else {
+                break;
+            }
+        }
         if let Some(call) = file.callbacks.calls.get(&range) {
             let callee = self.javascript_call(file, call, work).or_else(|| {
                 // A local ambient function has a written return type but no
@@ -511,18 +671,6 @@ impl<'source> Index<'source> {
                 return None;
             }
             return Some(result.map(|instance| instance.class));
-        }
-        if let Some(binding) = js_binding(
-            file,
-            &self.javascript,
-            file.text(range)?,
-            range.start,
-            ReferenceRole::Read,
-            work,
-        ) && let Some(call) = file.callbacks.bound_call(binding.name)
-            && file.takes_type_of(binding.name, call)
-        {
-            return self.javascript_generic_element(file, call, work);
         }
         let member = file.members.get(&range).copied().flatten()?;
         let receiver = self.javascript_generic_receiver(file, member.receiver, work)?;

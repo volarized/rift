@@ -12,6 +12,18 @@ use rift_protocol::source_bytes::{
 };
 
 use super::ReadService;
+use rift_protocol::{index::SourceByteMap, read::TextRange};
+
+fn original_range(map: Option<&SourceByteMap>, range: TextRange) -> Result<TextRange, RiftError> {
+    let Some(map) = map else {
+        return Ok(range);
+    };
+    map.original_range(&range).ok_or_else(|| {
+        errors::server::search_coverage_unavailable()
+            .operation("source syntax")
+            .error()
+    })
+}
 
 impl ReadService {
     /// Reads a visible file range from saved files, stage 0 or a resolved commit.
@@ -60,8 +72,11 @@ impl ReadService {
                 .index
                 .holds_source(&path, source.identity(), source.whole_bytes())
         {
+            let absolute = std::path::Path::new(path.as_str());
+            let text = rift_core::source_text::decode(absolute, source.whole_bytes())?;
+            let map = rift_core::source_text::byte_map(absolute, &text)?;
             self.file_syntax(&path)?
-                .map(|syntax| syntax.within(&file, &range))
+                .map(|syntax| syntax.within(&file, &range, map.as_ref()))
                 .transpose()?
         } else {
             None
@@ -97,6 +112,9 @@ impl ReadService {
         )
         .build()?;
         let syntax = self.file_syntax(path)?;
+        let source_path = std::path::Path::new(path.as_str());
+        let map = rift_core::source_text::byte_map(source_path, text)?;
+        let original = rift_core::source_text::original_bytes(source_path, text)?;
         ranges
             .map(|range| {
                 if range.end.saturating_sub(range.start)
@@ -104,16 +122,17 @@ impl ReadService {
                 {
                     return Err(unavailable());
                 }
+
                 let bytes = usize::try_from(range.start)
                     .ok()
                     .zip(usize::try_from(range.end).ok())
-                    .and_then(|(start, end)| text.as_bytes().get(start..end))
+                    .and_then(|(start, end)| original.get(start..end))
                     .ok_or_else(unavailable)?;
                 Ok(SourceRead {
                     contents: vec![source_content(file.with_range(range.clone())?, bytes)],
                     syntax: syntax
                         .as_ref()
-                        .map(|syntax| syntax.within(&file, &range))
+                        .map(|syntax| syntax.within(&file, &range, map.as_ref()))
                         .transpose()?,
                 })
             })
@@ -172,12 +191,14 @@ impl FileSyntax {
         &self,
         file: &SourceAddress,
         range: &rift_protocol::read::TextRange,
+        map: Option<&SourceByteMap>,
     ) -> Result<Vec<SourceSyntaxElement>, RiftError> {
         let document = &self.document;
         let mut selected = Vec::new();
         let mut indexes = std::collections::BTreeSet::new();
         for (index, element) in document.syntax_elements().iter().enumerate() {
-            if element.range.start < range.start || element.range.end > range.end {
+            let original = original_range(map, super::text_range(element.range))?;
+            if original.start < range.start || original.end > range.end {
                 continue;
             }
             let parent = element
@@ -188,13 +209,14 @@ impl FileSyntax {
                 unit: file.clone(),
                 contribution: match self.places[index].holder {
                     rift_syntax::SyntaxHolder::Declaration(position) => {
-                        Some(file.with_range(super::text_range(
-                            document.symbols()[position].item_range,
-                        ))?)
+                        Some(file.with_range(original_range(
+                            map,
+                            super::text_range(document.symbols()[position].item_range),
+                        )?)?)
                     }
                     rift_syntax::SyntaxHolder::Unit => None,
                 },
-                range: super::text_range(element.range),
+                range: original,
                 language: document.language().clone(),
                 kind: super::wire_kind(element.kind),
                 kinds: super::language_provider(document.language())
@@ -298,6 +320,110 @@ mod tests {
         )
         .build()?;
         Ok((root, reads, uri))
+    }
+
+    #[test]
+    fn python_syntax_points_into_the_original_bytes() -> TestResult {
+        let root = tempfile::tempdir()?;
+        rift_history::fixture::init(root.path());
+        let bytes = b"# coding: latin-1\n# caf\xe9\ndef read_value():\n    return 1\n\ndef caller():\n    return read_value()\n";
+        std::fs::write(root.path().join("sample.py"), bytes)?;
+        let reads = ReadService::build_with_languages(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+            HistoryConfiguration::default(),
+            DependenciesConfiguration {
+                resolution: DependencyResolution::Static,
+                ..DependenciesConfiguration::default()
+            },
+        )?;
+        let uri = SourceAddress::builder(
+            SourceNamespace::Local,
+            SourceTarget::Path("sample.py".into()),
+        )
+        .build()?;
+        let mut request = ReadSourceParams::bytes(uri);
+        request.include.insert(SourceInclude::Syntax);
+        let ReadSourceResult::Read(answer) = reads.read_source(
+            &request,
+            reads.source_policy().expect("policy"),
+            &rift_index::WorkspaceContentCache::default(),
+        )?
+        else {
+            panic!("source bytes")
+        };
+        assert!(
+            matches!(&answer.contents[0], SourceContent::Blob {blob, ..} if blob == &data_encoding::BASE64.encode(bytes))
+        );
+        let syntax = answer.syntax.expect("syntax");
+        let declaration = syntax
+            .iter()
+            .find(|element| {
+                bytes[usize::try_from(element.range.start).expect("fixture offset")..]
+                    .starts_with(b"def read_value")
+                    && element.contribution.is_some()
+            })
+            .expect("function");
+        let id = rift_protocol::identity::SymbolAddress::parse(
+            "rift://symbol/python/sample#read_value",
+        )?;
+        let catalog = super::super::canonical::symbol_contributions(&reads, &id)?;
+        let uri = &catalog
+            .contributions()
+            .next()
+            .expect("contribution")
+            .source()
+            .uri;
+        assert_eq!(
+            uri.range(),
+            declaration
+                .contribution
+                .as_ref()
+                .and_then(SourceAddress::range)
+        );
+        let range = uri.range().expect("range");
+        let source = reads.publication_sources(
+            &rift_core::ProjectPath::new("sample.py")?,
+            std::iter::once(range.clone()),
+        )?;
+        assert!(
+            matches!(&source[0].contents[0],SourceContent::Text{text,..} if text.starts_with("def read_value"))
+        );
+        let ReadSourceResult::Read(fragment) = reads.read_source(
+            &ReadSourceParams::bytes(uri.clone()),
+            reads.source_policy().expect("policy"),
+            &rift_index::WorkspaceContentCache::default(),
+        )?
+        else {
+            panic!("fragment")
+        };
+        assert_eq!(fragment.contents, source[0].contents);
+
+        let caller =
+            rift_protocol::identity::SymbolAddress::parse("rift://symbol/python/sample#caller")?;
+        let direction = rift_protocol::read::TraversalDirection::Out;
+        let calls = crate::engine_read::captured_graph_calls(&reads, &caller, direction)?;
+        let (_, sites) = calls
+            .local
+            .iter()
+            .find(|(target, _)| target == &id)
+            .expect("call");
+        let at = bytes
+            .windows(b"read_value".len())
+            .rposition(|name| name == b"read_value")
+            .expect("callee") as u64;
+        assert_eq!(sites[0].range.start, at);
+        let edges = reads.edges_at(&caller, direction)?;
+        let token = edges
+            .list()
+            .into_iter()
+            .find_map(super::super::captured::CapturedEdge::static_callee)
+            .expect("analysis token");
+        assert_eq!(token.start, at + 1);
+        Ok(())
     }
 
     #[test]

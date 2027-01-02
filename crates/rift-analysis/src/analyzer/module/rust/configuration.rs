@@ -12,6 +12,11 @@ use super::macros::{Condition, configured_with_flags, tokens};
 use super::manifests::{CargoManifest, CargoManifests};
 use crate::{ModulePlacementInput, RustTarget};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CONDITION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn valid_flags(flags: &[&str]) -> bool {
     flags.iter().all(|flag| {
         let Some(tokens) = tokens(flag) else {
@@ -87,10 +92,14 @@ enum Build {
     Test,
 }
 
+#[derive(Clone)]
 pub(crate) struct Configurations<'input> {
+    package: Option<String>,
+    walks: Arc<BTreeMap<usize, String>>,
+    pub(super) primary: Arc<BTreeMap<String, String>>,
     build: Build,
     manifests: Arc<CargoManifests>,
-    captured: Option<(&'input str, BTreeSet<&'input str>)>,
+    captured: Option<(&'input str, Arc<BTreeSet<&'input str>>)>,
     target: Option<RustTarget>,
     depth: usize,
 }
@@ -141,14 +150,27 @@ impl ManifestConfiguration {
     ) -> Self {
         let package = metadata.package.as_ref();
         // The ancestor walk removes one path segment per step, under the source path bound.
-        let edition = package.and_then(|package| {
-            Configurations::workspace_edition(directory, package, manifests, &mut || {}).1
-        });
-        let registry_cfg_if = matches!(
-            namespace,
-            SymbolNamespace::Package { manager, registry, .. }
-                if manager == "cargo" && registry == "crates.io"
-        ) && metadata.registry_cfg_if(edition);
+        let (workspace, edition) = package
+            .map(|package| {
+                Configurations::workspace_edition(directory, package, manifests, &mut || {})
+            })
+            .unwrap_or_default();
+        let project = namespace.is_local()
+            && workspace.is_none_or(|(root, _)| {
+                manifests
+                    .at(root)
+                    .and_then(CargoManifest::table)
+                    .is_some_and(|table| {
+                        !table.contains_key("patch") && !table.contains_key("replace")
+                    })
+            });
+        let registry_cfg_if = (project
+            || matches!(
+                namespace,
+                SymbolNamespace::Package { manager, registry, .. }
+                    if manager == "cargo" && registry == "crates.io"
+            ))
+            && metadata.registry_cfg_if(edition);
         // Cargo reads a manifest that names no edition as edition 2015.
         let global_paths_are_crate_rooted = package
             .is_some_and(|package| !package.contains_key("edition"))
@@ -370,9 +392,12 @@ impl<'input> Configurations<'input> {
                 .as_str()
                 .rsplit_once('/')
                 .map_or("", |(parent, _)| parent);
-            (parent, flags.iter().copied().collect())
+            (parent, Arc::new(flags.iter().copied().collect()))
         });
         Self {
+            package: None,
+            walks: Arc::default(),
+            primary: Arc::default(),
             build: if input.namespace().is_local() {
                 Build::Project
             } else {
@@ -385,8 +410,45 @@ impl<'input> Configurations<'input> {
         }
     }
 
+    /// The walk ordinal stays with every child, even when two Cargo
+    /// targets have the same crate name.
+    pub(super) fn register(&mut self, walk: usize, directory: &str) {
+        Arc::make_mut(&mut self.walks).insert(walk, directory.to_owned());
+    }
+
+    pub(super) fn for_walk(&self, walk: usize) -> Self {
+        Self {
+            package: self.walks.get(&walk).cloned(),
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn in_package(&self, package: &str) -> Self {
+        Self {
+            package: Some(package.to_owned()),
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn package(&self) -> Option<&str> {
+        self.package.as_deref()
+    }
+
     pub(crate) fn file(&self, path: &str) -> Configuration<'_> {
-        let mut directory = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        self.for_file(path, None)
+    }
+
+    /// A placed file belongs to its compiling package, even when its source
+    /// is under a different manifest. Unplaced sources start in their folder.
+    pub(crate) fn lookup_directory<'a>(path: &'a str, package: Option<&'a str>) -> &'a str {
+        package.unwrap_or_else(|| path.rsplit_once('/').map_or("", |(parent, _)| parent))
+    }
+
+    pub(crate) fn for_file(&self, path: &str, package: Option<&str>) -> Configuration<'_> {
+        let package = package
+            .or_else(|| self.package())
+            .or_else(|| self.primary.get(path).map(String::as_str));
+        let mut directory = Self::lookup_directory(path, package);
         // Each lookup removes one path segment, under the source path bound.
         loop {
             if let Some(configuration) = self.manifests.configurations().get(directory) {
@@ -404,7 +466,7 @@ impl<'input> Configurations<'input> {
                         .captured
                         .as_ref()
                         .filter(|(parent, _)| *parent == directory)
-                        .map(|(_, flags)| flags),
+                        .map(|(_, flags)| flags.as_ref()),
                     target: self.target,
                     depth: self.depth,
                 };
@@ -594,17 +656,13 @@ impl Configuration<'_> {
             return Admission::both(Some(true));
         };
         let mut admitted = Admission::both(Some(true));
-        for item in facts.conditional_items() {
-            if item.range.start < range.end && range.start < item.range.end {
-                let attribute = usize::try_from(item.attribute.start)
-                    .ok()
-                    .zip(usize::try_from(item.attribute.end).ok())
-                    .and_then(|(start, end)| source.get(start..end));
-                let item = attribute
-                    .map(|text| self.readings(text))
-                    .unwrap_or_default();
-                admitted = item.inside(admitted);
-            }
+        for item in facts.conditions_overlapping(range) {
+            #[cfg(test)]
+            CONDITION_VISITS.set(CONDITION_VISITS.get() + 1);
+            let item = super::macros::text_range(source, item.attribute)
+                .map(|text| self.readings(text))
+                .unwrap_or_default();
+            admitted = item.inside(admitted);
         }
         admitted
     }
@@ -623,6 +681,21 @@ impl Configuration<'_> {
         } else {
             Admission::both(normal)
         }
+    }
+
+    /// Which builds the attribute rules out independently of features and flags.
+    /// For example, `any(test, feature = "extra")` can hold in either build.
+    pub(crate) fn possible_builds(&self, source: &str) -> Admission {
+        if !source.contains(RustAttribute::TEST) {
+            return Admission::both(Some(true));
+        }
+        Self {
+            features: None,
+            flags: None,
+            target: None,
+            ..*self
+        }
+        .readings(source)
     }
 
     pub(super) fn conditions(&self, predicate: &[&str]) -> Admission {
@@ -768,6 +841,123 @@ pub(super) fn split<'tokens, 'source>(
         parts.push(&input[start..]);
     }
     Some(parts)
+}
+
+/// A cfg predicate in negation normal form. Share the parsed tree across
+/// scopes, including all sites under one long disjunction.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Predicate {
+    Atom(Arc<str>, bool),
+    All(Arc<[Predicate]>),
+    Any(Arc<[Predicate]>),
+}
+
+impl Predicate {
+    fn parse(input: &[&str], inverted: bool, depth: usize) -> Option<Self> {
+        let depth = depth.checked_sub(1)?;
+        match input {
+            ["not", "(", inner @ .., ")"] => Self::parse(inner, !inverted, depth),
+            [op @ ("any" | "all"), "(", inner @ .., ")"] => {
+                let mut parts = split(inner)?
+                    .into_iter()
+                    .map(|part| Self::parse(part, inverted, depth))
+                    .collect::<Option<Vec<_>>>()?;
+                parts.sort_unstable();
+                parts.dedup();
+                if parts.len() == 1 {
+                    return parts.pop();
+                }
+                Some(if (*op == "all") == inverted {
+                    Self::Any(parts.into())
+                } else {
+                    Self::All(parts.into())
+                })
+            }
+            _ => Some(Self::Atom(input.concat().into(), inverted)),
+        }
+    }
+
+    fn excludes(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Atom(a, x), Self::Atom(b, y)) => a == b && x != y,
+            (Self::All(parts), other) | (other, Self::All(parts)) => {
+                parts.iter().any(|part| part.excludes(other))
+            }
+            (Self::Any(parts), other) | (other, Self::Any(parts)) => {
+                !parts.is_empty() && parts.iter().all(|part| part.excludes(other))
+            }
+        }
+    }
+
+    fn implies(&self, target: &Self) -> bool {
+        if self == target {
+            return true;
+        }
+        match (self, target) {
+            (_, Self::All(parts)) => parts.iter().all(|part| self.implies(part)),
+            (Self::Any(parts), _) => {
+                !parts.is_empty() && parts.iter().all(|part| part.implies(target))
+            }
+            (Self::All(parts), _) => parts.iter().any(|part| part.implies(target)),
+            (_, Self::Any(parts)) => parts.iter().any(|part| self.implies(part)),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Requirements(BTreeSet<Predicate>);
+
+impl Requirements {
+    pub(crate) fn add(&mut self, attribute: &str) {
+        let predicate = tokens(attribute)
+            .and_then(|tokens| match tokens.as_slice() {
+                ["#", "[", "cfg", "(", inner @ .., ")", "]"]
+                | ["#", "!", "[", "cfg", "(", inner @ .., ")", "]"] => {
+                    Predicate::parse(inner, false, 64)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| Predicate::Atom(attribute.into(), false));
+        let mut pending = vec![predicate];
+        while let Some(part) = pending.pop() {
+            if let Predicate::All(parts) = part {
+                pending.extend(parts.iter().cloned());
+            } else {
+                self.0.insert(part);
+            }
+        }
+    }
+
+    fn requires(&self, target: &Predicate) -> bool {
+        if self.0.contains(target) {
+            return true;
+        }
+        match target {
+            Predicate::Any(parts) if parts.iter().any(|part| self.requires(part)) => true,
+            Predicate::All(parts) => parts.iter().all(|part| self.requires(part)),
+            Predicate::Atom(..) => false,
+            Predicate::Any(_) => self.0.iter().any(|source| source.implies(target)),
+        }
+    }
+
+    pub(crate) fn implies(&self, target: &Self) -> bool {
+        target.0.iter().all(|part| self.requires(part))
+    }
+
+    pub(crate) fn incompatible(&self, other: &Self) -> bool {
+        self.0
+            .iter()
+            .any(|left| other.0.iter().any(|right| left.excludes(right)))
+    }
+
+    pub(crate) fn extend(&mut self, other: &Self) {
+        self.0.extend(other.0.iter().cloned());
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 #[cfg(test)]

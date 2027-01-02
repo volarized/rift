@@ -2540,6 +2540,7 @@ fn started_settings(authority_root: &Path) -> Option<Vec<serde_json::Value>> {
     let started = ConfigurationState::accept(authority_root);
     started.server_start_settings().or_else(|| {
         ConfigurationState {
+            startup_memory: None,
             path_rules: Arc::default(),
             accepted: Ok(rift_protocol::configuration::WorkspaceConfiguration::default()),
             file_state: started.file_state.clone(),
@@ -7961,14 +7962,14 @@ mod tests {
         let holder = Arc::clone(&registry.lanes.read.operations)
             .acquire_many_owned(u32::try_from(permits)?)
             .await?;
-        tokio::time::pause();
+        // A paused clock can jump to the admission deadline while Rayon checks the root.
+        assert_eq!(registry.lanes.read.operations.available_permits(), 0);
         let ((), activity) = registry
             .workspace_for(&root, |_| ())
             .await
             .map_err(|error| format!("an open workspace needs no read place: {error:?}"))?;
         drop(activity);
         drop(holder);
-        tokio::time::resume();
         registry
             .shutdown(tokio::time::Instant::now() + STEP_MAX)
             .await?;

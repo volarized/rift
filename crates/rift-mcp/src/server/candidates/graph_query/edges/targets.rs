@@ -600,6 +600,7 @@ pub(in crate::server::candidates) type TargetOwners =
 /// Accepted declarations of name-only targets, by asked address and release.
 #[derive(Clone, Debug, Default)]
 pub(in crate::server::candidates) struct StandardTargets {
+    pub(in crate::server::candidates) publication: rift_protocol::context::PublicationAgreement,
     /// The release each asked address resolves at.
     releases: BTreeMap<SymbolAddress, Revision>,
     accepted: BTreeMap<(SymbolAddress, Revision), StandardTarget>,
@@ -611,6 +612,18 @@ pub(in crate::server::candidates) struct StandardTargets {
     library: Vec<EdgeWarning>,
     /// The uses where a language engine found the symbol the project names.
     joined: JoinedUses,
+}
+
+fn engine_definition(record: &StoredOccurrence) -> Option<SymbolAddress> {
+    if record.provider == rift_protocol::read::EdgeProvider::Static
+        || !matches!(
+            record.target.revision.as_ref()?.owner()?,
+            rift_protocol::identity::SymbolNamespace::Runtime { .. }
+        )
+    {
+        return None;
+    }
+    rift_analysis::rust_standard_definition(&record.target.symbol)
 }
 
 impl StandardTargets {
@@ -633,7 +646,9 @@ impl StandardTargets {
         record: &'record StoredOccurrence,
     ) -> Cow<'record, StoredOccurrence> {
         let is_named = !self.joined.conflicts_with(record)
-            && (self.accepted(record).is_some() || self.found_for(record).is_some());
+            && (self.accepted(record).is_some()
+                || self.found_for(record).is_some()
+                || engine_definition(record).is_some());
         if is_named {
             Cow::Owned(self.apply_owned(record.clone()))
         } else {
@@ -649,6 +664,12 @@ impl StandardTargets {
     ) -> StoredOccurrence {
         if self.joined.conflicts_with(&record) {
             return record;
+        }
+        if let Some(defined) = engine_definition(&record)
+            && let Ok(candidate) = rift_provider::release_candidate(&defined)
+        {
+            record.target.candidate = candidate;
+            record.target.symbol = defined;
         }
         let found = self.found_for(&record);
         let accepted = self
@@ -722,6 +743,19 @@ impl StandardTargets {
     fn declaration_of(&self, asked: &SymbolAddress) -> Option<&StandardTarget> {
         let release = self.releases.get(asked)?;
         self.accepted.get(&(asked.clone(), release.clone()))
+    }
+
+    /// Selects the defining endpoint and retains the address used to find
+    /// incoming calls in the project.
+    pub(in crate::server::candidates) fn select_flow_end(
+        &self,
+        end: &mut rift_protocol::mcp_flows::FlowEndpoint,
+    ) -> Option<SymbolAddress> {
+        let rift_protocol::mcp_flows::FlowEndpoint::Symbol(symbol) = end else {
+            return None;
+        };
+        let defined = self.definition_of(symbol)?.clone();
+        Some(std::mem::replace(symbol, defined))
     }
 
     /// The address of the accepted declaration that defines `asked`, such as the one in
@@ -1083,7 +1117,15 @@ pub(in crate::server::candidates) fn accepted_targets(
         };
         accepted.push(StandardTarget {
             asked: result.fqdn.clone(),
-            id: candidate.symbol.fqdn.clone(),
+            id: if matches!(
+                owner,
+                rift_protocol::identity::SymbolNamespace::Runtime { .. }
+            ) {
+                rift_analysis::rust_standard_definition(&candidate.symbol.fqdn)
+                    .unwrap_or_else(|| candidate.symbol.fqdn.clone())
+            } else {
+                candidate.symbol.fqdn.clone()
+            },
             source: source.uri.clone(),
             line: source.line,
             revision: release.clone(),
@@ -1148,20 +1190,30 @@ impl RiftMcp {
         params: &rift_protocol::mcp_flows::FlowsToolParams,
         claims: &rift_index::ProviderClaims,
         deadline: tokio::time::Instant,
+        open: Option<rift_protocol::read::TraversalDirection>,
+        budget: rift_provider::traversal::FlowBudget,
     ) -> Result<StandardTargets, RiftError> {
         let reads = Arc::clone(&resolved.published.reads);
         let index = reads.workspace_index_handle();
-        let prepare = crate::blocking::shared_uses(index, self.validation.cancellation.clone());
-        let (request, claims) = (params.clone(), claims.clone());
+        let prepare = crate::blocking::flow_uses(index, deadline.into_std(), params);
         let ends_at = Some(deadline.into_std());
+        budget
+            .charge(
+                rift_protocol::retained_bytes(&claims.rows)
+                    .saturating_add(std::mem::size_of_val(claims.rows.as_slice())),
+            )
+            .map_err(|_| ReadService::flow_bound(params, ends_at))?;
+        let (request, claims) = (params.clone(), claims.clone());
         let found = self
             .lanes
             .read
             .run_prepared_while_awaited("flow name-only uses", prepare, move |_| {
-                Ok(reads.flow_uses(&request, &claims, ends_at).map(|uses| {
-                    let owners = reads.external_target_owners_of(&uses);
-                    (uses, owners)
-                }))
+                Ok(reads
+                    .flow_uses_for(&request, &claims, ends_at, open, budget)
+                    .map(|uses| {
+                        let owners = reads.external_target_owners_of(&uses);
+                        (uses, owners)
+                    }))
             })
             .await?;
         let (records, owners) = match found {
@@ -1211,6 +1263,7 @@ impl RiftMcp {
         let mut named = self
             .name_standard_targets(resolved, records, owners, &mut publication, deadline)
             .await;
+        named.publication = publication;
         named.library = library_warnings(&named.unnamed, owners);
         named
     }
@@ -1781,6 +1834,7 @@ mod tests {
 
     #[test]
     fn a_std_address_defined_in_alloc_keeps_the_asked_address_and_gets_the_defining_one() {
+        use rift_protocol::mcp_flows::FlowEndpoint;
         let release = Revision::parse(RELEASE).expect("release");
         let at = (release.clone(), None);
         let vec = "rift://symbol/rust/std/vec#Vec";
@@ -1805,6 +1859,50 @@ mod tests {
         assert_eq!(named.apply_owned(row.clone()), applied.into_owned());
         assert_eq!(named.definition_of(&address(vec)), Some(&defined));
         assert_eq!(named.definition_of(&address(READ_TO_STRING)), None);
+        let mut endpoint = FlowEndpoint::Symbol(address(vec));
+        assert_eq!(named.select_flow_end(&mut endpoint), Some(address(vec)));
+        assert!(matches!(endpoint,FlowEndpoint::Symbol(symbol) if symbol==defined));
+        let mut other = FlowEndpoint::Symbol(address(READ_TO_STRING));
+        assert_eq!(named.select_flow_end(&mut other), None);
+        assert!(matches!(other,FlowEndpoint::Symbol(symbol) if symbol==address(READ_TO_STRING)));
+    }
+
+    #[test]
+    fn engine_and_release_answers_for_std_use_the_prelude_definition() {
+        let written = "rift://symbol/rust/std/vec#Vec/new";
+        let defined = address("rift://symbol/rust/alloc/vec#Vec/new");
+        for path in [
+            "rift://symbol/rust/std/prelude/v1#Vec/new",
+            "rift://symbol/rust/std/prelude/other#Vec/new",
+            "rift://symbol/rust/std/vec/Vec#new",
+            "rift://symbol/rust/std/io#Result",
+        ] {
+            let mut row = record(path, Some(RELEASE), "resolution");
+            row.provider = rift_protocol::read::EdgeProvider::Engine;
+            let expected = if path.contains("/v1#") {
+                defined.clone()
+            } else {
+                address(path)
+            };
+            assert_eq!(
+                StandardTargets::default().apply(&row).target.symbol,
+                expected
+            );
+        }
+        let mut row = record(written, Some(RELEASE), "resolution");
+        row.provider = rift_protocol::read::EdgeProvider::Engine;
+        let mut named = StandardTargets::default();
+        assert_eq!(named.apply(&row).target.symbol, defined);
+        assert_eq!(named.apply_owned(row).target.candidate.owner, defined);
+        let release = Revision::parse(RELEASE).expect("release");
+        let asked = BTreeSet::from([address(written)]);
+        let accepted = accepted_targets(
+            answer(RELEASE, &[(written, 1)]),
+            &asked,
+            &(release.clone(), None),
+        );
+        named.extend(&asked, &release, accepted);
+        assert_eq!(named.definition_of(&address(written)), Some(&defined));
     }
 
     /// The address shown for a name is the one the engine found, whatever the index answers;

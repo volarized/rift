@@ -18,7 +18,6 @@ const CLEANUP_SECONDS_MAX: Duration = Duration::from_secs(30);
 pub(super) async fn run(name: &str, case: &str) -> Result<(), Box<dyn std::error::Error>> {
     let (root, binary) = runtime_paths(|name| std::env::var_os(name))?;
     let supplied_report = std::env::var_os("RIFT_CORPUS_REPORT").map(PathBuf::from);
-    let report = report_path(&root, name, case, supplied_report.as_deref())?;
     let mut command = tokio::process::Command::new("uv");
     command
         .arg("run")
@@ -27,9 +26,13 @@ pub(super) async fn run(name: &str, case: &str) -> Result<(), Box<dyn std::error
         .args(["rift-dev", "corpus"])
         .args(["test", name, "--binary"])
         .arg(binary)
-        .args(["--case", case])
-        .arg("--report")
-        .arg(report)
+        .args(["--case", case]);
+    if let Some(report) = supplied_report {
+        command
+            .arg("--report")
+            .arg(report_path(name, case, &report)?);
+    }
+    command
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
@@ -70,17 +73,7 @@ fn runtime_paths(
 }
 
 /// Repositories with two cases add the case before the extension to preserve both reports.
-fn report_path(
-    root: &Path,
-    name: &str,
-    case: &str,
-    supplied: Option<&Path>,
-) -> Result<PathBuf, std::io::Error> {
-    let Some(path) = supplied else {
-        return Ok(root.join(format!(
-            "target/test-results/corpus/{name}/{case}/report.json"
-        )));
-    };
+fn report_path(name: &str, case: &str, path: &Path) -> Result<PathBuf, std::io::Error> {
     if !matches!(name, "bun" | "nextjs") {
         return Ok(path.to_path_buf());
     }
@@ -310,18 +303,17 @@ mod report_tests {
 
     #[test]
     fn test_bun_cases_keep_both_supplied_reports() -> Result<(), std::io::Error> {
-        let root = Path::new("workspace");
-        let supplied = Some(Path::new("reports/release.json"));
+        let supplied = Path::new("reports/release.json");
         assert_eq!(
-            report_path(root, "bun", "workspace", supplied)?,
+            report_path("bun", "workspace", supplied)?,
             PathBuf::from("reports/release.workspace.json")
         );
         assert_eq!(
-            report_path(root, "bun", "stop", supplied)?,
+            report_path("bun", "stop", supplied)?,
             PathBuf::from("reports/release.stop.json")
         );
         assert_eq!(
-            report_path(root, "bun", "stop", Some(Path::new("report")))?,
+            report_path("bun", "stop", Path::new("report"))?,
             PathBuf::from("report.stop")
         );
         Ok(())
@@ -330,15 +322,7 @@ mod report_tests {
     #[test]
     fn test_other_repositories_keep_exact_report_path() -> Result<(), std::io::Error> {
         let supplied = Path::new("reports/exact.json");
-        assert_eq!(
-            report_path(
-                Path::new("workspace"),
-                "fastapi",
-                "workspace",
-                Some(supplied)
-            )?,
-            supplied
-        );
+        assert_eq!(report_path("fastapi", "workspace", supplied)?, supplied);
         Ok(())
     }
 
@@ -346,12 +330,7 @@ mod report_tests {
     fn test_nextjs_cases_keep_both_supplied_reports() -> Result<(), std::io::Error> {
         for case in ["workspace", "churn"] {
             assert_eq!(
-                report_path(
-                    Path::new("workspace"),
-                    "nextjs",
-                    case,
-                    Some(Path::new("report.json"))
-                )?,
+                report_path("nextjs", case, Path::new("report.json"))?,
                 PathBuf::from(format!("report.{case}.json"))
             );
         }
@@ -359,20 +338,7 @@ mod report_tests {
     }
 
     #[test]
-    fn test_default_report_path_separates_cases() -> Result<(), std::io::Error> {
-        for case in ["workspace", "stop"] {
-            assert_eq!(
-                report_path(Path::new("workspace"), "bun", case, None)?,
-                PathBuf::from(format!(
-                    "workspace/target/test-results/corpus/bun/{case}/report.json"
-                ))
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
     fn test_bun_report_path_requires_filename() {
-        assert!(report_path(Path::new("workspace"), "bun", "stop", Some(Path::new(""))).is_err());
+        assert!(report_path("bun", "stop", Path::new("")).is_err());
     }
 }

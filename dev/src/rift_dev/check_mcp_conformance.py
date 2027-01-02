@@ -43,6 +43,7 @@ from rift_dev.commands import (
 )
 from rift_dev.global_fixture import endpoint as global_endpoint
 from rift_dev.nextest_run import retained_collector
+from rift_dev.report_paths import output_directory
 from rift_dev.trace import Collector
 
 TOOL_DIRECTORY = REPOSITORY / "tools" / "mcp-conformance"
@@ -232,7 +233,11 @@ def main(supplied: Path | None = None) -> int:
     if not binary.is_file():
         raise RuntimeError(f"conformance binary does not exist: {binary}")
     install_runner()
-    artifacts = REPOSITORY / "target/integration/conformance" / str(uuid.uuid4())
+    artifacts = (
+        output_directory(allow_missing_cargo=supplied is not None)
+        / "integration/conformance"
+        / str(uuid.uuid4())
+    )
     artifacts.mkdir(parents=True)
     with (
         tempfile.TemporaryDirectory(prefix="rift-conformance-") as directory,

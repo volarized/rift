@@ -345,16 +345,7 @@ impl RiftMcp {
         let mut acquired = AcquiredAdjacency::default();
         acquired.capture_edge_inventory(reads, required)?;
         let engines = self.engine_pool_for(&resolved.published).await;
-        let full_adjacency = required.complete_adjacency
-            && (required.adjacency.calls
-                || required.adjacency.references
-                || required.occurrences.is_some());
-        let resolved_adjacency = required.adjacency.calls
-            || required.adjacency.references
-            || required.adjacency.type_uses
-            || required.adjacency.heritage.extends
-            || required.adjacency.heritage.implements
-            || required.occurrences.is_some();
+        let (full_adjacency, resolved_adjacency) = Self::required_adjacency(required);
         if (!reads.uses_edge_engines(&engines) && !full_adjacency) || !resolved_adjacency {
             if let Some(names) = names {
                 self.acquire_named_facts(reads, names, &mut acquired, true)
@@ -414,11 +405,6 @@ impl RiftMcp {
         if seeds.is_empty() {
             return Ok(acquired);
         }
-        let read = self
-            .inventory_within_budget(resolved, &engines, &inventory, deadline)
-            .await?;
-        super::retained::EngineTargetReads::offer(resolved, &read);
-        acquired.admit_inventory(&read)?;
         // Physical usages come from the reference inventory. Stream captured facts as
         // well only when the query also selects their relations or original records.
         acquired.captured_inventory = (required.edges.relations
@@ -427,11 +413,39 @@ impl RiftMcp {
             || required.adjacency.calls
             || required.adjacency.references)
             .then_some(required);
-        if acquired.captured_inventory.is_some() {
-            self.acquire_captured_records(resolved, required, deadline, &mut acquired)
-                .await?;
+        let owners = if acquired.captured_inventory.is_some() {
+            Some(
+                self.acquire_captured_records(resolved, required, deadline, &mut acquired)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.inventory_within_budget(resolved, &engines, &inventory, deadline, &mut acquired)
+            .await?;
+        if let (Some(owners), Some(records)) = (owners, acquired.captured_records.as_ref()) {
+            acquired.standard_targets = acquired.standard_targets.joined_with(
+                &super::joined::EngineTargets::of_edges(&acquired.edge_facts, &acquired.installed),
+                records.iter(),
+                &owners,
+                reads.dependency_context(),
+            );
         }
         Ok(acquired)
+    }
+
+    fn required_adjacency(required: rift_search::sparql::SemanticInventory) -> (bool, bool) {
+        let full_adjacency = required.complete_adjacency
+            && (required.adjacency.calls
+                || required.adjacency.references
+                || required.occurrences.is_some());
+        let resolved_adjacency = required.adjacency.calls
+            || required.adjacency.references
+            || required.adjacency.type_uses
+            || required.adjacency.heritage.extends
+            || required.adjacency.heritage.implements
+            || required.occurrences.is_some();
+        (full_adjacency, resolved_adjacency)
     }
 
     /// Reads the captured facts `required` names into `acquired`, with the declarations of the
@@ -442,7 +456,7 @@ impl RiftMcp {
         required: rift_search::sparql::SemanticInventory,
         deadline: RequestDeadline,
         acquired: &mut AcquiredAdjacency,
-    ) -> Result<(), RiftError> {
+    ) -> Result<super::targets::TargetOwners, RiftError> {
         let reads = &resolved.published.reads;
         let capture = Arc::clone(reads);
         let selected = acquired.captured_records.take();
@@ -468,15 +482,9 @@ impl RiftMcp {
                 &mut acquired.publication,
                 deadline.graph_walk_end(resolved.capture_elapsed),
             )
-            .await
-            .joined_with(
-                &super::joined::EngineTargets::of_edges(&acquired.edge_facts),
-                records.iter(),
-                &owners,
-                reads.dependency_context(),
-            );
+            .await;
         acquired.warn_of_standard_deadline();
-        Ok(())
+        Ok(owners)
     }
 
     /// Reads the captured facts at the symbols that carry one of `names`, when they decide
@@ -517,18 +525,34 @@ impl RiftMcp {
         engines: &Arc<rift_server::EnginePool>,
         inventory: &InventorySelection<'_>,
         deadline: RequestDeadline,
-    ) -> Result<Arc<InventoryRead>, RiftError> {
+        acquired: &mut AcquiredAdjacency,
+    ) -> Result<(), RiftError> {
         let end = deadline.graph_walk_end(resolved.capture_elapsed);
-        let acquired = crate::blocking::answered_by(
-            deadline.at(),
-            Box::pin(self.engine_inventory(resolved, engines, inventory, end)),
+        let mut checking = false;
+        let answer = crate::blocking::answered_by(
+            deadline.graph_check_end(),
+            Box::pin(self.engine_inventory(resolved, engines, inventory, end, Some(&mut checking))),
         )
         .await;
-        match acquired {
+        match answer {
             Ok(Err(error)) if error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG => {
                 Err(self.edges_failure(deadline, None).await)
             }
-            Ok(result) => result,
+            Ok(result) => {
+                let read = result?;
+                super::retained::EngineTargetReads::offer(resolved, &read);
+                acquired.admit_inventory(&read)
+            }
+            // The check itself may still be waiting for a worker.
+            Err(_) if checking => {
+                acquired.check_expired = true;
+                acquired.partial = true;
+                acquired.warnings.push(ReadWarning::EngineAnalysisUnavailable {
+                    language: None,
+                    detail: "The language server read or its checks took too long. The answer includes only captured edges.".to_owned(),
+                });
+                Ok(())
+            }
             Err(late) => Err(self.edges_failure(deadline, Some(late)).await),
         }
     }
@@ -567,6 +591,7 @@ impl RiftMcp {
         engines: &Arc<rift_server::EnginePool>,
         inventory: &InventorySelection<'_>,
         end: tokio::time::Instant,
+        checking: Option<&mut bool>,
     ) -> Result<Arc<InventoryRead>, RiftError> {
         let mut cache = resolved.published.engine_inventory.entries.lock().await;
         let key = InventoryKey {
@@ -587,6 +612,11 @@ impl RiftMcp {
         } else {
             InventoryRead::default()
         };
+        // An unfinished exchange still needs a retry. Only a late check of an
+        // answer can leave the captured evidence as a partial result.
+        if let Some(checking) = checking {
+            *checking = true;
+        }
         self.accept_unmoved_tree(resolved).await?;
         let read = Arc::new(match inventory.seeds {
             InventorySeeds::Inferring { project, .. } => {
@@ -659,7 +689,7 @@ impl RiftMcp {
             };
             let inventory = InventorySelection { seeds, facts };
             let shared =
-                Box::pin(self.engine_inventory(resolved, engines, &inventory, end)).await?;
+                Box::pin(self.engine_inventory(resolved, engines, &inventory, end, None)).await?;
             read.admit_edges_to(address, &shared);
         }
         let read = Arc::new(read);
@@ -1163,6 +1193,7 @@ impl RiftMcp {
                 facts,
             },
             end,
+            None,
         )
         .await
     }

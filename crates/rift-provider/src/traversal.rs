@@ -125,8 +125,86 @@ pub struct VisitClaims {
     pub complete: bool,
 }
 
+/// The part of a worker reservation shared by evidence, the reach and the page.
+#[derive(Clone, Default)]
+pub struct FlowBudget {
+    guard: Option<std::sync::Arc<FlowGuard>>,
+}
+
+struct FlowGuard {
+    left: std::sync::atomic::AtomicUsize,
+    stopped: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl FlowBudget {
+    /// Shares a byte allowance and the caller's cancellation and deadline checks.
+    pub fn new(bytes: usize, stopped: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            guard: Some(std::sync::Arc::new(FlowGuard {
+                left: std::sync::atomic::AtomicUsize::new(bytes),
+                stopped: Box::new(stopped),
+            })),
+        }
+    }
+
+    /// Checks the caller and reserves space before growing the walk.
+    ///
+    /// # Errors
+    /// Returns a typed bound if the caller stopped or this growth cannot fit.
+    pub fn charge(&self, bytes: usize) -> Result<(), SymbolUnavailableReason> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(guard) = &self.guard {
+            if (guard.stopped)() {
+                return Err(SymbolUnavailableReason::ResultBound);
+            }
+            if bytes == 0 {
+                return Ok(());
+            }
+            guard
+                .left
+                .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(bytes))
+                .map_err(|_| SymbolUnavailableReason::ResultBound)?;
+        }
+        Ok(())
+    }
+
+    /// Charges a copy of the variable-sized evidence without building a wire buffer.
+    ///
+    /// # Errors
+    /// Returns a bound or a malformed evidence refusal.
+    pub fn record(&self, row: &StoredOccurrence) -> Result<(), SymbolUnavailableReason> {
+        struct Count(usize);
+        impl std::io::Write for Count {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.saturating_add(buf.len());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        if self.guard.is_none() {
+            return Ok(());
+        }
+        let mut size = Count(std::mem::size_of_val(row));
+        serde_json::to_writer(&mut size, row)
+            .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
+        self.charge(size.0)
+    }
+}
+
 /// Supplies the claims of reached visits. A walk asks once per distinct visit.
 pub trait FlowEvidence {
+    /// The reservation of this read, if the caller supplies one.
+    fn budget(&self) -> FlowBudget {
+        FlowBudget::default()
+    }
+
+    /// Whether this address can be a name-only library endpoint.
+    fn outside(&self, _address: &SymbolAddress) -> bool {
+        false
+    }
+
     /// Reads the claims of `visit` in `direction`.
     ///
     /// # Errors
@@ -259,6 +337,8 @@ struct Node {
 /// The visits reached from the starts, each with its hops.
 #[derive(Default)]
 struct Reach {
+    budget: FlowBudget,
+    open: bool,
     /// Where the walk ends. A reach without an end accepts no visit.
     end: FlowEnd,
     nodes: Vec<Node>,
@@ -290,6 +370,7 @@ impl Reach {
         evidence: &mut impl FlowEvidence,
         filter: &FlowFilter,
     ) -> Result<(), SymbolUnavailableReason> {
+        self.budget.charge(0)?;
         let visit = self.nodes[index].visit.clone();
         let outside = visit.revision.is_some() || self.end.accepts_name(&visit);
         if outside && filter.direction == TraversalDirection::Out {
@@ -297,12 +378,27 @@ impl Reach {
             return Ok(());
         }
         let claims = evidence.claims(&visit, filter.direction)?;
+        for record in &claims.records {
+            self.budget.record(record)?;
+            self.budget.charge(
+                std::mem::size_of::<Node>()
+                    + std::mem::size_of::<VisitKey>()
+                    + std::mem::size_of::<Hop>(),
+            )?;
+            if self.open
+                && record.target.source.is_none()
+                && evidence.outside(&record.target.symbol)
+            {
+                self.end.external.insert(record.target.symbol.clone());
+                self.end.by_name = true;
+            }
+        }
         self.covered &= claims.complete;
         let hops = match filter.direction {
             TraversalDirection::Out => hops(&visit, claims, filter, self),
             TraversalDirection::In => callers(&visit, claims, filter, self),
         };
-        self.nodes[index].hops = hops;
+        self.nodes[index].hops = hops?;
         Ok(())
     }
 
@@ -350,31 +446,141 @@ pub fn walk(
     filter: &FlowFilter,
     ends_at: Option<Instant>,
 ) -> Result<FlowWalk, SymbolUnavailableReason> {
-    let (mut reach, mut origins) = Reach::from_starts(starts);
-    reach.end = end.clone();
-    let mut queue = origins.iter().copied().collect::<VecDeque<_>>();
-    let mut read = BTreeSet::new();
-    while let Some(index) = queue.pop_front() {
-        if !read.insert(index) {
-            continue;
-        }
-        reach.expand(index, evidence, filter)?;
-        queue.extend(reach.nodes[index].hops.iter().map(|hop| hop.to));
-    }
-    for index in 0..reach.nodes.len() {
-        let mut hops = std::mem::take(&mut reach.nodes[index].hops);
-        hops.sort_by_key(|hop| (reach.nodes[hop.to].visit.key(), hop.kind.clone()));
-        reach.nodes[index].hops = hops;
-    }
-    origins.sort_by_key(|origin| reach.nodes[*origin].visit.key());
-    let (flows, total) = list_flows(&reach, &origins, end, limits, ends_at)?;
+    let traversal = DirectedTraversal::read(starts, Some(end), evidence, filter)?;
+    let DirectedTraversal { reach, origins, .. } = traversal;
+    let (flows, total) = list_flows(&reach, &origins, Some(end), limits, ends_at)?;
     Ok(FlowWalk {
         flows,
-        visited: read.len(),
+        visited: reach.nodes.len(),
         stopped: reach.stopped,
         covered: reach.covered,
         total,
     })
+}
+
+/// Directed call paths from the supplied visits to an endpoint or the ends of branches.
+pub struct DirectedTraversal {
+    reach: Reach,
+    origins: Vec<usize>,
+    incoming: bool,
+    open: bool,
+}
+
+impl DirectedTraversal {
+    /// Reads each reachable visit once, using the same evidence as the flows tool.
+    ///
+    /// # Errors
+    /// Returns unreadable evidence.
+    pub fn read(
+        starts: Vec<OccurrenceTarget>,
+        end: Option<&FlowEnd>,
+        evidence: &mut impl FlowEvidence,
+        filter: &FlowFilter,
+    ) -> Result<Self, SymbolUnavailableReason> {
+        let budget = evidence.budget();
+        budget.charge(
+            starts
+                .len()
+                .saturating_mul(std::mem::size_of::<Node>() + std::mem::size_of::<VisitKey>()),
+        )?;
+        let (mut reach, mut origins) = Reach::from_starts(starts);
+        reach.budget = budget;
+        reach.open = end.is_none();
+        reach.end = end.cloned().unwrap_or_default();
+        let mut queue = origins.iter().copied().collect::<VecDeque<_>>();
+        let mut read = BTreeSet::new();
+        while let Some(index) = queue.pop_front() {
+            if !read.insert(index) {
+                continue;
+            }
+            reach.expand(index, evidence, filter)?;
+            for hop in &reach.nodes[index].hops {
+                reach.budget.charge(size_of::<usize>())?;
+                queue.push_back(hop.to);
+            }
+        }
+        for index in 0..reach.nodes.len() {
+            let mut hops = std::mem::take(&mut reach.nodes[index].hops);
+            let mut sorted = BTreeMap::new();
+            for hop in hops.drain(..) {
+                reach.budget.charge(std::mem::size_of::<VisitKey>())?;
+                sorted.insert((reach.nodes[hop.to].visit.key(), hop.kind.clone()), hop);
+            }
+            reach.nodes[index].hops = sorted.into_values().collect();
+        }
+        let mut ordered = BTreeMap::new();
+        for origin in origins.drain(..) {
+            reach.budget.charge(size_of::<VisitKey>())?;
+            ordered.insert(reach.nodes[origin].visit.key(), origin);
+        }
+        origins.extend(ordered.into_values());
+        Ok(Self {
+            reach,
+            origins,
+            incoming: filter.direction == TraversalDirection::In,
+            open: end.is_none(),
+        })
+    }
+
+    /// Addresses whose engine claims can contribute to these paths.
+    pub fn inputs(&self) -> impl Iterator<Item = &SymbolAddress> {
+        self.reach.nodes.iter().map(|node| &node.visit.symbol)
+    }
+
+    /// Returns a page in caller to callee order with the evidence of each hop.
+    ///
+    /// # Errors
+    /// Returns a bound error when the walk ends before the page is full.
+    pub fn page(
+        self,
+        limits: FlowWalkLimits,
+        ends_at: Option<Instant>,
+    ) -> Result<RankedFlows, SymbolUnavailableReason> {
+        let reach = self.reach;
+        let (flows, total) = list_flows(
+            &reach,
+            &self.origins,
+            (!self.open).then_some(&reach.end),
+            limits,
+            ends_at,
+        )?;
+        let mut paths = Vec::new();
+        for mut steps in flows {
+            let mut claims = Vec::new();
+            for pair in steps.windows(2) {
+                let from = reach.index[&pair[0].visit.key()];
+                let to = reach.index[&pair[1].visit.key()];
+                let hop = reach.nodes[from]
+                    .hops
+                    .iter()
+                    .find(|hop| hop.to == to && Some(&hop.kind) == pair[1].kind.as_ref())
+                    .ok_or(SymbolUnavailableReason::Selection)?;
+                for record in &hop.claims {
+                    reach.budget.record(record)?;
+                }
+                claims.push(hop.claims.clone());
+            }
+            if self.incoming {
+                steps.reverse();
+                claims.reverse();
+                let mut kind = None;
+                for step in &mut steps {
+                    std::mem::swap(&mut step.kind, &mut kind);
+                }
+            }
+            paths.push(RankedFlow {
+                steps,
+                claims,
+                score: 1.0,
+            });
+        }
+        Ok(RankedFlows {
+            paths,
+            more: total.is_none_or(|total| total > limits.skip.saturating_add(limits.flows_max)),
+            stopped: reach.stopped,
+            covered: reach.covered,
+        })
+    }
 }
 
 /// Bounds of one reach.
@@ -515,16 +721,18 @@ fn deferred(visit: &OccurrenceTarget, scopes: &[SourceAddress], record: &StoredO
 /// Claims grouped by physical occurrence: the same unit and the same occurrence key.
 fn occurrences(
     records: impl Iterator<Item = StoredOccurrence>,
-) -> BTreeMap<(String, String), Vec<StoredOccurrence>> {
+    budget: &FlowBudget,
+) -> Result<BTreeMap<(String, String), Vec<StoredOccurrence>>, SymbolUnavailableReason> {
     let mut occurrences = BTreeMap::<(String, String), Vec<StoredOccurrence>>::new();
     for record in records {
+        budget.charge(0)?;
         let key = (
             record.source.without_range().to_string(),
             record.key.clone(),
         );
         occurrences.entry(key).or_default().push(record);
     }
-    occurrences
+    Ok(occurrences)
 }
 
 /// Outgoing hops from `visit` over its owned claims, one group per physical occurrence.
@@ -533,7 +741,7 @@ fn hops(
     claims: VisitClaims,
     filter: &FlowFilter,
     reach: &mut Reach,
-) -> Vec<Hop> {
+) -> Result<Vec<Hop>, SymbolUnavailableReason> {
     let VisitClaims {
         records, scopes, ..
     } = claims;
@@ -541,7 +749,8 @@ fn hops(
         filter.follows(record) && visit.owns(record) && !deferred(visit, &scopes, record)
     });
     let mut hops = Vec::new();
-    for claims in occurrences(owned).into_values() {
+    for claims in occurrences(owned, &reach.budget)?.into_values() {
+        reach.budget.charge(0)?;
         if library_disagreement(&claims, &reach.end) {
             reach.stop(visit, claims);
             continue;
@@ -577,7 +786,7 @@ fn hops(
             Err(_) => reach.stop(visit, claims),
         }
     }
-    sorted(hops)
+    sorted(hops, &reach.budget)
 }
 
 /// After library aliases have been joined, an engine cannot establish a different
@@ -638,23 +847,28 @@ fn callers(
     claims: VisitClaims,
     filter: &FlowFilter,
     reach: &mut Reach,
-) -> Vec<Hop> {
+) -> Result<Vec<Hop>, SymbolUnavailableReason> {
     let VisitClaims {
         records, scopes, ..
     } = claims;
     let followed = records.into_iter().filter(|record| filter.follows(record));
     let mut hops = Vec::new();
-    for claims in occurrences(followed).into_values() {
+    for claims in occurrences(followed, &reach.budget)?.into_values() {
+        reach.budget.charge(0)?;
         if !claims.iter().any(|record| visit.entered_by(record)) {
             continue;
         }
-        let Ok(targets) = established(&claims) else {
-            reach.stop(visit, claims);
-            continue;
-        };
-        let key = visit.key();
-        if !targets.iter().any(|(_, target)| target.key() == key) {
-            continue;
+        match established(&claims) {
+            Ok(targets)
+                if targets
+                    .iter()
+                    .any(|(_, target)| target.key() == visit.key()) => {}
+            Ok(_) => continue,
+            Err(StopCause::NoEstablishedTarget) if names_end(&claims, &reach.end) => {}
+            Err(_) => {
+                reach.stop(visit, claims);
+                continue;
+            }
         }
         for record in claims.iter().filter(|record| visit.entered_by(record)) {
             let Some(owner) = &record.owner else {
@@ -684,20 +898,26 @@ fn callers(
             });
         }
     }
-    sorted(hops)
+    sorted(hops, &reach.budget)
 }
 
 /// Hops in visit order, each distinct hop once with every claim that establishes it.
-fn sorted(mut hops: Vec<Hop>) -> Vec<Hop> {
-    hops.sort_by(|left, right| (left.to, &left.kind).cmp(&(right.to, &right.kind)));
-    hops.dedup_by(|later, kept| {
-        let same = later.to == kept.to && later.kind == kept.kind;
-        if same {
-            kept.claims.append(&mut later.claims);
-        }
-        same
-    });
-    hops
+fn sorted(hops: Vec<Hop>, budget: &FlowBudget) -> Result<Vec<Hop>, SymbolUnavailableReason> {
+    let mut groups = BTreeMap::<(usize, ExactKind), Vec<StoredOccurrence>>::new();
+    for mut hop in hops {
+        budget.charge(size_of::<Hop>())?;
+        groups
+            .entry((hop.to, hop.kind))
+            .or_default()
+            .append(&mut hop.claims);
+    }
+    groups
+        .into_iter()
+        .map(|((to, kind), claims)| {
+            budget.charge(0)?;
+            Ok(Hop { kind, to, claims })
+        })
+        .collect()
 }
 
 /// Whether `claim` establishes its relation: a resolved claim always, a syntax claim only for
@@ -842,14 +1062,14 @@ impl Path {
 fn list_flows(
     reach: &Reach,
     origins: &[usize],
-    end: &FlowEnd,
+    end: Option<&FlowEnd>,
     limits: FlowWalkLimits,
     ends_at: Option<Instant>,
 ) -> Result<(Vec<Vec<WalkStep>>, Option<usize>), SymbolUnavailableReason> {
     if limits.flows_max == 0 {
         return Err(SymbolUnavailableReason::Selection);
     }
-    let distances = distances_to_end(reach, end);
+    let distances = distances_to_end(reach, end)?;
     let mut path = Path::over(reach.nodes.len());
     let mut flows = Vec::new();
     let mut found = 0_usize;
@@ -864,6 +1084,7 @@ fn list_flows(
                     path.pop();
                     continue;
                 };
+                reach.budget.charge(0)?;
                 steps += 1;
                 let late = steps.is_multiple_of(FLOW_STEPS_PER_CLOCK_READ)
                     && ends_at.is_some_and(|ends_at| Instant::now() >= ends_at);
@@ -875,10 +1096,29 @@ fn list_flows(
                     };
                 }
                 let nodes = path.nodes.len() + 1;
+                // An open path closes at its first repeated visit. It has the
+                // same final hop as a tool walk to that repeated endpoint.
+                if end.is_none() && path.held[hop.to] {
+                    if nodes == walked {
+                        found += 1;
+                        if found > limits.skip && flows.len() < limits.flows_max {
+                            reach
+                                .budget
+                                .charge(nodes.saturating_mul(std::mem::size_of::<WalkStep>()))?;
+                            flows.push(path.steps(reach));
+                        }
+                    } else if nodes > walked {
+                        length = length.into_iter().chain([nodes]).min();
+                    }
+                    continue;
+                }
                 match distances[hop.to] {
                     Some(0) if nodes == walked => {
                         found += 1;
                         if found > limits.skip && flows.len() < limits.flows_max {
+                            reach
+                                .budget
+                                .charge(nodes.saturating_mul(std::mem::size_of::<WalkStep>()))?;
                             flows.push(path.steps(reach));
                         }
                     }
@@ -923,35 +1163,65 @@ impl Partial {
 
 /// Fewest hops from each node to a visit `end` accepts, zero for an accepted one; `None`
 /// where no path leads.
-fn distances_to_end(reach: &Reach, end: &FlowEnd) -> Vec<Option<usize>> {
+fn distances_to_end(
+    reach: &Reach,
+    end: Option<&FlowEnd>,
+) -> Result<Vec<Option<usize>>, SymbolUnavailableReason> {
+    reach.budget.charge(reach.nodes.len().saturating_mul(96))?;
     let mut callers = BTreeMap::<usize, Vec<usize>>::new();
     for (index, node) in reach.nodes.iter().enumerate() {
         for hop in &node.hops {
+            reach.budget.charge(3 * std::mem::size_of::<usize>())?;
             callers.entry(hop.to).or_default().push(index);
         }
     }
     let mut distances = vec![None; reach.nodes.len()];
-    let mut queue = reach
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, node)| end.accepts(&node.visit))
-        .map(|(index, _)| (index, 0))
-        .collect::<VecDeque<_>>();
+    let mut queue = VecDeque::new();
+    for (index, node) in reach.nodes.iter().enumerate() {
+        reach.budget.charge(0)?;
+        if end.map_or_else(|| node.hops.is_empty(), |end| end.accepts(&node.visit)) {
+            queue.push_back((index, 0));
+        }
+    }
+    if end.is_none() {
+        // Peel acyclic prefixes. Only a node that still has an incoming
+        // edge can close a cycle. One more hop is a safe lower bound there.
+        let mut incoming = vec![0usize; reach.nodes.len()];
+        for (&node, from) in &callers {
+            incoming[node] = from.len();
+        }
+        let mut roots = incoming
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &n)| (n == 0).then_some(i))
+            .collect::<Vec<_>>();
+        while let Some(root) = roots.pop() {
+            for hop in &reach.nodes[root].hops {
+                reach.budget.charge(0)?;
+                incoming[hop.to] -= 1;
+                if incoming[hop.to] == 0 {
+                    roots.push(hop.to);
+                }
+            }
+        }
+        for (index, count) in incoming.into_iter().enumerate() {
+            if count != 0 && !reach.nodes[index].hops.is_empty() {
+                queue.push_back((index, 1));
+            }
+        }
+    }
     while let Some((index, distance)) = queue.pop_front() {
+        reach.budget.charge(0)?;
         if distances[index].is_some() {
             continue;
         }
         distances[index] = Some(distance);
-        queue.extend(
-            callers
-                .get(&index)
-                .into_iter()
-                .flatten()
-                .map(|caller| (*caller, distance + 1)),
-        );
+        for caller in callers.get(&index).into_iter().flatten() {
+            reach.budget.charge(0)?;
+            queue.push_back((*caller, distance + 1));
+        }
     }
-    distances
+    Ok(distances)
 }
 
 #[cfg(test)]

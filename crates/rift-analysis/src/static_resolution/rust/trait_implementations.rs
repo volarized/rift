@@ -286,8 +286,6 @@ impl<'source> Namespaces<'source> {
             .into_iter()
             .chain(target.as_deref().map(|name| (pointer.as_str(), name)));
         for (shape, name) in shapes {
-            // The dependencies and the tested crate share one lookup allowance.
-            let mut remaining = super::value_types::IMPORTS_READ_MAX;
             let mut prefixes = vec![pointer_prefix(shape, 0, member, name)];
             if let Some(key) = test_crate {
                 let mut local = pointer_prefix(shape, 1, member, name);
@@ -313,11 +311,6 @@ impl<'source> Namespaces<'source> {
                     if build == 0 && test_crate == Some(path[4].as_str()) {
                         continue;
                     }
-                    if remaining == 0 {
-                        work.rust_owners.end_walk(file, "pointer traits");
-                        return true;
-                    }
-                    remaining -= 1;
                     let Some(declared) = self.declared(Namespace::Type, &path[7..]).target() else {
                         return true;
                     };

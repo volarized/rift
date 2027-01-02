@@ -925,11 +925,13 @@ fn log_unread_object_format(root: &Path, error: &gix::Error) {
 
 /// Looks through folders alone: a gitlink belongs to another object store.
 pub(crate) fn entry_named(tree: &gix::Tree<'_>, path: &str) -> gix::Result<Option<StoredEntry>> {
-    let mut tree = tree.clone();
+    // A cloned root would return a new buffer to the repository on every walk.
+    // Borrow it and load only the folders below it.
+    let mut folder = None;
     let mut stored = String::new();
     let mut names = path.split('/').peekable();
     while let Some(name) = names.next() {
-        let Some(entry) = tree.lookup_entry([name.as_bytes()])? else {
+        let Some(entry) = folder.as_ref().unwrap_or(tree).find_entry(name) else {
             return Ok(None);
         };
         if !stored.is_empty() {
@@ -943,7 +945,7 @@ pub(crate) fn entry_named(tree: &gix::Tree<'_>, path: &str) -> gix::Result<Optio
                 id: entry.object_id(),
             }));
         }
-        tree = entry.object().and_then(gix::Object::try_into_tree)?;
+        folder = Some(entry.object().and_then(gix::Object::try_into_tree)?);
     }
     Ok(None)
 }

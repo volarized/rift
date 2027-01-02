@@ -207,7 +207,9 @@ async def check_missing_executable(client: Client, name: str) -> None:
             configuration,
         ],
     )
-    hit = await symbol_hit(client, "beacon_cold")
+    # The crate root and the function now share the name from Cargo.toml.
+    function = "rift://symbol/rust/beacon_cold#beacon_cold"
+    hit = await symbol_hit(client, "beacon_cold", identity=function)
     try:
         await incoming_references(client, symbol_fqdn(hit))
     except ToolFailure as launch_error:
@@ -228,9 +230,9 @@ async def check_missing_executable(client: Client, name: str) -> None:
         )
     else:
         raise AssertionError("missing configured engine answered references")
+    after = await symbol_hit(client, "beacon_cold", identity=function)
     require(
-        literal(await symbol_hit(client, "beacon_cold"), "source")
-        == SOURCE.rstrip("\n"),
+        literal(after, "source") == SOURCE.rstrip("\n"),
         "engine failure removed syntax reads",
     )
     logs = await container_logs(
@@ -321,7 +323,9 @@ def container_evidence(name: str, proxy_log: Path, started: str) -> list[str]:
     return notes
 
 
-async def check_coldstart(binary: Path, image: str, version: str | None = None) -> None:
+async def check_coldstart(
+    binary: Path, directory: Path, image: str, version: str | None = None
+) -> None:
     """Run supplied bytes under Docker and remove the container on every outcome."""
     async with gate_deadline("coldstart", COLDSTART_SECONDS):
         require(binary.is_file(), f"Linux binary does not exist: {binary}")
@@ -360,7 +364,7 @@ async def check_coldstart(binary: Path, image: str, version: str | None = None) 
             START,
         )
         failure: BaseException | None = None
-        proxy_log = retained_directory("coldstart") / "proxy.log"
+        proxy_log = retained_directory(directory) / "proxy.log"
         started = utc_now()
         try:
             command.with_timeout(START_SECONDS).with_deadline(
