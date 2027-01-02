@@ -70,6 +70,7 @@ EXPECTED_EDGES = {
     "rift-analysis -> rift-tracing",
     "rift-index -> rift-analysis",
     "rift-index -> rift-core",
+    "rift-index -> rift-dependency",
     "rift-index -> rift-history",
     "rift-index -> rift-protocol",
     "rift-index -> rift-provider",

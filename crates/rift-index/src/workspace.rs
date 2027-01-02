@@ -5,6 +5,7 @@ mod ignore_rules;
 mod layers;
 mod names;
 mod overlay;
+mod python_imports;
 mod release;
 mod revision;
 mod symbol_view;
@@ -52,7 +53,8 @@ use rift_core::{
     ProjectPath, ProviderId, SourceVisibility, TextFileInclusion,
 };
 use rift_error::{ErrorSlug, RiftError, ctx, errors};
-use rift_protocol::configuration::{LargeFileStrategy, SyntaxConfiguration};
+use rift_protocol::configuration::{ByteSize, LargeFileStrategy, SyntaxConfiguration};
+use rift_protocol::dependencies::DependenciesCollectionConfiguration;
 use rift_protocol::documentation::{
     DocumentationBlock, DocumentationContentIdentity, DocumentationSourceIdentity,
     DocumentationWarning,
@@ -119,6 +121,7 @@ pub struct WorkspaceIndexLimits {
     file_bytes_max: Option<usize>,
     workspace_bytes_max: usize,
     directory_depth_max: usize,
+    record_size: ByteSize,
     syntax: SyntaxLimits,
 }
 
@@ -139,7 +142,7 @@ impl WorkspaceIndexLimits {
             file_bytes_max: Some(file_bytes_max),
             workspace_bytes_max,
             directory_depth_max,
-            syntax: SyntaxLimits::default().for_index(),
+            ..Self::default()
         }
         .validated()
     }
@@ -222,6 +225,15 @@ impl WorkspaceIndexLimits {
         self.workspace_bytes_max
     }
 
+    /// Uses the accepted dependency collection bound for installed Python metadata.
+    #[must_use]
+    pub const fn with_record_size(self, record_size: ByteSize) -> Self {
+        Self {
+            record_size,
+            ..self
+        }
+    }
+
     /// Applies the syntax bounds to each part of an indexed source.
     #[must_use]
     pub const fn with_syntax(self, syntax: SyntaxLimits) -> Self {
@@ -277,6 +289,7 @@ impl Default for WorkspaceIndexLimits {
                 rift_protocol::source::SOURCE_DIRECTORY_DEPTH_DEFAULT,
             )
             .unwrap_or(usize::MAX),
+            record_size: DependenciesCollectionConfiguration::default().record_size,
             syntax: SyntaxLimits::default().for_index(),
         }
     }
@@ -1781,6 +1794,7 @@ pub(crate) struct IndexContents {
     files: LayeredMap<Arc<IndexedFile>>,
     text_files: LayeredMap<Arc<TextSourceFile>>,
     framework_sources: BTreeMap<ProjectPath, Arc<TextSourceFile>>,
+    python_imports: Arc<python_imports::Capture>,
     build_path_requests: BTreeSet<rift_protocol::read::ProjectPath>,
     build_paths:
         BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>>,
@@ -1883,13 +1897,17 @@ impl IndexContents {
         limits: WorkspaceIndexLimits,
         (content_cache, cancelled): (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
     ) -> Result<(), RiftError> {
-        let inputs = BuildInputs::collect(
+        let inputs = self.build_inputs();
+        self.observe_inputs(root, limits, (content_cache, cancelled), &inputs, None)
+    }
+
+    fn build_inputs(&self) -> BuildInputs {
+        BuildInputs::collect(
             &self.files,
             &self.text_files,
             self.framework_sources.iter(),
             self.left_out.iter(),
-        );
-        self.observe_inputs(root, limits, (content_cache, cancelled), &inputs)
+        )
     }
 
     fn observe_inputs(
@@ -1898,6 +1916,7 @@ impl IndexContents {
         limits: WorkspaceIndexLimits,
         (content_cache, cancelled): (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
         inputs: &BuildInputs,
+        changes: Option<&PathChanges>,
     ) -> Result<(), RiftError> {
         let paths = self.requested_build_paths(
             root,
@@ -1906,6 +1925,13 @@ impl IndexContents {
             &|_| true,
             inputs,
         )?;
+        // A named edit carries this checkout's capture. Excluded metadata is
+        // watched separately and a changed observation requires a full scan.
+        if changes.is_none_or(python_imports::affected) {
+            self.python_imports = Arc::new(python_imports::capture(
+                root, self, inputs, limits, cancelled,
+            )?);
+        }
         self.build_paths = observed_build_paths(root, &paths, limits, cancelled)?;
         self.build_path_requests = paths;
         Ok(())
@@ -1923,21 +1949,15 @@ impl IndexContents {
         content_cache: &WorkspaceContentCache,
         states: &crate::revision::BuildPathStates<'_>,
     ) -> Result<(), RiftError> {
-        let is_python =
-            |manifest: &ProjectPath| manifest.as_str().rsplit('/').next() == Some("pyproject.toml");
-        let inputs = BuildInputs::collect(
-            &self.files,
-            &self.text_files,
-            self.framework_sources.iter(),
-            self.left_out.iter(),
-        );
+        let inputs = self.build_inputs();
         let paths = self.requested_build_paths(
             root,
             limits,
             (content_cache, &|| false),
-            &is_python,
+            &python_imports::is_manifest,
             &inputs,
         )?;
+        self.python_imports = Arc::default();
         self.build_paths = states(&paths);
         self.build_path_requests = paths;
         Ok(())
@@ -3223,6 +3243,7 @@ impl IndexContents {
             files: index.files.flattened().into_owned().into(),
             text_files: index.text_files.flattened().into_owned().into(),
             framework_sources: index.framework_sources.flattened().into_owned(),
+            python_imports: Arc::clone(&index.python_imports),
             build_path_requests: index.build_path_requests.clone(),
             build_paths: index.build_paths.clone(),
             raw_syntax: index.raw_syntax.flattened().into_owned(),
@@ -3261,6 +3282,7 @@ impl IndexContents {
                 |base| LayeredMap::over(BTreeMap::new(), base, &hidden, |held| &held.text_files),
             ),
             framework_sources: index.framework_sources.flattened().into_owned(),
+            python_imports: Arc::clone(&index.python_imports),
             build_path_requests: index.build_path_requests.clone(),
             build_paths: index.build_paths.clone(),
             raw_syntax: index.raw_syntax.flattened().into_owned(),
@@ -3978,6 +4000,7 @@ pub struct WorkspaceIndex {
     files: LayeredMap<Arc<IndexedFile>>,
     text_files: LayeredMap<Arc<TextSourceFile>>,
     framework_sources: LayeredMap<Arc<TextSourceFile>>,
+    python_imports: Arc<python_imports::Capture>,
     build_path_requests: BTreeSet<rift_protocol::read::ProjectPath>,
     build_paths:
         BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>>,
@@ -4484,6 +4507,7 @@ impl WorkspaceIndex {
                 .iter()
                 .map(|(path, _)| path)
                 .eq(previous.files.iter().map(|(path, _)| path))
+            && self.python_imports == previous.python_imports
             && self.observed_builds() == previous.observed_builds()
     }
 
@@ -4620,6 +4644,7 @@ impl WorkspaceIndex {
             files: built.files.into(),
             text_files: built.text_files.into(),
             framework_sources: built.framework_sources.into(),
+            python_imports: built.python_imports,
             build_path_requests: built.build_path_requests,
             build_paths: built.build_paths,
             raw_syntax: built.raw_syntax.into(),
@@ -4872,21 +4897,13 @@ impl WorkspaceIndex {
         let same_text = contents.indexes_as(self, changes);
         let read_proof = self.read_proof.extended(read.proof());
         let frameworks = self.incremental_frameworks(&mut contents, changes, cancelled)?;
-        rift_tracing::traced!(
-            component = "index",
-            operation = "index.incremental_build_paths",
-            {
-                contents.capture_build_paths(
-                    &self.root,
-                    self.limits,
-                    (&self.content_cache, cancelled),
-                )
-            }
-        )?;
+        let inputs = contents.build_inputs();
+        self.incremental_build_paths(&mut contents, &inputs, changes, cancelled)?;
         let BuiltContents {
             files,
             text_files,
             framework_sources,
+            python_imports,
             build_path_requests,
             build_paths,
             raw_syntax,
@@ -4917,8 +4934,10 @@ impl WorkspaceIndex {
         let candidate_reads = self
             .candidate_reads
             .after(self.semantics.graph(), semantics.graph());
-        let text_revision =
-            self.text_revision_at(revision, same_text && build_paths == self.build_paths);
+        let text_revision = self.text_revision_at(
+            revision,
+            same_text && build_paths == self.build_paths && python_imports == self.python_imports,
+        );
         Ok(Self {
             layer: IndexLayer::Whole,
             root: self.root.clone(),
@@ -4926,6 +4945,7 @@ impl WorkspaceIndex {
             files: files.into(),
             text_files: text_files.into(),
             framework_sources: framework_sources.into(),
+            python_imports,
             build_path_requests,
             build_paths,
             raw_syntax: raw_syntax.into(),
@@ -5002,6 +5022,7 @@ impl WorkspaceIndex {
             root: self.root.clone(),
             owner: self.owner.clone(),
             build_inputs: OnceLock::new(),
+            python_imports: Arc::clone(&self.python_imports),
             build_path_requests: self.build_path_requests.clone(),
             build_paths: self.build_paths.clone(),
             composition: self.composition.clone(),
@@ -5028,6 +5049,28 @@ impl WorkspaceIndex {
             warnings: self.warnings.clone(),
             leftover: release::Leftover::default(),
         })
+    }
+
+    fn incremental_build_paths(
+        &self,
+        contents: &mut IndexContents,
+        inputs: &BuildInputs,
+        changes: &PathChanges,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), RiftError> {
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.incremental_build_paths",
+            {
+                contents.observe_inputs(
+                    &self.root,
+                    self.limits,
+                    (&self.content_cache, cancelled),
+                    inputs,
+                    Some(changes),
+                )
+            }
+        )
     }
 
     /// Builds the next index of this checkout as [`Self::rebuilt_cancellable`] does, and
@@ -5138,18 +5181,7 @@ impl WorkspaceIndex {
             inherits_reads: same_base && self.under().is_none(),
             resolved: None,
         };
-        rift_tracing::traced!(
-            component = "index",
-            operation = "index.incremental_build_paths",
-            {
-                contents.observe_inputs(
-                    &self.root,
-                    self.limits,
-                    (&self.content_cache, cancelled),
-                    &inputs,
-                )
-            }
-        )?;
+        self.incremental_build_paths(&mut contents, &inputs, changes, cancelled)?;
         let mut rebuilt = Self::built_over(
             base,
             (self.root.clone(), self.owner.clone()),
@@ -5206,7 +5238,10 @@ impl WorkspaceIndex {
         if same_tree {
             rebuilt.revision = self.revision;
         }
-        if same_text && rebuilt.observed_builds() == self.observed_builds() {
+        if same_text
+            && rebuilt.python_imports == self.python_imports
+            && rebuilt.observed_builds() == self.observed_builds()
+        {
             rebuilt.text_revision = self.text_revision;
         }
         Ok(rebuilt)
@@ -5658,6 +5693,7 @@ impl WorkspaceIndex {
             files: built.files.into(),
             text_files: built.text_files.into(),
             framework_sources: built.framework_sources.into(),
+            python_imports: built.python_imports,
             build_path_requests: built.build_path_requests,
             build_paths: built.build_paths,
             raw_syntax: built.raw_syntax.into(),
@@ -5737,6 +5773,12 @@ impl WorkspaceIndex {
     #[must_use]
     pub fn lexical_projection_changes(&self) -> &[ProjectPath] {
         &self.lexical_projection_changes
+    }
+
+    /// Metadata files and directory listings consulted for Python imports.
+    #[must_use]
+    pub fn python_inputs(&self) -> &BTreeMap<PathBuf, Option<FileStat>> {
+        &self.python_imports.observed
     }
 
     /// Paths whose captured entry kinds decide the Python import roots.
@@ -9057,6 +9099,7 @@ struct BuiltContents {
     files: BTreeMap<ProjectPath, Arc<IndexedFile>>,
     text_files: BTreeMap<ProjectPath, Arc<TextSourceFile>>,
     framework_sources: BTreeMap<ProjectPath, Arc<TextSourceFile>>,
+    python_imports: Arc<python_imports::Capture>,
     build_path_requests: BTreeSet<rift_protocol::read::ProjectPath>,
     build_paths:
         BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>>,
@@ -9250,6 +9293,7 @@ fn prepare_leaf_placements(
         base.files.len() - files.len(),
         inputs.source_bytes - replaced - configured,
     )?
+    .with_python_imports(&contents.python_imports.projects)
     .with_build_paths(&contents.build_paths)?
     .with_cancellation(cancelled)
     .with_resolution_paths(resolution.paths)
@@ -9293,6 +9337,22 @@ fn placement_metadata(contents: &IndexContents) -> Vec<rift_analysis::PackageSou
         .collect()
 }
 
+/// A stopped preparation can return through several callers that check why
+/// it stopped. Preserve the first cancellation as they unwind.
+fn remember_cancellation(cancelled: &(dyn Fn() -> bool + Sync)) -> impl Fn() -> bool + Sync {
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    move || {
+        if stopped.load(Ordering::Relaxed) {
+            return true;
+        }
+        let stop = cancelled();
+        if stop {
+            stopped.store(true, Ordering::Relaxed);
+        }
+        stop
+    }
+}
+
 fn captured_project_semantics(
     owner: &SymbolNamespace,
     contents: &IndexContents,
@@ -9301,6 +9361,7 @@ fn captured_project_semantics(
     (content_cache, cancelled): (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
     resolution: Resolution<'_>,
 ) -> Result<ProjectSemanticsAdmission, RiftError> {
+    let cancelled = &remember_cancellation(cancelled);
     let revision = next_semantic_revision()?;
     let documents = contents.files.values().map(Arc::as_ref).collect::<Vec<_>>();
 
@@ -9330,12 +9391,8 @@ fn captured_project_semantics(
     };
     // A tree can differ from its base by the files it lost alone. Then no document is built,
     // and the files it shares are still placed: one of them can publish a lost name.
-    let shared = contents
-        .shared
-        .differs
-        .then(|| placing.first().copied())
-        .flatten();
-    let Some(first) = documents.first().copied().or(shared) else {
+    let shared = placing.first().filter(|_| contents.shared.differs);
+    let Some(first) = documents.first().or(shared) else {
         return rift_tracing::traced!(
             component = "index",
             operation = "WorkspaceSemantics::build_project_facts",
@@ -9381,6 +9438,7 @@ fn captured_project_semantics(
             limits.syntax(),
         ),
     )?
+    .with_python_imports(&contents.python_imports.projects)
     .with_build_paths(&contents.build_paths)?
     .with_cancellation(cancelled)
     .with_resolution_paths(resolution.paths)
@@ -9391,8 +9449,8 @@ fn captured_project_semantics(
         component = "index",
         operation = "index.prepare_semantics",
         {
-            WorkspaceSemantics::prepare_captured_project_facts_after(
-                input, &documents, revision, previous,
+            WorkspaceSemantics::prepare_captured_project_facts_cancellable(
+                input, &documents, revision, previous, cancelled,
             )
         }
     )?;
@@ -9573,6 +9631,7 @@ fn built_contents_resolving(
                             files,
                             text_files,
                             framework_sources,
+                            python_imports,
                             build_path_requests,
                             build_paths,
                             raw_syntax,
@@ -9596,6 +9655,7 @@ fn built_contents_resolving(
                                 text_files.materialized()
                             },
                             framework_sources,
+                            python_imports,
                             build_path_requests,
                             build_paths,
                             raw_syntax,
@@ -24351,9 +24411,11 @@ mod tests {
         // and symbol document boundaries in the order a complete rebuild reaches them.
         // The build-path step looks once at each build manifest; this one names its library,
         // so it asks for no path to look at.
-        // Static resolution also checks before its group, at the ordered join of
-        // the one file and before resolving the remaining references.
-        const CHECKS: usize = 12;
+        // Preparation checks the selected documents and their admission, then the
+        // prepared Python tables. Static resolution checks before the group, at the
+        // ordered join and before the remaining references. Publication checks again
+        // before returning the completed semantics.
+        const CHECKS: usize = 19;
         const MANIFEST: &str =
             "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"a.rs\"\n";
 

@@ -2905,3 +2905,46 @@ async fn an_installed_target_on_a_later_search_page_accepts_incoming_edges() -> 
     task.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn installed_pyyaml_without_a_lockfile_names_the_import_and_call() -> TestResult {
+    for (metadata, text) in [
+        ("RECORD", "yaml/__init__.py,,\n"),
+        ("top_level.txt", "yaml\n"),
+    ] {
+        let file = format!(".venv/lib/python3.12/site-packages/PyYAML-6.0.3.dist-info/{metadata}");
+        let (_directory, client, task) = served_workspace(
+            &[
+                (
+                    "pyproject.toml",
+                    "[project]\nname='app'\nversion='1'\ndependencies=['PyYAML==6.0.3']\n",
+                ),
+                (
+                    "app.py",
+                    "import yaml\ndef load(text): return yaml.safe_load(text)\n",
+                ),
+                (&file, text),
+            ],
+            Some("[source]\nexclude=['.venv/**']\n".to_owned()),
+        )
+        .await?;
+        captured_seed(&client, "load", "app.py").await?;
+        assert_edges(
+            &client,
+            "rift://symbol/python/app",
+            "imports",
+            &["rift://symbol/python/yaml"],
+        )
+        .await?;
+        assert_edges(
+            &client,
+            "rift://symbol/python/app#load",
+            "calls",
+            &["rift://symbol/python/yaml#safe_load"],
+        )
+        .await?;
+        client.cancel().await?;
+        task.await?;
+    }
+    Ok(())
+}

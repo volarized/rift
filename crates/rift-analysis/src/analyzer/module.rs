@@ -384,7 +384,9 @@ pub(crate) fn prepare_context(
         || typescript::prepare(input, selected),
         || rust::prepare(input, selected),
     );
-    finish_context(input, selected, prepared, rust, None).0
+    finish_context(input, selected, prepared, rust, None, &|| false)
+        .expect("package preparation cannot be cancelled")
+        .0
 }
 
 fn prepare_partitions<T: Send, R: Send>(
@@ -422,7 +424,8 @@ fn finish_context(
     mut prepared: PreparedModule,
     rust: PreparedModule,
     workspace: Option<&CapturedWorkspace<'_>>,
-) -> (PreparedModule, Option<Arc<PythonModuleCache>>) {
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(PreparedModule, Option<Arc<PythonModuleCache>>), rift_error::RiftError> {
     prepared.anchors.extend(rust.anchors);
     prepared.rust_package_root = rust.rust_package_root;
     prepared.rust_modules = rust.rust_modules;
@@ -454,8 +457,15 @@ fn finish_context(
         .collect::<BTreeMap<_, _>>();
     let python = prepare_python(input, selected, &captured, workspace, &mut prepared);
     jvm::prepare(input, selected, &mut prepared, workspace);
-    prepare_documents(input, selected, &captured, &mut prepared, workspace);
-    (prepared, python)
+    prepare_documents(
+        input,
+        selected,
+        &captured,
+        &mut prepared,
+        workspace,
+        cancelled,
+    )?;
+    Ok((prepared, python))
 }
 
 /// Places the Python files at their modules, with their re-exports. A captured file whose
@@ -476,7 +486,11 @@ fn prepare_python(
     }
     let mut roots = input.import_roots().to_vec();
     for root in python::import_roots(input) {
-        if !roots.iter().any(|accepted| {
+        if root.origin() == PackageImportRootOrigin::EggInfo {
+            // An explicit root also has to respect the archive's file inventory.
+            roots.clear();
+            roots.push(root);
+        } else if !roots.iter().any(|accepted| {
             accepted.prefix() == root.prefix() && accepted.modules() == root.modules()
         }) {
             roots.push(root);
@@ -549,9 +563,13 @@ fn prepare_documents(
     captured: &BTreeMap<&str, crate::PackageSource<'_>>,
     prepared: &mut PreparedModule,
     workspace: Option<&CapturedWorkspace<'_>>,
-) {
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(), rift_error::RiftError> {
     let mut reused = 0usize;
     for file in selected {
+        if cancelled() {
+            return rift_error::errors::index::workspace_cancelled().fail();
+        }
         let language = file.syntax.language();
         let document = matches!(
             ShippedLanguage::of(language),
@@ -611,6 +629,7 @@ fn prepare_documents(
         reused,
         "Prepared document modules"
     );
+    Ok(())
 }
 
 /// The module a selected Python file is imported as, or its script path when it has none.
@@ -779,13 +798,15 @@ fn selected_python_script(
                 })
         })
         && roots.iter().any(|root| {
-            !matches!(
-                root.origin(),
-                PackageImportRootOrigin::PyModules | PackageImportRootOrigin::Runtime
-            ) && python_path_under_root(root, directory).is_some_and(|relative| {
-                relative.split('/').all(python_identifier_is_valid)
-                    && python_root_contains_directory(root, &relative.replace('/', "."))
-            })
+            root.admits(path)
+                && !matches!(
+                    root.origin(),
+                    PackageImportRootOrigin::PyModules | PackageImportRootOrigin::Runtime
+                )
+                && python_path_under_root(root, directory).is_some_and(|relative| {
+                    relative.split('/').all(python_identifier_is_valid)
+                        && python_root_contains_directory(root, &relative.replace('/', "."))
+                })
         })
 }
 
@@ -833,6 +854,9 @@ fn python_module_with_inventory(
 ) -> Option<Vec<String>> {
     let mut modules = BTreeSet::new();
     for root in roots {
+        if !root.admits(path) {
+            continue;
+        }
         let Some(relative) = python_path_under_root(root, path) else {
             continue;
         };
@@ -908,6 +932,7 @@ fn python_root_contains_module(root: &PackageImportRoot, spelling: &str) -> bool
                             && root.setuptools_packages().contains(module)
                     }
                     PackageImportRootOrigin::Wheel
+                    | PackageImportRootOrigin::EggInfo
                     | PackageImportRootOrigin::Flit
                     | PackageImportRootOrigin::Pdm
                     | PackageImportRootOrigin::Runtime => member.is_some(),

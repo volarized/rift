@@ -421,6 +421,9 @@ impl PreparedProjectSemantics<'_> {
             });
         }
         let mut built = prepared.build_with_external(previous, None, static_inputs, artifacts)?;
+        if input.cancelled() {
+            return errors::index::workspace_cancelled().fail();
+        }
         built.semantics.outside_modules = self.outside_modules;
         built.semantics.rust_crates = self.rust_crates;
         built.semantics.apart = self.apart;
@@ -601,7 +604,8 @@ impl WorkspaceSemantics {
         selected: &[SelectedFile<'_>],
         documents: &[&IndexedFile],
         (previous, kept): (Option<&Self>, Option<&Self>),
-    ) -> CapturedModules {
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<CapturedModules, RiftError> {
         let base = input.tree().map(|tree| tree.base);
         let held = || {
             input
@@ -631,6 +635,7 @@ impl WorkspaceSemantics {
                         })
                     },
                 },
+                cancelled,
             )
         })
     }
@@ -745,6 +750,7 @@ impl WorkspaceSemantics {
         documents: &[&IndexedFile],
         previous: Option<&Self>,
         placed_before: Option<&Self>,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<PlacedModules, RiftError> {
         let tree = input.tree().map_or(documents, |tree| tree.documents);
         let kept = previous
@@ -757,10 +763,10 @@ impl WorkspaceSemantics {
             "ECMAScript placements decided"
         );
         let before = (previous, placed_before);
-        let placed = Self::placed_modules_keeping(input, documents, before, kept)?;
+        let placed = Self::placed_modules_keeping(input, documents, before, kept, cancelled)?;
         #[cfg(test)]
         if kept.is_some() {
-            let whole = Self::placed_modules_keeping(input, documents, before, None)?;
+            let whole = Self::placed_modules_keeping(input, documents, before, None, cancelled)?;
             placed.assert_same(&whole);
         }
         Ok(placed)
@@ -772,6 +778,7 @@ impl WorkspaceSemantics {
         documents: &[&IndexedFile],
         (previous, placed_before): (Option<&Self>, Option<&Self>),
         kept: Option<&Self>,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<PlacedModules, RiftError> {
         // Without a tree the documents are the whole of it.
         let tree = input.tree().map_or(documents, |tree| tree.documents);
@@ -781,7 +788,7 @@ impl WorkspaceSemantics {
             rust,
             typescript,
             python,
-        } = Self::prepared_namespaces(input, &selected, tree, (previous, kept));
+        } = Self::prepared_namespaces(input, &selected, tree, (previous, kept), cancelled)?;
         let prior_sources = placed_before
             .map(|previous| &previous.captured_sources)
             .filter(|sources| sources.owner.as_ref() == Some(input.namespace()));
@@ -836,7 +843,27 @@ impl WorkspaceSemantics {
         revision: u64,
         previous: Option<&Self>,
     ) -> Result<PreparedProjectSemantics<'source>, RiftError> {
-        Self::prepare_placed(&input, documents, revision, previous, None)
+        Self::prepare_captured_project_facts_cancellable(
+            input,
+            documents,
+            revision,
+            previous,
+            &|| input.cancelled(),
+        )
+    }
+
+    /// Prepares a captured project, checking cancellation while placing file declarations.
+    ///
+    /// # Errors
+    /// Returns a cancelled workspace or the admission errors of [`Self::prepare_captured_project_facts_after`].
+    pub fn prepare_captured_project_facts_cancellable<'source>(
+        input: ModulePlacementInput<'source>,
+        documents: &[&'source IndexedFile],
+        revision: u64,
+        previous: Option<&Self>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<PreparedProjectSemantics<'source>, RiftError> {
+        Self::prepare_placed(&input, documents, revision, previous, None, cancelled)
     }
 
     /// An exact captured source, or a directory containing a captured source.
@@ -899,6 +926,7 @@ impl WorkspaceSemantics {
             revision,
             previous,
             Some((self, modules)),
+            &|| input.cancelled(),
         )
         .map(Some)
     }
@@ -964,9 +992,13 @@ impl WorkspaceSemantics {
         revision: u64,
         previous: Option<&Self>,
         retained: Option<(&Self, PlacedModules)>,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<PreparedProjectSemantics<'source>, RiftError> {
         if !input.namespace().is_local() {
             return errors::analysis::package_input_identity_invalid().fail();
+        }
+        if cancelled() {
+            return errors::index::workspace_cancelled().fail();
         }
         // The base states most files of a tree, and `previous` those of the build alone.
         let placed_before = retained
@@ -980,15 +1012,8 @@ impl WorkspaceSemantics {
         let typescript_resolution = Self::typescript_resolution(input, documents, prior);
         let cargo_manifests =
             CargoManifests::updated(prior.map(|prior| &prior.cargo_manifests), input);
-        let placed_already = rift_tracing::traced!(
-            component = "analysis",
-            operation = "analysis.placed_tree",
-            {
-                retained
-                    .map(|(_, modules)| modules)
-                    .or_else(|| PlacedModules::of_same_tree(input, documents))
-            }
-        );
+        let placed_already =
+            PlacedModules::reuse(input, documents, retained.map(|(_, modules)| modules));
         let modules = match placed_already {
             Some(modules) => modules,
             None => Self::placed_modules(
@@ -998,6 +1023,7 @@ impl WorkspaceSemantics {
                 documents,
                 previous,
                 placed_before,
+                cancelled,
             )?,
         };
         let rows = modules.rows;
@@ -1017,6 +1043,9 @@ impl WorkspaceSemantics {
                     true,
                     held.map(|(_, publication, _)| publication),
                     |index, placed, builder| {
+                        if cancelled() {
+                            return errors::index::workspace_cancelled().fail();
+                        }
                         // The placements past the documents are the other module paths
                         // of shared Rust sources: declarations without an admission.
                         let Some(document) = documents.get(index) else {
@@ -1611,6 +1640,18 @@ struct PlacedModules {
 }
 
 impl PlacedModules {
+    fn reuse(
+        input: &ModulePlacementInput<'_>,
+        documents: &[&IndexedFile],
+        retained: Option<Self>,
+    ) -> Option<Self> {
+        rift_tracing::traced!(
+            component = "analysis",
+            operation = "analysis.placed_tree",
+            { retained.or_else(|| PlacedModules::of_same_tree(input, documents)) }
+        )
+    }
+
     /// Refuses modules that differ from `whole` in what the build takes of them.
     #[cfg(test)]
     fn assert_same(&self, whole: &Self) {

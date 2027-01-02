@@ -1420,12 +1420,12 @@ impl PartialEq for StaticFacts {
 
 impl Eq for StaticFacts {}
 
-/// A Python `del` target and the block in its function that executes it.
+/// A Python `del` target and the block that executes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PythonDeletion {
     /// The deleted name.
     pub name: ByteRange,
-    /// The function that contains the statement.
+    /// The function or class that contains the statement.
     pub function: ByteRange,
     /// The block that contains the statement.
     pub block: ByteRange,

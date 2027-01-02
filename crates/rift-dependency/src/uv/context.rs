@@ -235,6 +235,37 @@ fn declare_manifest(
             ))
         });
     let declared: Vec<PackageContextEntry> = declared.collect();
+    if !declared.is_empty()
+        && !answer
+            .inputs
+            .contains(&file_beside(manifest, UV_LOCK_FILE_NAME))
+    {
+        let environment = EnvironmentObservation::observe(directory, inputs);
+        let names = declared
+            .iter()
+            .filter(|entry| entry.availability == PackageAvailability::Canonical)
+            .map(|entry| entry.name.clone())
+            .collect();
+        if let Some(site) = &environment.site_packages {
+            for (name, version, root) in site.declared_roots(&names, inputs) {
+                answer.install_folders.push(InstallFolder {
+                    origin: rift_protocol::read::SourceLocation::Dependency {
+                        package: PackageIdentity {
+                            manager: PYPI_MANAGER.to_owned(),
+                            registry: "pypi.org".to_owned(),
+                            name,
+                            version,
+                        },
+                    },
+                    location: InstallLocation::ImportRoot {
+                        site_packages: site.directory().to_path_buf(),
+                        root,
+                    },
+                });
+            }
+        }
+        answer.environments.push(environment);
+    }
     for entry in declared {
         answer.push_entry(entry, manifest);
     }

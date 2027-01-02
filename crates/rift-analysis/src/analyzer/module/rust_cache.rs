@@ -186,7 +186,8 @@ pub(crate) fn prepare_captured_context(
     selected: &[SelectedFile<'_>],
     documents: &[&IndexedFile],
     held: &HeldModules<'_>,
-) -> CapturedModules {
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<CapturedModules, rift_error::RiftError> {
     let (held_rust, held_typescript) = (held.rust, held.typescript);
     let kept = held.ecmascript_kept;
     let ((prepared, typescript), (rust, rust_cache, outcome)) = prepare_partitions(
@@ -213,13 +214,14 @@ pub(crate) fn prepare_captured_context(
         python: held.python,
         anchors: held.documents,
     };
-    let (prepared, python) = finish_context(input, selected, prepared, rust, Some(&workspace));
-    CapturedModules {
+    let (prepared, python) =
+        finish_context(input, selected, prepared, rust, Some(&workspace), cancelled)?;
+    Ok(CapturedModules {
         prepared,
         rust: rust_cache,
         typescript,
         python,
-    }
+    })
 }
 
 #[rift_tracing::timed("analysis.rust_namespace", component = "analysis")]

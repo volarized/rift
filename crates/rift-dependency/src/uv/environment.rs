@@ -1,9 +1,6 @@
 //! The project environment: the import folders `uv sync` installed each distribution into.
 //!
-//! A distribution's `.dist-info/RECORD` lists every path it installed below
-//! `site-packages`, so the import folders come from there. `top_level.txt` is not read:
-//! most wheels built by current tools ship none, and where it stands it can disagree with
-//! what `RECORD` installed.
+//! Prefer installed paths in RECORD. Some installers keep only `top_level.txt`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -105,6 +102,32 @@ impl SitePackages {
         &self.directory
     }
 
+    /// Installed versions and import paths for the declared distribution names.
+    /// A manifest need not pin a version for the environment to identify one.
+    pub fn declared_roots(
+        &self,
+        names: &BTreeSet<String>,
+        inputs: &mut dyn StaticInputs,
+    ) -> Vec<(String, String, String)> {
+        let mut found = Vec::new();
+        for directory in self.by_lowercase.values() {
+            let Some((name, version)) = directory
+                .strip_suffix(DIST_INFO_SUFFIX)
+                .and_then(|stem| stem.rsplit_once('-'))
+            else {
+                continue;
+            };
+            let name = super::normalized_name(name);
+            if version.is_empty() || !names.contains(&name) {
+                continue;
+            }
+            for root in self.metadata_roots(directory, inputs) {
+                found.push((name.clone(), version.to_owned(), root));
+            }
+        }
+        found
+    }
+
     /// The import folders and single-file modules the distribution `normalized` at
     /// `version` installed, relative to [`Self::directory`] with forward slashes, in path
     /// order. Empty when its metadata directory is not listed or its `RECORD` is absent,
@@ -123,13 +146,34 @@ impl SitePackages {
         let Some(dist_info) = self.by_lowercase.get(&wanted) else {
             return BTreeSet::new();
         };
-        let record = self.directory.join(dist_info).join(RECORD_FILE_NAME);
+        self.metadata_roots(dist_info, inputs)
+    }
+
+    fn metadata_roots(&self, dist_info: &str, inputs: &mut dyn StaticInputs) -> BTreeSet<String> {
+        let directory = self.directory.join(dist_info);
         let maximum = inputs.collection().record_size.bytes();
-        let text = match inputs.read_file(&record, maximum) {
-            FileObservation::Bytes { bytes, .. } => String::from_utf8_lossy(&bytes).into_owned(),
-            FileObservation::Absent | FileObservation::OverBound { .. } => return BTreeSet::new(),
+        match inputs.read_file(&directory.join(RECORD_FILE_NAME), maximum) {
+            FileObservation::Bytes { bytes, .. } => {
+                let roots = record_import_roots(&String::from_utf8_lossy(&bytes), dist_info);
+                if !roots.is_empty() {
+                    return roots;
+                }
+            }
+            FileObservation::OverBound { .. } => return BTreeSet::new(),
+            FileObservation::Absent => {}
+        }
+        let FileObservation::Bytes { bytes, .. } =
+            inputs.read_file(&directory.join("top_level.txt"), maximum)
+        else {
+            return BTreeSet::new();
         };
-        record_import_roots(&text, dist_info)
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return BTreeSet::new();
+        };
+        text.lines()
+            .filter(|name| rift_protocol::index::python_identifier_is_valid(name))
+            .map(str::to_owned)
+            .collect()
     }
 }
 
@@ -186,7 +230,22 @@ fn is_module(path: &str, dist_info: &str) -> bool {
     let module = MODULE_EXTENSIONS
         .iter()
         .any(|extension| path.ends_with(extension));
-    module && !outside && !metadata && !bytecode
+    let native = path.rsplit('/').next().is_some_and(|file| {
+        let Some(stem) = file
+            .strip_suffix(".so")
+            .or_else(|| file.strip_suffix(".pyd"))
+        else {
+            return false;
+        };
+        let (name, tag) = stem.split_once('.').unwrap_or((stem, ""));
+        rift_protocol::index::python_identifier_is_valid(name)
+            && (tag.is_empty()
+                || tag == "abi3"
+                || tag.starts_with("cpython-")
+                || tag.starts_with("pypy")
+                || tag.starts_with("cp3"))
+    });
+    (module || native) && !outside && !metadata && !bytecode
 }
 
 /// Yields the physical paths written in a captured Python wheel RECORD.
@@ -229,6 +288,21 @@ mod tests {
     }
 
     #[test]
+    fn native_imports_exclude_nonmodule_libraries() {
+        assert_eq!(
+            roots(
+                "fastmath.cpython-312-x86_64-linux-gnu.so,,\nmathcore.abi3.so,,\nwin.cp312-win_amd64.pyd,,\nlib.example.so,,\n../escape.so,,\n",
+                "fast_math-1.dist-info"
+            ),
+            [
+                "fastmath.cpython-312-x86_64-linux-gnu.so",
+                "mathcore.abi3.so",
+                "win.cp312-win_amd64.pyd"
+            ]
+        );
+    }
+
+    #[test]
     fn test_record_names_the_package_folder_and_skips_scripts_and_metadata() {
         let record = "../../../bin/markdown-it,sha256=RzfUHQZhl2KU5XSsKfxs6yfGd2kgOD7KkTbloKj-d9w,351\n\
                       markdown_it/__init__.py,sha256=rb0zsebNRqT8YvcnYnsQpV60bzn37bdR7omj9fooQ5U,114\n\
@@ -261,9 +335,10 @@ mod tests {
     fn test_a_namespace_portion_roots_below_the_shared_namespace() {
         let protobuf = "google/protobuf/__init__.py,,\ngoogle/protobuf/descriptor.py,,\n\
                         google/protobuf/internal/api.py,,\ngoogle/_upb/_message.abi3.so,,\n";
+        // The native _upb module has no listed package parent, so it also roots at google.
         assert_eq!(
             roots(protobuf, "protobuf-6.33.0.dist-info"),
-            ["google/protobuf"]
+            ["google", "google/protobuf"]
         );
         let bare = "vendored/plain.py,,\nstubs.pyi,,\n";
         assert_eq!(

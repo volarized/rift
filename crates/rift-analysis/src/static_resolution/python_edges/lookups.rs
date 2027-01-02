@@ -107,6 +107,7 @@ struct Question {
     /// Whether the assignments of an attribute are being compared, which ends some of the
     /// lookups below.
     comparing: bool,
+    importing: bool,
     /// What the method around the question is called on.
     receiver: Option<Receiver>,
     /// Whether only written types count.
@@ -123,6 +124,7 @@ fn question(file: &File<'_>, asked: Asked, work: &Work) -> Question {
         path,
         asked,
         comparing: work.python_comparing,
+        importing: work.python_importing,
         receiver: work.python_called.filter(holds),
         written: work.python_written,
     }
@@ -431,6 +433,7 @@ impl<'source> Index<'source> {
     fn python_awaited_steps(&self, awaited: Awaited, work: &mut Work) {
         let around = (
             work.python_comparing,
+            work.python_importing,
             work.python_called,
             work.python_written,
         );
@@ -439,6 +442,7 @@ impl<'source> Index<'source> {
         while let Some(next) = open.last() {
             let before = work.python_reads.refusals;
             work.python_comparing = next.question.comparing;
+            work.python_importing = next.question.importing;
             work.python_called = next.question.receiver;
             work.python_written = next.question.written;
             let found = self
@@ -458,6 +462,7 @@ impl<'source> Index<'source> {
         }
         (
             work.python_comparing,
+            work.python_importing,
             work.python_called,
             work.python_written,
         ) = around;

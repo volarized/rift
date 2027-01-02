@@ -86,11 +86,13 @@ pub(in crate::static_resolution) enum TableName {
     /// The writes to a member through a receiver that has to be looked up, by the member's
     /// name.
     PythonWrites,
+    PythonDeferred,
     /// The members the methods of a class write through their own receiver.
     PythonInstanceWrites,
     PythonInstanceWriteNames,
     /// The distributions a manifest selects from the package registry.
     PythonDistributions,
+    PythonInstalledRoots,
     /// The distributions a manifest selects from another source.
     PythonForeignDistributions,
 }
@@ -163,9 +165,11 @@ impl TableName {
             | Self::PythonMembers
             | Self::PythonMemberNames
             | Self::PythonClassOrders
+            | Self::PythonDeferred
             | Self::PythonWrites
             | Self::PythonInstanceWrites
             | Self::PythonInstanceWriteNames
+            | Self::PythonInstalledRoots
             | Self::PythonDistributions
             | Self::PythonForeignDistributions => TableGroup::Python,
         }

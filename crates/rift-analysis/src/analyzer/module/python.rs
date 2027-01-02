@@ -578,9 +578,115 @@ fn captured_modules(
     selection.import_root((!root.as_str().is_empty()).then_some(root))
 }
 
+/// A setuptools source distribution records archive-relative paths, even when
+/// the import prefix is src/. Both metadata files must have the same parent.
+fn egg_info_root(
+    project: &str,
+    files: &[PackageSource<'_>],
+    context: &[PackageSource<'_>],
+    maximum: usize,
+) -> Option<PackageImportRoot> {
+    use rift_dependency::normalized_python_distribution_name as normalized;
+    let mut directory = None;
+    let mut top = None;
+    let mut sources = None;
+    for file in files.iter().chain(context) {
+        let path = file.path().as_str();
+        for (index, _) in path.match_indices(".egg-info/") {
+            let parent = &path[..index];
+            if directory
+                .replace(parent)
+                .is_some_and(|earlier| earlier != parent)
+            {
+                return None;
+            }
+            let slot = match &path[index + ".egg-info/".len()..] {
+                "top_level.txt" => &mut top,
+                "SOURCES.txt" => &mut sources,
+                _ => continue,
+            };
+            if file.text().len() > maximum || slot.replace(file.text()).is_some() {
+                return None;
+            }
+        }
+    }
+    let (parent, name) = directory?.rsplit_once('/').unwrap_or(("", directory?));
+    if normalized(name) != normalized(project) {
+        return None;
+    }
+    let prefix = if parent.is_empty() {
+        None
+    } else {
+        Some(ProjectPath::new(parent).ok()?)
+    };
+    let mut listed = BTreeSet::new();
+    for path in sources?.lines() {
+        if path.is_empty() || ProjectPath::new(path).ok()?.as_str() != path {
+            return None;
+        }
+        listed.insert(path);
+    }
+    let mut witnessed = BTreeSet::new();
+    let mut admitted = BTreeSet::new();
+    for file in files {
+        let path = file.path().as_str();
+        if !listed.contains(path) {
+            continue;
+        }
+        let relative = match prefix.as_ref() {
+            None => path,
+            Some(prefix) => {
+                let Some(tail) = path
+                    .strip_prefix(prefix.as_str())
+                    .and_then(|tail| tail.strip_prefix('/'))
+                else {
+                    continue;
+                };
+                tail
+            }
+        };
+        let Some((module, _)) = rift_syntax::PythonExtension::split(relative) else {
+            continue;
+        };
+        if module
+            .split('/')
+            .all(rift_protocol::index::python_identifier_is_valid)
+        {
+            witnessed.insert(module.split('/').next()?);
+        }
+        admitted.insert(path.to_owned());
+    }
+    let modules = top?.lines().map(str::to_owned).collect::<Vec<_>>();
+    if modules
+        .iter()
+        .any(|name| !witnessed.contains(name.as_str()))
+    {
+        return None;
+    }
+    PackageImportRoot::egg_info(prefix, modules, admitted).ok()
+}
+
 /// Establishes import roots from captured build metadata and paths without running a build backend.
 /// Incomplete layout stays unresolved.
 pub(super) fn import_roots(input: &ModulePlacementInput<'_>) -> Vec<PackageImportRoot> {
+    if let rift_protocol::identity::SymbolNamespace::Package { manager, name, .. } =
+        input.namespace()
+        && manager == "pypi"
+        && input
+            .files()
+            .iter()
+            .chain(input.context_sources())
+            .any(|source| source.path().as_str().contains(".egg-info/"))
+    {
+        return egg_info_root(
+            name,
+            input.files(),
+            input.context_sources(),
+            input.syntax().source_bytes_max(),
+        )
+        .into_iter()
+        .collect();
+    }
     let Some(paths) = input.build_paths() else {
         return Vec::new();
     };
