@@ -20,6 +20,13 @@ use super::{
 use crate::static_resolution::external::{RUST_RUNTIME_CRATES, rust_prelude};
 use crate::static_resolution::{Binding, File, Target, Work};
 
+/// The pointer's inherent methods have priority before dereferencing.
+pub(super) fn standard_pointer_method(pointer: RustStdName, member: &str) -> bool {
+    standard::receivers(pointer.as_str(), member)
+        .next()
+        .is_some()
+}
+
 /// Internal names used to probe standard methods for structural receiver types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReceiverTag {
@@ -222,6 +229,41 @@ struct Candidate<'source> {
 }
 
 impl<'source> Namespaces<'source> {
+    pub(super) fn same_written_type(
+        &self,
+        left: Place<'_, 'source>,
+        right: Place<'_, 'source>,
+        work: &mut Work,
+    ) -> bool {
+        self.same_argument(
+            left,
+            right,
+            &mut Comparison::default(),
+            work,
+            ARGUMENT_DEPTH_MAX,
+        )
+        .is_some_and(|fit| fit.by_path && !fit.is_unread)
+    }
+
+    fn pattern_argument_site<'index>(
+        &'index self,
+        (file, position, site): CallPlace<'index, 'source>,
+        work: &mut Work,
+    ) -> Option<Place<'index, 'source>> {
+        if let Some(path) = site.owner_path(file, position, work) {
+            return Some((file, path));
+        }
+        let ArgumentSite::Receiver(receiver) = site else {
+            return None;
+        };
+        let Binding::Found(binding) =
+            file.binding(file.text(receiver)?, receiver.start, is_value_binding, work)
+        else {
+            return None;
+        };
+        Some(self.pattern_type(file, binding, work)?.written)
+    }
+
     /// The one method whose implementation the written generic arguments select.
     pub(super) fn method_for_arguments(
         &self,
@@ -229,7 +271,7 @@ impl<'source> Namespaces<'source> {
         methods: &[Method<'source>],
         work: &mut Work,
     ) -> Option<Method<'source>> {
-        let path = site.owner_path(file, position, work)?;
+        let (file, path) = self.pattern_argument_site((file, position, site), work)?;
         // A path call names the last segment of its owner alone, which is no alias.
         let plain = match site {
             ArgumentSite::Owner(_) => Some((file, path)),
@@ -267,7 +309,7 @@ impl<'source> Namespaces<'source> {
         let Some(header) = arguments_after(declared, implementation.type_path, work) else {
             return Some(Fit::FULL);
         };
-        let Some(path) = site.owner_path(file, position, work) else {
+        let Some((file, path)) = self.pattern_argument_site((file, position, site), work) else {
             return Some(Fit::FULL);
         };
         let plain = self.argument_type((file, path), work);
@@ -543,6 +585,11 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<UndeclaredType> {
+        #[cfg(test)]
+        {
+            use super::call_admission_tests::TYPE_READS;
+            TYPE_READS.set(TYPE_READS.get() + 1);
+        }
         let text = file.text(range)?;
         let as_written = || Some(UndeclaredType::Word(text.to_owned()));
         let end = usize::try_from(range.end).ok()?;
@@ -599,13 +646,17 @@ impl<'source> Namespaces<'source> {
             work.charge();
             if !imported.glob
                 || !imported.scope.contains(position)
-                || self.module(file, imported.range.start, work)? != module
+                || !file.visible_from(imported.range, position)
+                || !super::test_build::same_module(
+                    self.module(file, imported.range.start, work)?,
+                    module,
+                )
             {
                 continue;
             }
             let mut path = file.use_parts(imported.range, work)?;
             path.push(name.to_owned());
-            given.insert(self.forwarded_path(file, imported.range.start, path, work)?);
+            given.insert(self.forwarded_path(file, position, path, work)?);
         }
         // A module of the package can have the name from a glob import of its own.
         let is_of_package = |path: &Vec<String>| path.first() != module.first();

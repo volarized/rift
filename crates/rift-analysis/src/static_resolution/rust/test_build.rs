@@ -121,6 +121,19 @@ impl<'source> Namespaces<'source> {
         file.rust_admission(position).test_only()
     }
 
+    /// Only the crate containing the test is compiled with the test predicate.
+    pub(super) fn reader_test_crate(&self, file: &File<'source>, position: u64) -> Option<&str> {
+        let key = self.file_module_paths(file)?.base.first()?;
+        (is_test(key) || file.rust_admission(position).test_only())
+            .then_some(key.strip_suffix(TEST).unwrap_or(key))
+    }
+
+    /// The normal crate key for an implementation, even in a test-only module.
+    pub(super) fn implementation_crate(&self, file: &File<'source>) -> Option<&str> {
+        let key = self.file_module_paths(file)?.base.first()?;
+        Some(key.strip_suffix(TEST).unwrap_or(key))
+    }
+
     /// Resolve members in the caller's build, including implementations that
     /// the test module adds to a type declared outside it.
     pub(super) fn reader_path(
@@ -130,11 +143,8 @@ impl<'source> Namespaces<'source> {
         target: Target<'source>,
     ) -> Option<Vec<String>> {
         let mut path = self.key_path(target)?;
-        if let Some(key) = self
-            .file_module_paths(file)
-            .and_then(|module| module.base.first())
-            && (is_test(key) || file.rust_admission(position).test_only())
-            && path.first()?.as_str() == key.strip_suffix(TEST).unwrap_or(key)
+        if let Some(key) = self.reader_test_crate(file, position)
+            && path.first()?.as_str() == key
         {
             in_test(&mut path);
         }

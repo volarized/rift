@@ -26,9 +26,6 @@ const CONTAINERS: [RustStdName; 4] = [
     RustStdName::Option,
 ];
 
-/// Most traits with a method of one name that are looked for in the scope of a call.
-const TRAITS_READ_MAX: usize = 64;
-
 impl<'source> Namespaces<'source> {
     /// The owner of the parameter `binding` of the closure that `call`, a call of no project
     /// method, takes as its only argument.
@@ -75,34 +72,8 @@ impl<'source> Namespaces<'source> {
             return None;
         };
         let method = RustIteratorMethod::parse(file.text(member)?)?;
-        let is_of_project = self.is_in_scope(file, member.start, method, work);
+        let is_of_project = self.project_iterator_method(file, member.start, method, work);
         (!is_of_project).then_some((method, receiver))
-    }
-
-    /// Whether an applicable project trait is visible in the caller's module.
-    fn is_in_scope(
-        &self,
-        file: &File<'source>,
-        position: u64,
-        method: RustIteratorMethod,
-        work: &mut Work,
-    ) -> bool {
-        let Some(traits) = self.iterator_traits.get(&method.as_str().to_owned()) else {
-            return false;
-        };
-        let mut visible = 0;
-        for &declared in traits {
-            match self.trait_in_scope(file, position, declared, work) {
-                Some(false) => continue,
-                None => return true,
-                Some(true) => visible += 1,
-            }
-            if visible > TRAITS_READ_MAX {
-                work.rust_owners.end_walk(file, "traits");
-                return true;
-            }
-        }
-        visible != 0
     }
 
     /// The container behind the iterator at `value`, and whether an iterator is made of it.

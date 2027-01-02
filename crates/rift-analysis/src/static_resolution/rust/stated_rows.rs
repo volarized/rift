@@ -342,7 +342,7 @@ enum Item {
     Value,
     Constant,
     Type,
-    Method(u32),
+    Method { place: u32, object: bool },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -679,7 +679,12 @@ impl FileRows {
                             .inherent_impls()
                             .element_offset(implementation)
                             .expect("member of source implementations");
-                        Item::Method(u32::try_from(place).expect("fewer items than source bytes"))
+                        Item::Method {
+                            place: u32::try_from(place).expect("fewer items than source bytes"),
+                            object: file
+                                .text(implementation.type_path)
+                                .is_some_and(super::trait_objects::is_object_type),
+                        }
                     } else if file.is_module_item(symbol) {
                         Item::Value
                     } else {
@@ -862,7 +867,19 @@ impl Stating<'_> {
                     Item::Value => state(TableName::Values, &key, 0),
                     Item::Constant => state(TableName::ConstantsAndStatics, &key, 0),
                     Item::Type => state(TableName::Types, &key, 0),
-                    Item::Method(place) => state(TableName::Methods, &key, place),
+                    Item::Method { place, object } => {
+                        state(TableName::Methods, &key, place);
+                        if object {
+                            // A type alias can hide the object trait. Only declarations
+                            // of the requested method can compete with a bound.
+                            let marker = PathKey::new(&[
+                                crate_name,
+                                RustKeyword::Dyn.as_str(),
+                                symbol.name.as_str(),
+                            ]);
+                            state(TableName::Members, &marker, 0);
+                        }
+                    }
                 }
             }
         }

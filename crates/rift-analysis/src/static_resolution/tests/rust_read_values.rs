@@ -45,7 +45,7 @@ pub(super) fn calls(body: &str, site: &str) -> Vec<String> {
     calls_in(&[("src/lib.rs", &source)], "src/lib.rs", site)
 }
 
-fn assert_calls(body: &str, site: &str, member: &str) {
+pub(super) fn assert_calls(body: &str, site: &str, member: &str) {
     assert_eq!(calls(body, site), [format!("{ROOT}#{member}")], "{body}");
 }
 
@@ -354,6 +354,12 @@ fn a_question_mark_takes_the_first_argument_of_a_standard_result_or_option() {
 
 #[test]
 fn a_question_mark_reads_through_the_aliases_of_the_package() {
+    // The try operator yields the box, whose dereference exposes K's methods.
+    assert_calls(
+        "fn g() -> Option<Box<K>> { loop {} } pub fn run() -> Option<()> { g()?.go(); None }",
+        "g()?.go()",
+        "K/go",
+    );
     for written in [
         "type Result<T> = std::result::Result<T, E>; fn g() -> Result<K> { loop {} }",
         "type Result<T, F = E> = std::result::Result<T, F>; fn g() -> Result<K> { loop {} }",
@@ -378,7 +384,6 @@ fn a_question_mark_after_a_type_of_unknown_origin_gives_no_target() {
         "use std::ops::ControlFlow; fn g() -> ControlFlow<K, J> { loop {} }",
         "fn g<K>() -> Option<K> { loop {} }",
         "type Turn<T> = Turn<T>; fn g() -> Turn<K> { loop {} }",
-        "fn g() -> Option<Box<K>> { loop {} }",
     ] {
         let body = format!("{written} pub fn run() -> Option<()> {{ g()?.go(); None }}");
         assert!(calls(&body, "g()?.go()").is_empty(), "{written}");
@@ -497,13 +502,17 @@ fn a_value_written_with_an_alias_has_the_members_of_the_type_behind_it() {
 
 #[test]
 fn an_alias_without_a_known_type_behind_it_gives_no_target() {
+    assert_calls(
+        "type A = Box<K>; pub fn run(k: A) { k.go(); }",
+        "k.go()",
+        "K/go",
+    );
     for body in [
         "type A = A; pub fn run(k: A) { k.go(); }",
         "type A = B; type B = A; pub fn run(k: A) { k.go(); }",
         "type A<T> = T; pub fn run<T>(k: A<T>) { k.go(); }",
         "type A<T> = B<T>; type B<T> = A<T>; pub fn run(k: A<K>) { k.go(); }",
         "type A<K> = K; pub struct S<T> { k: A<T> } pub fn run(s: S<K>) { let k = s.k; k.go(); }",
-        "type A = Box<K>; pub fn run(k: A) { k.go(); }",
     ] {
         assert!(calls(body, "k.go()").is_empty(), "{body}");
     }

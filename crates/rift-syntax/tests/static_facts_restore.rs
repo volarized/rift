@@ -80,6 +80,32 @@ fn statics(document: &SyntaxDocument) -> &StaticFacts {
     document.facts().static_facts().expect("static facts")
 }
 
+#[test]
+fn rust_pattern_paths_and_constructor_fields_restore() {
+    let text = "struct K; enum E { A(K), B(K) } fn run(e: &E) {\n\
+                match e { E::A(k) | E::B(k) => { k.own(); } } }";
+    let document = restored(ShippedLanguage::Rust, text);
+    let facts = statics(&document);
+    let bindings = facts.bindings();
+    let name = bindings
+        .iter()
+        .find(|binding| spelled(text, binding.name) == "k")
+        .expect("canonical pattern binding")
+        .name;
+    let rows = facts.rust_pattern_bindings(name);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.steps.len() == 3));
+    let constructor = document
+        .facts()
+        .symbols()
+        .iter()
+        .find(|symbol| symbol.name.as_str() == "A")
+        .expect("variant declaration")
+        .name_range
+        .expect("variant name");
+    assert_eq!(facts.rust_pattern_bindings(constructor).len(), 1);
+}
+
 fn spelled(text: &str, range: ByteRange) -> &str {
     &text[usize::try_from(range.start).expect("start")..usize::try_from(range.end).expect("end")]
 }

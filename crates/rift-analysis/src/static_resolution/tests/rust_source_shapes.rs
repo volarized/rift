@@ -1014,6 +1014,36 @@ fn rust_extern_aliases_skip_conditional_and_crate_relative_calls() {
 }
 
 #[test]
+fn rust_tests_use_the_dependency_library_build_for_pointer_traits() {
+    let caller = "use a::Pick; pub struct K; impl K { pub fn go(&self) {} }
+                  #[cfg(test)] pub fn check(k: Box<K>) { k.go(); }";
+    let manifests = [
+        ("Cargo.toml", "[workspace]\nmembers=['a','b']\n"),
+        (
+            "a/Cargo.toml",
+            "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n",
+        ),
+        (
+            "b/Cargo.toml",
+            "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n\
+                         [dependencies]\na={path='../a'}\n",
+        ),
+    ];
+    for (condition, inherent) in [("test", true), ("not(test)", false)] {
+        let library = format!(
+            "pub trait Pick {{ fn go(&self); }}
+             #[cfg({condition})] impl<T> Pick for Box<T> {{ fn go(&self) {{}} }}"
+        );
+        let sources = [("a/src/lib.rs", library.as_str()), ("b/src/lib.rs", caller)];
+        let result = resolution("rust", &sources, &manifests);
+        let found = super::calls(&result, "b/src/lib.rs")
+            .filter(|edge| source_of(edge, caller) == "k.go()")
+            .any(|edge| target(edge).ends_with("#K/go"));
+        assert_eq!(found, inherent, "{condition}: {result:?}");
+    }
+}
+
+#[test]
 fn rust_local_path_dependencies_name_the_dependency_crate_from_edition_2018() {
     const LIBRARY: &str =
         "pub fn shared() {}\npub struct Item;\nimpl Item { pub fn make() -> Self { Item } }\n";
@@ -1577,5 +1607,648 @@ fn a_shadowing_value_is_not_a_unit_struct_constructor() {
             targets(&found, &source, ReferenceRole::Call, "K.go()").is_empty(),
             "{value}"
         );
+    }
+}
+
+mod receiver_values {
+    use super::super::rust_read_values::{
+        ROOT, TYPES, after_an_edit, assert_calls, calls, calls_in, header_taken,
+    };
+
+    #[test]
+    fn standard_pointers_reach_the_targets_methods() {
+        for written in [
+            "Box<K>",
+            "std::boxed::Box<K>",
+            "std::rc::Rc<K>",
+            "&std::sync::Arc<K>",
+            "std::rc::Rc<Box<K>>",
+            "Held<K>",
+            "Aliased<K>",
+        ] {
+            let body = format!(
+                "use std::rc::Rc as Held; type Aliased<T> = std::sync::Arc<T>;\n\
+                            pub fn run(k: {written}) {{ k.go(); }}"
+            );
+            assert_calls(&body, "k.go()", "K/go");
+        }
+        for expression in ["(&k).go()", "lent.go()", "holder.k.go()", "made().go()"] {
+            let body = format!(
+                "pub struct Holder {{ k: Box<K> }} fn made() -> Box<K> {{ loop {{}} }}\n\
+            pub fn run(k: Box<K>, holder: Holder) {{ let lent = &k; {expression}; }}"
+            );
+            assert_calls(&body, expression, "K/go");
+        }
+        let body = "pub trait Go { fn dflt(&self) {} } impl Go for K {}\n\
+                pub fn run(k: Box<K>) { k.dflt(); }";
+        assert_calls(body, "k.dflt()", "Go/dflt");
+    }
+
+    #[test]
+    fn pointer_methods_are_selected_before_the_dereferenced_type() {
+        for written in ["Box<K>", "std::rc::Rc<K>", "std::sync::Arc<K>"] {
+            let body = format!(
+                "impl K {{ pub fn clone(&self) {{}} }} impl Clone for K {{ fn clone(&self) -> Self {{ loop {{}} }} }}\n\
+                            pub fn run(k: {written}) {{ k.clone(); }}"
+            );
+            assert!(calls(&body, "k.clone()").is_empty(), "{written}");
+        }
+        let body = "pub struct Box<T>(T); impl<T> Box<T> { pub fn go(&self) {} }\n\
+                pub fn run(k: Box<K>) { k.go(); }";
+        assert_calls(body, "k.go()", "Box/go");
+    }
+
+    #[test]
+    fn a_pointer_target_changed_in_another_file_reaches_callers() {
+        let library = format!("{TYPES}mod other; pub fn run(k: other::Held) {{ k.go(); }}");
+        let sources = |other| [("src/lib.rs", library.as_str()), ("src/other.rs", other)];
+        let [first, second] = after_an_edit(
+            &sources("pub type Held = std::boxed::Box<crate::K>;"),
+            &sources("pub type Held = std::sync::Arc<crate::J>;"),
+            "k.go()",
+        );
+        assert_eq!(first, [format!("{ROOT}#K/go")]);
+        assert_eq!(second, [format!("{ROOT}#J/go")]);
+    }
+
+    #[test]
+    fn a_pointer_call_sees_an_override_added_in_another_file() {
+        let library = "mod other; pub struct K; pub trait Go { fn dflt(&self) {} }\n\
+                   pub fn run(k: Box<K>) { k.dflt(); }";
+        let sources = |other| [("src/lib.rs", library), ("src/other.rs", other)];
+        let [first, second] = after_an_edit(
+            &sources("use crate::{K, Go}; impl Go for K {}"),
+            &sources("use crate::{K, Go}; impl Go for K { fn dflt(&self) {} }"),
+            "k.dflt()",
+        );
+        assert_eq!(first, [format!("{ROOT}#Go/dflt")]);
+        assert_eq!(second, [format!("{ROOT}#K/dflt")]);
+    }
+
+    #[test]
+    fn a_pointer_target_uses_rust_reference_method_order() {
+        let source = "pub struct K;
+impl K { pub fn go(&mut self) {} }
+                  pub trait Read { fn go(self); }
+impl Read for &K { fn go(self) {} }
+                  pub fn run(k: std::rc::Rc<K>) { k.go(); }";
+        assert_eq!(
+            header_taken(source, "k.go()").as_deref(),
+            Some("impl Read for &K")
+        );
+    }
+
+    #[test]
+    fn a_parent_glob_in_another_file_preserves_prelude_and_iterator_values() {
+        let library = "pub struct K; impl K { pub fn go(&self) {} }\n\
+                   pub fn made() -> Option<K> { None } mod child;";
+        let child = "use super::*; pub fn run(items: Vec<K>) -> Option<()> {\n\
+                 items.iter().for_each(|item| item.go());\n\
+                 made()?.go(); let own: Option<K> = None; own?.go(); None }";
+        let sources = [("src/lib.rs", library), ("src/child.rs", child)];
+        for site in ["item.go()", "made()?.go()", "own?.go()"] {
+            assert_eq!(
+                calls_in(&sources, "src/child.rs", site),
+                [format!("{ROOT}#K/go")]
+            );
+        }
+    }
+
+    #[test]
+    fn an_enum_glob_does_not_replace_prelude_types() {
+        let body = "pub enum Kind { One } use Kind::*;\n\
+                pub fn run(items: Vec<K>) { items.iter().for_each(|item| item.go()); }";
+        assert_calls(body, "item.go()", "K/go");
+    }
+
+    #[test]
+    fn a_glob_in_another_file_preserves_unknown_imports() {
+        let library = "mod other; use other::*;\n\
+                   pub fn run(items: Vec<K>) { items.iter().for_each(|item| item.go()); }";
+        let other = "pub use unknown::*; pub struct K; impl K { pub fn go(&self) {} }";
+        let sources = [("src/lib.rs", library), ("src/other.rs", other)];
+        assert!(calls_in(&sources, "src/lib.rs", "item.go()").is_empty());
+    }
+
+    #[test]
+    fn an_override_changed_beyond_a_glob_reaches_iterator_callers() {
+        let library = "mod other; use other::*; pub struct K;\n\
+                   pub fn run(items: Vec<K>) { items.iter().for_each(|item| item.dflt()); }";
+        let sources = |other| [("src/lib.rs", library), ("src/other.rs", other)];
+        let [first, second] = after_an_edit(
+            &sources("use crate::K; pub trait Go { fn dflt(&self) {} } impl Go for K {}"),
+            &sources(
+                "use crate::K; pub trait Go { fn dflt(&self) {} } impl Go for K { fn dflt(&self) {} }",
+            ),
+            "item.dflt()",
+        );
+        assert_eq!(first, [format!("{ROOT}/other#Go/dflt")]);
+        assert_eq!(second, [format!("{ROOT}#K/dflt")]);
+    }
+
+    #[test]
+    fn a_trait_whose_implementation_becomes_certain_asks_again_for_the_closures() {
+        let library = "mod own; use own::Each; pub struct K; impl K { pub fn go(&self) {} }\n\
+                   pub fn run(items: Vec<K>) { items.iter().for_each(|item| item.go()); }";
+        let sources = |own| [("src/lib.rs", library), ("src/own.rs", own)];
+        let [first, second] = after_an_edit(
+            &sources(
+                "pub trait Each { fn for_each(self); } #[cfg(feature = \"wide\")] impl<T> Each for T { fn for_each(self) {} }",
+            ),
+            &sources(
+                "pub trait Each { fn for_each(self); } impl<T> Each for T { fn for_each(self) {} }",
+            ),
+            "item.go()",
+        );
+        assert_eq!(first, [format!("{ROOT}#K/go")]);
+        assert!(second.is_empty());
+    }
+
+    #[test]
+    fn a_conditional_parent_item_can_shadow_the_prelude() {
+        for item in [
+            "#[cfg(feature = \"wide\")] pub struct Option<T>(T);",
+            "#[cfg(feature = \"wide\")] pub type Option<T> = Result<T, ()>;",
+        ] {
+            let library =
+                format!("pub struct K; impl K {{ pub fn go(&self) {{}} }} {item} mod child;");
+            let child =
+                "use super::*; pub fn run(own: Option<K>) -> Option<()> { own?.go(); None }";
+            assert!(
+                calls_in(
+                    &[("src/lib.rs", &library), ("src/child.rs", child)],
+                    "src/child.rs",
+                    "own?.go()"
+                )
+                .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_parent_module_has_unknown_names_in_its_other_crate() {
+        let root = "mod other;";
+        let other = "mod child; mod my { pub struct Option<T>(pub T); }
+        pub use my::Option; pub struct K; impl K { pub fn go(&self) {} }";
+        let child = "use super::*; pub fn run(own: Option<K>) -> Option<()> { own?.go(); loop {} }";
+        let sources = [
+            ("src/lib.rs", root),
+            ("src/main.rs", root),
+            ("src/other.rs", other),
+            ("src/other/child.rs", child),
+        ];
+        assert!(calls_in(&sources, "src/other/child.rs", "own?.go()").is_empty());
+    }
+
+    #[test]
+    fn a_globs_import_is_resolved_where_it_is_written() {
+        let library =
+            "mod parent; use parent::*; pub fn run(own: Held<K>) -> Option<()> { own?.go(); None }";
+        let parent = "mod types { pub type Held<T> = Option<T>; }
+        pub use types::Held; pub struct K; impl K { pub fn go(&self) {} }";
+        let sources = [("src/lib.rs", library), ("src/parent.rs", parent)];
+        assert_eq!(
+            calls_in(&sources, "src/lib.rs", "own?.go()"),
+            [format!("{ROOT}/parent#K/go")]
+        );
+    }
+
+    #[test]
+    fn a_new_module_base_reaches_glob_readers() {
+        let library = "mod other; use other::*; pub struct K; impl K { pub fn go(&self) {} }
+        pub fn run(own: Option<K>) -> Option<()> { own?.go(); None }";
+        let before = [("src/lib.rs", library)];
+        let after = [
+            ("src/lib.rs", library),
+            ("src/other.rs", "pub use std::option::Option;"),
+        ];
+        let [first, second] = after_an_edit(&before, &after, "own?.go()");
+        assert!(first.is_empty());
+        assert_eq!(second, [format!("{ROOT}#K/go")]);
+    }
+
+    #[test]
+    fn an_unrelated_import_is_read_in_its_declaring_module() {
+        let library = "mod parent; use parent::*;
+        pub fn run(items: Vec<K>) { items.iter().for_each(|item| item.go()); }";
+        let parent = "mod types { pub struct Other; } pub use types::Other;
+        pub struct K; impl K { pub fn go(&self) {} }";
+        let sources = [("src/lib.rs", library), ("src/parent.rs", parent)];
+        assert_eq!(
+            calls_in(&sources, "src/lib.rs", "item.go()"),
+            [format!("{ROOT}/parent#K/go")]
+        );
+    }
+
+    #[test]
+    fn a_conditional_item_below_an_inline_module_can_shadow_the_prelude() {
+        let library = "pub struct K; impl K { pub fn go(&self) {} }
+        pub mod m { #[cfg(feature = \"wide\")] pub struct Option<T>(pub T); }
+        mod child;";
+        let child = "use crate::m::*; use crate::K;
+        pub fn run(own: Option<K>) -> Option<()> { own?.go(); loop {} }";
+        assert!(
+            calls_in(
+                &[("src/lib.rs", library), ("src/child.rs", child)],
+                "src/child.rs",
+                "own?.go()"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_unrelated_top_level_name_does_not_shadow_an_inline_glob() {
+        let library = "pub struct Option<T>(pub T); pub struct K;
+        impl K { pub fn go(&self) {} } pub mod m {} mod child;";
+        let child = "use crate::m::*; use crate::K;
+        pub fn run(own: Option<K>) -> Option<()> { own?.go(); None }";
+        assert_eq!(
+            calls_in(
+                &[("src/lib.rs", library), ("src/child.rs", child)],
+                "src/child.rs",
+                "own?.go()"
+            ),
+            [format!("{ROOT}#K/go")]
+        );
+    }
+
+    #[test]
+    fn a_project_pointer_or_blanket_trait_precedes_the_target() {
+        for (implementation, import) in [
+            (
+                "impl<T> Pick for Box<T> { fn go(&self) {} }",
+                "use other::Pick;",
+            ),
+            (
+                "type Held<T> = Box<T>; impl<T> Pick for Held<T> { fn go(&self) {} }",
+                "use other::Pick;",
+            ),
+            ("impl<T> Pick for T { fn go(&self) {} }", "use other::Pick;"),
+            (
+                "impl<T> Pick for std::rc::Rc<T> { fn go(&self) {} }",
+                "use other::Pick;",
+            ),
+            (
+                "impl<T> Pick for std::sync::Arc<T> { fn go(&self) {} }",
+                "use other::Pick;",
+            ),
+            (
+                "impl<T> Pick for Box<T> { fn go(&self) {} }",
+                "use missing::*;",
+            ),
+        ] {
+            let written = if implementation.contains("Rc<T>") {
+                "std::rc::Rc<K>"
+            } else if implementation.contains("Arc<T>") {
+                "std::sync::Arc<K>"
+            } else {
+                "Box<K>"
+            };
+            let body = format!(
+                "mod other {{ pub trait Pick {{ fn go(&self); }} {implementation} }}
+            {import} pub fn run(k: {written}) {{ k.go(); }}"
+            );
+            assert!(calls(&body, "k.go()").is_empty(), "{body}");
+        }
+        let body =
+        "mod other { pub trait Pick { fn go(&self); } impl<T> Pick for Box<T> { fn go(&self) {} } }
+        pub fn run(k: Box<K>) { k.go(); }";
+        assert_eq!(calls(body, "k.go()"), [format!("{ROOT}#K/go")]);
+    }
+
+    #[test]
+    fn a_pointer_implementation_added_in_another_file_reaches_callers() {
+        let library = "mod other; use other::Pick; pub struct K; impl K { pub fn go(&self) {} }
+        pub fn run(k: Box<K>) { k.go(); }";
+        let before = "pub trait Pick { fn go(&self); }";
+        let after = "pub trait Pick { fn go(&self); } impl<T> Pick for Box<T> { fn go(&self) {} }";
+        let [first, second] = after_an_edit(
+            &[("src/lib.rs", library), ("src/other.rs", before)],
+            &[("src/lib.rs", library), ("src/other.rs", after)],
+            "k.go()",
+        );
+        assert_eq!(first, [format!("{ROOT}#K/go")]);
+        assert!(second.is_empty());
+    }
+
+    #[test]
+    fn standard_pointer_traits_precede_inherent_target_methods() {
+        for (pointer, members) in [
+            (
+                "Box<K>",
+                &["clone", "as_ref", "as_mut", "into", "try_into"][..],
+            ),
+            (
+                "std::rc::Rc<K>",
+                &["clone", "as_ref", "into", "try_into", "to_owned"][..],
+            ),
+            (
+                "std::sync::Arc<K>",
+                &["clone", "as_ref", "into", "try_into", "to_owned"][..],
+            ),
+        ] {
+            for member in members {
+                let call = match *member {
+                    "into" => format!("let _: {pointer} = k.into()"),
+                    "try_into" => {
+                        format!("let _: Result<{pointer}, std::convert::Infallible> = k.try_into()")
+                    }
+                    _ => format!("k.{member}()"),
+                };
+                let body = format!(
+                    "#[derive(Clone)] pub struct Item;
+                impl K {{ pub fn {member}(&self) {{}} }}
+                impl Clone for K {{ fn clone(&self) -> Self {{ loop {{}} }} }}
+                pub fn run(mut k: {pointer}) {{ {call}; }}"
+                );
+                assert!(calls(&body, &format!("k.{member}()")).is_empty(), "{body}");
+            }
+        }
+        let body = "impl K { pub fn strong_count(&self) {} }
+        pub fn run(k: std::rc::Rc<K>) { k.strong_count(); }";
+        // Rc's inherent strong_count has no receiver, so Rust reaches K's method.
+        assert_eq!(
+            calls(body, "k.strong_count()"),
+            [format!("{ROOT}#K/strong_count")]
+        );
+    }
+
+    #[test]
+    fn target_traits_decide_conditional_pointer_methods() {
+        for (member, signature, call, implemented) in [
+            (
+                "eq",
+                "fn eq(&self, _: &Self) -> bool { true }",
+                "k.eq(&k)",
+                "impl PartialEq for K { fn eq(&self, _: &Self) -> bool { true } }",
+            ),
+            (
+                "to_string",
+                "fn to_string(&self) -> String { String::new() }",
+                "k.to_string()",
+                "impl std::fmt::Display for K { fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) } }",
+            ),
+            (
+                "to_owned",
+                "fn to_owned(&self) {}",
+                "k.to_owned()",
+                "impl Clone for K { fn clone(&self) -> Self { loop {} } }",
+            ),
+        ] {
+            let body = format!("impl K {{ pub {signature} }} pub fn run(k: Box<K>) {{ {call}; }}");
+            assert_eq!(calls(&body, call), [format!("{ROOT}#K/{member}")]);
+            let body = format!("{implemented} {body}");
+            assert!(calls(&body, call).is_empty(), "{body}");
+        }
+        let body =
+            "impl Iterator for K { type Item = (); fn next(&mut self) -> Option<()> { None } }
+        pub fn run(mut k: Box<K>) { k.next(); }";
+        assert!(calls(body, "k.next()").is_empty());
+        assert_eq!(
+            calls("pub fn run(k: Box<K>) { k.next(); }", "k.next()"),
+            [format!("{ROOT}#K/next")]
+        );
+    }
+
+    #[test]
+    fn imported_standard_traits_precede_inherent_target_methods() {
+        for (member, imported, call) in [
+            ("borrow", "std::borrow::Borrow", "k.borrow()"),
+            ("borrow_mut", "std::borrow::BorrowMut", "k.borrow_mut()"),
+            ("deref", "std::ops::Deref", "k.deref()"),
+            (
+                "hash",
+                "std::hash::Hash",
+                "k.hash(&mut std::collections::hash_map::DefaultHasher::new())",
+            ),
+            ("fmt", "std::fmt::Debug", "k.fmt(f)"),
+            ("type_id", "std::any::Any", "k.type_id()"),
+        ] {
+            let expression = match member {
+                "borrow" => format!("let _: &Box<K> = {call}"),
+                "borrow_mut" => format!("let _: &mut Box<K> = {call}"),
+                _ => call.to_owned(),
+            };
+            let body = format!("use {imported}; impl K {{ pub fn {member}(&self) {{}} }}
+            impl std::hash::Hash for K {{ fn hash<H: std::hash::Hasher>(&self, _: &mut H) {{}} }}
+            impl std::fmt::Debug for K {{ fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{ Ok(()) }} }}
+            pub fn run(mut k: Box<K>, f: &mut std::fmt::Formatter<'_>) {{ {expression}; }}");
+            assert!(calls(&body, call).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn exact_size_and_into_iterator_methods_belong_to_the_box() {
+        for (member, signature, call, implementation) in [
+            (
+                "len",
+                "fn len(&self) -> bool { true }",
+                "k.len()",
+                "impl Iterator for P { type Item = (); fn next(&mut self) -> Option<()> { None } }
+             impl ExactSizeIterator for P {}",
+            ),
+            (
+                "into_iter",
+                "fn into_iter(self) -> bool { true }",
+                "k.into_iter()",
+                "impl Iterator for P { type Item = (); fn next(&mut self) -> Option<()> { None } }",
+            ),
+        ] {
+            let definition = format!("pub struct P; impl P {{ pub {signature} }}");
+            let run = format!("pub fn run(k: Box<P>) {{ {call}; }}");
+            assert_eq!(
+                calls(&format!("{definition} {run}"), call),
+                [format!("{ROOT}#P/{member}")]
+            );
+            assert!(calls(&format!("{definition} {implementation} {run}"), call).is_empty());
+        }
+    }
+
+    #[test]
+    fn clone_from_and_clone_into_use_the_pointer_clone_implementation() {
+        for pointer in ["Box<P>", "std::rc::Rc<P>", "std::sync::Arc<P>"] {
+            for (member, signature, call) in [
+                (
+                    "clone_from",
+                    "fn clone_from(&mut self, _: &Self) -> bool { true }",
+                    "k.clone_from(&other)",
+                ),
+                (
+                    "clone_into",
+                    "fn clone_into(&self, _: &mut Self) -> bool { true }",
+                    "k.clone_into(&mut other)",
+                ),
+            ] {
+                let definition = format!("pub struct P; impl P {{ pub {signature} }}");
+                let run =
+                    format!("pub fn run(mut k: {pointer}, mut other: {pointer}) {{ {call}; }}");
+                let body = format!("{definition} {run}");
+                if pointer == "Box<P>" {
+                    assert_eq!(calls(&body, call), [format!("{ROOT}#P/{member}")]);
+                } else {
+                    assert!(calls(&body, call).is_empty());
+                }
+                let body = format!("impl Clone for P {{ fn clone(&self) -> Self {{ P }} }} {body}");
+                assert!(calls(&body, call).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_derived_iterator_keeps_its_methods_before_those_of_the_target() {
+        let body = "#[derive(Iterator)] pub struct P;
+        impl P { pub fn count(&self) {} }
+        pub fn run(k: Box<P>) { k.count(); }";
+        assert!(calls(body, "k.count()").is_empty());
+    }
+
+    #[test]
+    fn a_custom_derive_does_not_supply_iterator_methods() {
+        for member in ["count", "map", "find"] {
+            let body = format!(
+                "#[derive(Serialize)] pub struct P;
+            impl P {{ pub fn {member}(&self) {{}} }}
+            pub fn run(k: Box<P>) {{ k.{member}(); }}"
+            );
+            assert_eq!(
+                calls(&body, &format!("k.{member}()")),
+                [format!("{ROOT}#P/{member}")]
+            );
+        }
+    }
+
+    #[test]
+    fn a_test_glob_follows_an_ordinary_parent_and_ignores_disabled_names() {
+        let source = "struct K; impl K { fn go(&self) {} }
+        #[cfg(not(test))] struct Option<T>(T);
+        #[cfg(test)] mod tests { use super::*;
+            fn run(item: Option<Box<K>>) -> Option<()> { item?.go(); None }
+        }";
+        assert_eq!(
+            calls_in(&[("src/lib.rs", source)], "src/lib.rs", "item?.go()"),
+            [format!("{ROOT}#K/go")]
+        );
+    }
+
+    #[test]
+    fn only_a_pointer_trait_of_the_callers_build_can_hide_the_target() {
+        let body = "trait Other { fn go(&self); }
+            #[cfg(test)] impl<T> Other for Box<T> { fn go(&self) {} }
+            fn normal(k: Box<K>) { k.go(); }
+            #[cfg(test)] fn check(test: Box<K>) { test.go(); }";
+        assert_calls(body, "k.go()", "K/go");
+        assert!(calls(body, "test.go()").is_empty());
+    }
+
+    #[test]
+    fn typed_self_is_probed_before_the_pointee() {
+        for wrapper in ["Box", "std::rc::Rc", "std::sync::Arc"] {
+            let body = format!(
+                "pub trait Go {{fn go(self: {wrapper}<Self>) {{}}}} impl Go for K {{}}
+                pub fn run(k: {wrapper}<K>, plain: K) {{ k.go(); plain.go(); }}"
+            );
+            assert_calls(&body, "k.go()", "Go/go");
+            assert_calls(&body, "plain.go()", "K/go");
+        }
+        let other = "pub trait Go { fn go(self: std::rc::Rc<Self>) {} } impl Go for K {}
+            pub fn run(k: Box<K>) { k.go(); }";
+        assert_calls(other, "k.go()", "K/go");
+    }
+
+    #[test]
+    fn only_a_matching_pointer_implementation_blocks_autoderef() {
+        for (written, blocks) in [
+            ("std::rc::Rc<K>", false),
+            ("std::sync::Arc<K>", false),
+            ("Box<J>", false),
+            ("Box<K>", true),
+        ] {
+            let body = format!(
+                "pub trait Pick {{fn go(&self) {{}}}} impl Pick for {written} {{}}
+                pub fn run(k: Box<K>) {{ k.go(); }}"
+            );
+            if blocks {
+                assert!(calls(&body, "k.go()").is_empty(), "{body}");
+            } else {
+                assert_calls(&body, "k.go()", "K/go");
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_replay_only_reopens_a_reader_of_the_edited_shape_build_and_member() {
+        use super::super::{parse_sources, resolve_rust_shared};
+        use crate::static_resolution::replay::{
+            changed_rows::ChangedRows,
+            lookups::{Key, TableName},
+        };
+        let source = format!("{TYPES} pub fn run(k: Box<K>) {{ k.go(); }}");
+        let parsed = parse_sources(&[("src/lib.rs", &source)]);
+        let (_, result) = resolve_rust_shared(
+            &[("src/lib.rs", std::sync::Arc::new(source))],
+            &parsed,
+            (
+                "Cargo.toml",
+                "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            None,
+        );
+        let replay = result.replay.expect("pointer reader");
+        let reached = |shape: &str, build: &str, member: &str| {
+            let mut rows = ChangedRows::default();
+            let key = [
+                shape,
+                build,
+                member,
+                "",
+                "fixture",
+                "src/other.rs",
+                "0",
+                "fixture",
+                "Pick",
+            ]
+            .map(str::to_owned);
+            rows.state_cells(
+                TableName::PointerTraits,
+                Key::Path(key.to_vec()),
+                None,
+                Some(Box::default()),
+            );
+            !replay.askers.of_rows(&rows, |_, _| None).is_empty()
+        };
+        assert!(reached("boxed::Box", "0", "go"));
+        assert!(reached("", "0", "go"));
+        assert!(!reached("rc::Rc", "0", "go"));
+        assert!(!reached("boxed::Box", "1", "go"));
+        assert!(!reached("boxed::Box", "0", "other"));
+    }
+
+    #[test]
+    fn a_glob_must_supply_a_visible_type_to_shadow_option() {
+        for item in [
+            "pub fn Option() {}",
+            "struct Option<T>(T);",
+            "mod inner { pub fn Option() {} } pub use self::inner::Option;",
+        ] {
+            let body = format!(
+                "mod m {{ {item} }} use m::*; pub fn run(x: Option<K>) -> Option<()> {{ x?.go(); None }}"
+            );
+            assert_calls(&body, "x?.go()", "K/go");
+        }
+        let shadow = "mod m { pub struct Option<T>(T); } use m::*;
+            pub fn run(x: Option<K>) { x?.go(); }";
+        assert!(calls(shadow, "x?.go()").is_empty());
+    }
+
+    #[test]
+    fn a_box_clones_only_with_a_cloneable_target() {
+        let body = "impl K {pub fn clone(&self) {}}
+             pub fn run(k: Box<K>, r: std::rc::Rc<K>) { k.clone(); r.clone(); }";
+        assert_calls(body, "k.clone()", "K/clone");
+        assert!(calls(body, "r.clone()").is_empty());
+        let cloneable =
+            format!("impl Clone for K {{fn clone(&self) -> Self {{ loop {{}} }} }} {body}");
+        assert!(calls(&cloneable, "k.clone()").is_empty());
     }
 }

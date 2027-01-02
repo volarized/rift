@@ -1081,6 +1081,32 @@ impl<'source> Namespaces<'source> {
         member: &str,
         work: &mut Work,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        let method = self.receiver_method_at_owner(file, receiver, member, work);
+        // A suspended owner is still being resolved. Following its written
+        // return type here would re-enter the very same chain of calls.
+        // The same applies to reference walks that are unwinding at their limit.
+        if method.is_some() || work.rust_owners.waits() || work.rust_owners.references_cut() {
+            return method;
+        }
+        // A written pointer type can itself come from a method call.
+        if !work.rust_owners.enter_references() {
+            return None;
+        }
+        let method = self.pointer_method(file, receiver, member, work);
+        if work.rust_owners.leave_references() {
+            work.rust_owners.end_walk(file, "pointer receivers");
+            return None;
+        }
+        method
+    }
+
+    fn receiver_method_at_owner(
+        &self,
+        file: &File<'source>,
+        receiver: ByteRange,
+        member: &str,
+        work: &mut Work,
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         let type_path = match self.receiver_owner(file, receiver, work)? {
             ReceiverOwner::Target(owner, declared) => {
                 return self
@@ -1104,40 +1130,42 @@ impl<'source> Namespaces<'source> {
         if parameter.kind != StaticBindingKind::RustTypeParameter {
             return None;
         }
-        self.bound_member(file, receiver.start, parameter, member, work)
-            .map(|method| (method, ReadCrate::reader(file)))
+        self.bound_member(
+            file,
+            (receiver.start, Some(receiver)),
+            parameter,
+            member,
+            work,
+        )
+        .map(|method| (method, ReadCrate::reader(file)))
     }
 
-    /// The one member named `member` that the trait bounds of a type parameter declare;
-    /// a bound that is not a known trait, or two bounds that declare it, give none.
+    /// Collect all bounds before choosing a receiver form, including
+    /// methods inherited from a supertrait of a directly named bound.
     pub(super) fn bound_member(
         &self,
         file: &File<'source>,
-        position: u64,
+        (position, receiver): (u64, Option<ByteRange>),
         parameter: &rift_syntax::StaticBinding,
         member: &str,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let mut selected: Option<Target<'source>> = None;
+        use super::trait_objects::{Bound, BoundReceiver};
         let bounds = self
             .bounds
             .get(&(file.document.path.as_str(), parameter.name))?;
+        let mut owners = Vec::new();
         for &bound in bounds {
             work.charge();
-            let owner = self
-                .edge_type_target(file, bound, work)
-                .filter(|owner| RustSymbolKind::Trait.matches(owner.symbol.kind))?;
-            let Some(target) =
-                self.inherent_method(file, position, (owner, member), ArgumentSite::Unknown, work)
-            else {
-                continue;
-            };
-            if selected.is_some_and(|previous| !same_declaration(previous, target)) {
-                return None;
+            if let Bound::Trait(owner) = self.method_bound(file, bound, member, work)? {
+                owners.push(owner);
             }
-            selected = Some(target);
         }
-        selected
+        let read = receiver.map(|receiver| self.value_references(file, receiver, work));
+        let site = read.as_ref().map_or(BoundReceiver::Path, |read| {
+            BoundReceiver::Method(read.known())
+        });
+        self.trait_bound_method((file, position), owners, member, site, work)
     }
 
     /// Reads the owner of the value at `range`. Each owner it follows from is asked for with
@@ -1214,7 +1242,9 @@ impl<'source> Namespaces<'source> {
                 StaticBindingKind::RustValue { initializer, .. } => {
                     self.receiver_owner(file, initializer, work)
                 }
-                StaticBindingKind::Shadow => self.closure_parameter_owner(file, binding, work),
+                StaticBindingKind::Shadow => self
+                    .pattern_owner(file, binding, work)
+                    .or_else(|| self.closure_parameter_owner(file, binding, work)),
                 StaticBindingKind::Local | StaticBindingKind::RustUse { .. } => {
                     self.unit_value_owner(file, range, work).map(read)
                 }
@@ -1604,6 +1634,11 @@ fn closure_parameter_position(closure: &str, offset: usize) -> Option<(usize, Op
 
 /// Comma-separated parts at nesting depth zero; unbalanced text gives none.
 pub(super) fn split_top_level(text: &str) -> Option<Vec<&str>> {
+    split_top_level_on(text, b',')
+}
+
+/// Parts separated by `separator` outside balanced type and expression groups.
+pub(super) fn split_top_level_on(text: &str, separator: u8) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let mut depth = 0_usize;
     let mut start = 0;
@@ -1613,7 +1648,7 @@ pub(super) fn split_top_level(text: &str) -> Option<Vec<&str>> {
             b'(' | b'[' | b'{' | b'<' => depth = depth.checked_add(1)?,
             b'>' if index > 0 && bytes[index - 1] == b'-' => {}
             b')' | b']' | b'}' | b'>' => depth = depth.checked_sub(1)?,
-            b',' if depth == 0 => {
+            byte if *byte == separator && depth == 0 => {
                 parts.push(&text[start..index]);
                 start = index + 1;
             }
