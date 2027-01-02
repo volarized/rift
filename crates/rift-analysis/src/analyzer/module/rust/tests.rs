@@ -246,6 +246,7 @@ fn context_facts(
         limits,
         rift_syntax::SyntaxFactsParts {
             origin: facts.origin(),
+            places: facts.places().clone(),
             language: facts.language().clone(),
             symbols,
             left_out_symbols: facts.left_out_symbols().to_vec(),
@@ -8342,4 +8343,31 @@ fn nested_initializer_impl_uses_the_nearest_type_or_import() {
             assert_eq!(method, expected);
         }
     }
+}
+
+#[test]
+fn glob_fanout_is_complete_or_the_publication_is_refused() {
+    let source = "pub mod base { pub struct A; pub struct B; }
+        pub mod one { pub use crate::base::*; }
+        pub mod two { pub use crate::base::*; }";
+    let resolve = || library_exports(source);
+    let enough = crate::ResolutionBudget::new(1 << 20, || false);
+    assert_eq!(enough.checked(resolve).expect("all exports").len(), 4);
+    let small = crate::ResolutionBudget::new(1, || false);
+    assert_eq!(
+        small.checked(resolve).expect_err("reservation").slug(),
+        rift_error::errors::core::server_memory_limit()
+            .error()
+            .slug()
+    );
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let ended = crate::ResolutionBudget::new(1 << 20, move || {
+        checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 2
+    });
+    assert_eq!(
+        ended.checked(resolve).expect_err("cancellation").slug(),
+        rift_error::errors::index::workspace_cancelled()
+            .error()
+            .slug()
+    );
 }

@@ -384,10 +384,11 @@ pub(super) fn each_part<R: Send>(count: usize, run: impl Fn(usize) -> R + Send +
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+        let budget = crate::ResolutionBudget::current();
         (0..count)
             .into_par_iter()
             .with_min_len(16)
-            .map(run)
+            .map(|at| budget.enter(|| run(at)))
             .collect()
     }
     #[cfg(not(feature = "parallel"))]

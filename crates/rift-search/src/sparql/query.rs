@@ -384,6 +384,12 @@ impl GraphQuery {
         self.admission.ordered
     }
 
+    /// Evaluates a projection that has already applied the outer OFFSET and LIMIT.
+    #[must_use]
+    pub fn without_slice(&self) -> Self {
+        Self::new(self.unsliced().0, self.admission.clone())
+    }
+
     /// The query without its outer slice, and that slice's offset and limit.
     pub(super) fn unsliced(&self) -> (Query, u64, Option<u64>) {
         let mut query = self.query().clone();

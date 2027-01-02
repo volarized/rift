@@ -358,7 +358,9 @@ impl<Kind: LaneKind> Lane<Kind> {
     /// A blocking caller waits outside the CPU pool while a worker computes.
     pub(crate) fn blocking_analysis<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
         let parent = rift_tracing::Span::current();
-        self.rayon_pool.install(move || parent.in_scope(work))
+        let budget = rift_analysis::ResolutionBudget::current();
+        self.rayon_pool
+            .install(move || budget.enter(|| parent.in_scope(work)))
     }
 
     /// Hand analysis from an async request to the same workers as parallel jobs.
@@ -484,7 +486,8 @@ impl<Kind: LaneKind> Lane<Kind> {
                         return errors::server::read_cancelled().fail();
                     }
                     let parent = rift_tracing::Span::current();
-                    pool.install(move || parent.in_scope(|| work(token)))
+                    let budget = rift_analysis::ResolutionBudget::current();
+                    pool.install(move || budget.enter(|| parent.in_scope(|| work(token))))
                 },
             )
             .await
@@ -836,7 +839,16 @@ impl<Kind: LaneKind> Lane<Kind> {
                     }
                     parent.in_scope(|| {
                         rift_tracing::debug!(work = operation, "worker execution started");
-                        work(&cancellation, &pool)
+                        let token = cancellation.clone();
+                        let bytes = if Kind::LARGE {
+                            rift_search::sparql::COMPUTED_BYTES_MAX
+                        } else {
+                            WORKER_STACK_BYTES
+                        };
+                        let budget = rift_analysis::ResolutionBudget::new(bytes, move || {
+                            token.is_cancelled()
+                        });
+                        budget.enter(|| work(&cancellation, &pool))
                     })
                 };
                 let mut answer = std::pin::pin!(async move {
@@ -1131,9 +1143,10 @@ impl WorkerLanes {
             self.graph_place(operation),
             move |token, pool| {
                 let parent = rift_tracing::Span::current();
+                let budget = rift_analysis::ResolutionBudget::current();
                 pool.install(move || {
                     drop(queued);
-                    parent.in_scope(|| work(token))
+                    budget.enter(|| parent.in_scope(|| work(token)))
                 })
             },
         )

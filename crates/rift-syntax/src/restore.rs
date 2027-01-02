@@ -22,6 +22,8 @@ use crate::{
 /// them, attached documentation, parser errors, and omission counts unchanged.
 #[derive(Debug, Clone)]
 pub struct SyntaxFactsParts {
+    /// Parent positions and item roots captured during parsing.
+    pub places: crate::SyntaxPlaces,
     /// Recorded provider or framework origin, retained through checked construction.
     pub origin: crate::SyntaxOrigin,
     /// Actual provider language and dialect.
@@ -856,6 +858,9 @@ impl SyntaxFacts {
                 || !ShippedLanguage::of(&parts.language)
                     .is_some_and(ShippedLanguage::is_typescript))
         {
+            return errors::syntax::facts_structure_invalid().fail();
+        }
+        if !parts.places.valid(source, limits, parts.symbols.len()) {
             return errors::syntax::facts_structure_invalid().fail();
         }
         validate_symbols(source, limits, &parts)?;

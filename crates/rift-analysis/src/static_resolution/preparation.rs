@@ -159,11 +159,17 @@ impl<'source> PreparedFiles<'source> {
         work: &mut Work,
     ) -> Option<()> {
         use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+        let budget = crate::ResolutionBudget::current();
         let prepared = pending
             .par_iter()
             .map(|document| {
-                let mut work = Work::new();
-                (prepare(document, &mut work), work.used)
+                budget.enter(|| {
+                    let mut work = Work::new();
+                    (
+                        budget.ready().and_then(|()| prepare(document, &mut work)),
+                        work.used,
+                    )
+                })
             })
             .collect::<Vec<_>>();
         for (file, used) in prepared {

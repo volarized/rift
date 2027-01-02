@@ -1476,7 +1476,64 @@ fn worktree_states_read_back_each_state_newest_first_after_the_main_worktree() -
 }
 
 #[test]
-fn worktree_state_is_read_from_a_linked_worktree_and_a_removed_one_leaves_the_list() -> TestResult {
+fn prune_worktree_records_keeps_an_offline_worktree() -> TestResult {
+    use super::WorktreeState;
+    let (directory, root) = linked_worktree_fixture(&["agent-a"])?;
+    let linked = directory.path().join("agent-a");
+    let offline = directory.path().join("offline");
+    let entry = super::worktree_states(&root)?.remove(1);
+    super::set_worktree_state(
+        &root,
+        (Some("agent-a"), entry.created),
+        WorktreeState::Queued,
+    )?;
+
+    fs::rename(&linked, &offline)?;
+    assert_eq!(super::worktree_states(&root)?.len(), 1);
+    let deleted = super::prune_removed_worktrees(&root)?;
+    fs::rename(&offline, &linked)?;
+
+    assert_eq!(deleted, 0);
+    assert_eq!(
+        super::worktree_states(&root)?[1].state,
+        WorktreeState::Queued
+    );
+    Ok(())
+}
+
+#[test]
+fn prune_worktree_records_keeps_a_worktree_added_after_listing() -> TestResult {
+    use super::WorktreeState;
+    let (directory, root) = linked_worktree_fixture(&[])?;
+    let linked = directory.path().join("agent-a");
+    let deleted = super::worktree_state::prune_worktree_records(&root, || {
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().expect("utf8"),
+            ],
+        );
+        let entry = super::worktree_states(&root)?.remove(1);
+        super::set_worktree_state(
+            &root,
+            (Some("agent-a"), entry.created),
+            WorktreeState::Queued,
+        )
+    })?;
+
+    assert_eq!(deleted, 0);
+    assert_eq!(
+        super::worktree_states(&root)?[1].state,
+        WorktreeState::Queued
+    );
+    Ok(())
+}
+
+#[test]
+fn prune_worktree_records_deletes_a_removed_worktree_record() -> TestResult {
     use super::{WorktreeRecord, WorktreeState};
     let (directory, root) = linked_worktree_fixture(&["agent-a"])?;
     let linked = directory.path().canonicalize()?.join("agent-a");
@@ -1498,11 +1555,12 @@ fn worktree_state_is_read_from_a_linked_worktree_and_a_removed_one_leaves_the_li
         &["worktree", "remove", linked.to_str().expect("utf8")],
     );
     assert_eq!(super::worktree_states(&root)?.len(), 1);
+    assert_eq!(super::prune_removed_worktrees(&root)?, 1);
     Ok(())
 }
 
 #[test]
-fn worktree_recreated_under_the_same_name_does_not_inherit_the_old_record() -> TestResult {
+fn prune_worktree_records_does_not_pass_state_to_a_recreated_worktree() -> TestResult {
     use super::{WorktreeRecord, WorktreeState};
     let (directory, root) = linked_worktree_fixture(&["agent-a"])?;
     let linked = directory.path().canonicalize()?.join("agent-a");
@@ -1536,6 +1594,8 @@ fn worktree_recreated_under_the_same_name_does_not_inherit_the_old_record() -> T
     assert_ne!(new.created, old.created);
     assert_eq!(new.state, WorktreeState::NotIndexed);
     assert_eq!(Some(new.activity), new.created);
+    assert_eq!(super::prune_removed_worktrees(&root)?, 1);
+    assert_eq!(super::worktree_states(&root)?[1], new);
     Ok(())
 }
 

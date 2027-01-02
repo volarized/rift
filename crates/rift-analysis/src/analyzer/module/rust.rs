@@ -3057,10 +3057,6 @@ fn local_exports(
     rows: &mut FileRows<'_>,
 ) {
     prepared.unresolved_exports |= !globs.is_empty();
-    let Some(work_max) = reexports::work_max(input.syntax()) else {
-        prepared.unresolved_exports = !requested.is_empty() || !globs.is_empty();
-        return;
-    };
     let (mut work, mut export_paths) = (0usize, ExportPaths::default());
     let files = selected
         .iter()
@@ -3078,25 +3074,41 @@ fn local_exports(
         (&prepared.anchors, assigned, &prepared.shared_rust_modules),
         &modules,
         rows,
-        work_max,
     );
-    let mut requested = requested.to_vec();
-    if reexports::expand(globs, &mut declarations, &mut requested, &mut work).is_none() {
-        prepared.unresolved_exports = true;
+    // Resolve conflicts while streaming names. A later glob can still
+    // invalidate a binding, so publish only after the stream ends.
+    let mut scratch = crate::resolution_budget::Scratch::new();
+    let mut pending = Vec::<Requested<'_>>::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut refused = std::collections::BTreeSet::new();
+    if reexports::expand(
+        globs,
+        &mut declarations,
+        requested,
+        &mut scratch,
+        |request| {
+            let (namespace, (path, range, name, _, _)) = &request;
+            let Some(identity) = export_identity(input, namespace, name) else {
+                return;
+            };
+            let Some(file) = files.get(path.as_str()).copied() else {
+                return;
+            };
+            let admitted = modules.admitted(file, *range);
+            if admitted != Some(false) && (admitted.is_none() || !seen.insert(identity.clone())) {
+                refused.insert(identity.clone());
+            }
+            pending.push((request, identity, file, admitted));
+        },
+        &mut work,
+    )
+    .is_none()
+    {
+        let _ = scratch.refuse::<()>();
         return;
     }
-    // Each request with the address it gives its name, and its item's admission.
-    let requested = requested
-        .into_iter()
-        .filter_map(|request| {
-            let (namespace, (path, range, name, _, _)) = &request;
-            let identity = export_identity(input, namespace, name)?;
-            let file = files.get(path.as_str()).copied()?;
-            let admitted = modules.admitted(file, *range);
-            Some((request, identity, file, admitted))
-        })
-        .collect::<Vec<_>>();
-    let refused = conflicting_requests(&requested);
+    drop(seen);
+    let requested = pending;
     #[cfg(test)]
     EXPORT_WORK.set((work, 0));
     let mut completed = std::collections::BTreeSet::new();
@@ -3106,18 +3118,15 @@ fn local_exports(
     let mut waiting = BTreeMap::<Vec<String>, Vec<usize>>::new();
     let mut pass = (0..requested.len()).collect::<std::collections::BTreeSet<_>>();
     let mut later = std::collections::BTreeSet::new();
-    'passes: while !pass.is_empty() {
+    while !pass.is_empty() {
         while let Some(index) = pass.pop_first() {
             let Some((request, identity, file, admitted)) = requested.get(index) else {
                 continue;
             };
-            let Some(next) = work.checked_add(1) else {
-                break 'passes;
-            };
-            work = next;
-            if work > work_max {
-                break 'passes;
+            if scratch.take(0).is_none() {
+                return;
             }
+            work = work.saturating_add(1);
             #[cfg(test)]
             EXPORT_WORK.set((EXPORT_WORK.get().0, EXPORT_WORK.get().1 + 1));
             if completed.contains(identity) || refused.contains(identity) || *admitted != Some(true)
@@ -3137,7 +3146,6 @@ fn local_exports(
                 (&modules, visibility),
                 request,
                 &mut work,
-                work_max,
             );
             let Some((target, target_path, target_qualified_name, target_owner)) = target else {
                 let (namespace, (_, _, _, path, _)) = request;
@@ -3336,7 +3344,6 @@ fn export_target(
     (modules, visibility): (&Modules<'_, '_>, Option<&str>),
     request: &(Vec<String>, macros::Export),
     work: &mut usize,
-    work_max: usize,
 ) -> Option<(
     SymbolAddress,
     String,
@@ -3345,13 +3352,8 @@ fn export_target(
 )> {
     let (namespace, (_, _, _, target, _)) = request;
     let local = requested_path(namespace, target).and_then(|target_path| {
-        // The charge is what reading the bindings in order costs, so the bound holds
-        // the same requests as before.
         let (found, read) = export_paths.first(exports, &target_path);
         *work = work.checked_add(read)?;
-        if *work > work_max {
-            return None;
-        }
         if let Some(export) = found.and_then(|found| exports.get(found)) {
             return Some((
                 export.target.clone(),
@@ -3382,7 +3384,7 @@ fn export_target(
         {
             None
         }
-        None => external_target(input, target, work, work_max),
+        None => external_target(input, target, work),
     }
 }
 
@@ -3427,26 +3429,10 @@ type Requested<'input> = (
     Option<bool>,
 );
 
-/// The addresses several requests give, or one whose item's condition is unknown.
-fn conflicting_requests(requested: &[Requested<'_>]) -> std::collections::BTreeSet<SymbolAddress> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut refused = std::collections::BTreeSet::new();
-    for (_, identity, _, admitted) in requested {
-        if *admitted == Some(false) {
-            continue;
-        }
-        if admitted.is_none() || !seen.insert(identity) {
-            refused.insert(identity.clone());
-        }
-    }
-    refused
-}
-
 fn external_target(
     input: &ModulePlacementInput<'_>,
     path: &[String],
     work: &mut usize,
-    work_max: usize,
 ) -> Option<(
     SymbolAddress,
     String,
@@ -3456,9 +3442,6 @@ fn external_target(
     let mut found = None;
     for dependency in input.dependencies() {
         *work = work.checked_add(1)?;
-        if *work > work_max {
-            return None;
-        }
         let Some((identity, declaration, unit)) = dependency.target(
             path,
             &ShippedLanguage::Rust.language(),
@@ -3535,7 +3518,7 @@ fn local_target<'input>(
     (path, namespace, visibility): (&[String], &[String], Option<&str>),
     work: &mut usize,
 ) -> Option<LocalDeclaration<'input>> {
-    declarations.charge(work, 1)?;
+    LocalDeclarations::charge(work, 1)?;
     let (file, symbol, identity) = declarations.only(path, work)?;
     let admitted = modules.admitted(file, symbol.item_range);
     let spelled = file

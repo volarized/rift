@@ -155,6 +155,7 @@ type Scope = (Option<[u64; 2]>, Option<Vec<[u64; 2]>>);
 
 #[derive(Serialize, Deserialize)]
 struct CapturedFacts {
+    places: rift_syntax::SyntaxPlaces,
     language: Language,
     source_identity: rift_core::FileKey,
     analyzer_revision: String,
@@ -170,6 +171,7 @@ impl CapturedFacts {
     fn capture(syntax: &PackageSyntax) -> Self {
         let identity = syntax.identity();
         Self {
+            places: syntax.facts().places().clone(),
             language: identity.language.clone(),
             source_identity: identity.source_identity.clone(),
             analyzer_revision: identity.analyzer_revision.clone(),
@@ -241,6 +243,7 @@ impl CapturedFacts {
             limits,
             SyntaxFactsParts {
                 origin: rift_syntax::SyntaxOrigin::Provider,
+                places: self.places.clone(),
                 language: self.language.clone(),
                 symbols: self
                     .symbols

@@ -40,6 +40,7 @@ pub(crate) use installed::KeptAnalyses;
 pub(crate) struct QueryPageOptions<'a> {
     pub(crate) include: rift_protocol::query::QueryInclude,
     pub(crate) configuration: &'a QueryConfiguration,
+    pub(crate) window_total: Option<usize>,
     pub(crate) page: u64,
     pub(crate) max_results: u64,
     pub(crate) warnings: Vec<ReadWarning>,
@@ -858,11 +859,8 @@ impl RiftMcp {
         answered_by(
             deadline.at(),
             self.lanes.read.run("retained query page", move || {
-                let Some((view, bytes, targets)) = views.get().and_then(|views| {
-                    views.query_with_witnesses::<edges::retained::QueryTargets>(
-                        &key.answer,
-                        paging.1,
-                    )
+                let Some((view, bytes, material)) = views.get().and_then(|views| {
+                    views.query_with_witnesses::<QueryMaterial>(&key.answer, paging.1)
                 }) else {
                     return Ok(None);
                 };
@@ -871,10 +869,18 @@ impl RiftMcp {
                 if paging.0 == 1 && epoch != key.epoch {
                     return Ok(None);
                 }
+                let window = material.as_ref().and_then(|held| held.symbols.as_ref());
+                if window
+                    .is_some_and(|page| paging.0 != 1 || usize::try_from(paging.1) != Ok(page.size))
+                {
+                    // Replay the ordered scan against the same revision, keeping the view.
+                    return Ok(None);
+                }
                 let mut output = query_page(
                     Some(&view),
                     &answer,
                     QueryPageOptions {
+                        window_total: window.map(|page| page.total),
                         include: paging.2,
                         configuration: &configuration,
                         page: paging.0,
@@ -886,8 +892,8 @@ impl RiftMcp {
                 if let QueryReadResult::Results(answer) = &mut output.result {
                     answer.revision = Some(revision);
                 }
-                if let Some(targets) = targets {
-                    retained::publish(&output, &targets, Some(&active));
+                if let Some(held) = material {
+                    retained::publish(&output, &held.targets, Some(&active));
                 }
                 Ok(Some(Json(output)))
             }),
@@ -1500,6 +1506,7 @@ fn project_local_endpoints(
                 input.project_syntax_elements(
                     reads,
                     rift_search::sparql::SyntaxSelection {
+                        unit: None,
                         symbols,
                         source: syntax_elements.source,
                     },
@@ -1591,6 +1598,7 @@ struct InventoryProjection<'read> {
 /// the projection read the captured inventory rather than one exact identity.
 fn project_inventory(
     projection: InventoryProjection<'_>,
+    symbols: Option<&mut rift_search::sparql::NameWindow>,
     dataset: &mut rift_search::sparql::GraphDatasetBuilder,
     cancellation: &QueryCancellation,
     deadline: RequestDeadline,
@@ -1641,6 +1649,16 @@ fn project_inventory(
         )?;
         return Ok(reads_inventory(selection.symbols));
     }
+    if let Some(window) = symbols {
+        input.project_name_window(
+            reads,
+            window,
+            dataset,
+            cancellation,
+            deadline.at().into_std(),
+        )?;
+        return Ok(true);
+    }
     if let Some(selection) = query.symbol_selection() {
         input.project_symbol_rows(
             reads,
@@ -1676,6 +1694,7 @@ fn constrain_provider_expiry<'view>(
 
 #[derive(Default)]
 struct Projection {
+    symbols: Option<rift_search::sparql::NameWindow>,
     acquired: Vec<AcquiredAdjacency>,
     retrieved: Vec<AcquiredRetrieval>,
     warnings: Vec<ReadWarning>,
@@ -1744,6 +1763,7 @@ impl AcquiredGraph {
                     local_semantics,
                     exact: exact.as_ref(),
                 },
+                projection.symbols.as_mut(),
                 dataset,
                 cancellation,
                 deadline,
@@ -1778,7 +1798,19 @@ impl AcquiredGraph {
         let reads = Arc::clone(&first.reads);
         let input = reads.local_search_view_input()?;
         let mut dataset = local_graph(&query, first.limits, &reads, cancellation)?;
-        let mut projection = Projection::default();
+        let symbols = if graphs.len() == 1
+            && first.selected.is_none()
+            && first.local_semantics.is_none()
+            && first.exact.is_none()
+        {
+            query.ordered_symbol_name(&Pagination::new(paging.0, paging.1, 0))
+        } else {
+            None
+        };
+        let mut projection = Projection {
+            symbols,
+            ..Projection::default()
+        };
         for (query, graph) in graphs {
             if !graph.project(
                 &query,
@@ -1792,6 +1824,7 @@ impl AcquiredGraph {
             }
         }
         let Projection {
+            symbols,
             acquired: all_acquired,
             retrieved: all_retrieved,
             warnings: all_warnings,
@@ -1799,7 +1832,7 @@ impl AcquiredGraph {
         } = projection;
         drop(snapshots);
         let dataset = dataset.build_cancellable(cancellation)?;
-        let answer = match evaluate_local_graph(&dataset, &query, cancellation)? {
+        let answer = match evaluate_local_graph(&dataset, &query, symbols.as_ref(), cancellation)? {
             Ok(answer) => answer,
             Err(reason) => return Ok(query_unavailable(reason).into()),
         };
@@ -1813,7 +1846,10 @@ impl AcquiredGraph {
             return Ok(refusal.into());
         }
         let views = views.get().ok_or_else(retention_failure)?;
-        let targets = Arc::new(retained::select(sources, &answer, cancellation)?);
+        let material = Arc::new(QueryMaterial {
+            targets: retained::select(sources, &answer, cancellation)?,
+            symbols,
+        });
         let retention = QueryRetention {
             key,
             answer: &answer,
@@ -1822,10 +1858,10 @@ impl AcquiredGraph {
             warnings: all_warnings,
             acquired: &all_acquired,
             retrieved: &all_retrieved,
-            targets: Arc::clone(&targets),
+            material: Arc::clone(&material),
         };
         let output = retention.store(views, input, cancellation)?;
-        retained::publish(&output, &targets, None);
+        retained::publish(&output, &material.targets, None);
         Ok(output)
     }
 }
@@ -1899,6 +1935,28 @@ type KeptAnswer = (u64, QueryAnswer, Vec<ReadWarning>, QueryDisplay);
 /// Most kept answers one evaluation is compared with before it is stored.
 const COMPARISONS_MAX: usize = 8;
 
+/// Material shared with later pages, charged to the same bound as the encoded rows.
+#[derive(Default)]
+struct QueryMaterial {
+    targets: edges::retained::QueryTargets,
+    symbols: Option<rift_search::sparql::NameWindow>,
+}
+
+impl QueryMaterial {
+    fn is_empty(&self) -> bool {
+        self.targets.is_empty() && self.symbols.is_none()
+    }
+
+    fn bytes(&self) -> usize {
+        let targets = if self.targets.is_empty() {
+            0
+        } else {
+            self.targets.bytes()
+        };
+        targets.saturating_add(self.symbols.as_ref().map_or(0, |rows| rows.omitted_bytes))
+    }
+}
+
 struct QueryRetention<'answer> {
     key: QueryKey,
     answer: &'answer QueryAnswer,
@@ -1907,7 +1965,7 @@ struct QueryRetention<'answer> {
     warnings: Vec<ReadWarning>,
     acquired: &'answer [AcquiredAdjacency],
     retrieved: &'answer [AcquiredRetrieval],
-    targets: Arc<edges::retained::QueryTargets>,
+    material: Arc<QueryMaterial>,
 }
 
 impl QueryRetention<'_> {
@@ -1919,9 +1977,8 @@ impl QueryRetention<'_> {
     /// holds up no other reader; when another reader stored one meanwhile, that one is
     /// compared, at most [`COMPARISONS_MAX`] times in all.
     ///
-    /// A later page is asked here only when the answer of its first page is not kept. It is
-    /// answered by [`unkept_page`], and nothing is kept: the pages after it must not continue
-    /// an answer whose first page nobody read.
+    /// A name window is scanned again on its revision and continues the retained view.
+    /// Without a retained answer [`unkept_page`] refuses every later page with rows.
     fn store(
         self,
         views: &rift_server::LocalSymbolViews,
@@ -1929,24 +1986,44 @@ impl QueryRetention<'_> {
         cancellation: &QueryCancellation,
     ) -> Result<QueryOutput, RiftError> {
         static STORING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        if let Some(window) = &self.material.symbols
+            && let Some((view, bytes, Some(material))) =
+                views.query_with_witnesses::<QueryMaterial>(&self.key.answer, self.paging.1)
+            && material
+                .symbols
+                .as_ref()
+                .is_some_and(|first| first.total == window.total)
+        {
+            let (epoch, _, warnings, display): KeptAnswer =
+                serde_json::from_slice(&bytes).map_err(encoding_failure)?;
+            if self.paging.0 > 1
+                || (epoch == self.key.epoch
+                    && self.warnings == warnings
+                    && display.contexts == self.key.contexts)
+            {
+                let mut options = self.page_options(display);
+                options.warnings = warnings;
+                return query_page(Some(&view), self.answer, options);
+            }
+        }
         if self.paging.0 > 1 {
             let display =
                 QueryDisplay::for_answer(self.answer).with_contexts(self.key.contexts.clone());
             return unkept_page(self.answer, self.page_options(display));
         }
         let rows = match self.answer {
-            QueryAnswer::Bindings { bindings, .. } => bindings.len(),
+            QueryAnswer::Bindings { bindings, .. } => self
+                .material
+                .symbols
+                .as_ref()
+                .map_or(bindings.len(), |rows| rows.total),
             QueryAnswer::Graph { triples } => triples.len(),
             QueryAnswer::Boolean { .. } => 1,
         };
         let pagination = Pagination::new(1, self.paging.1, u64::try_from(rows).unwrap_or(u64::MAX));
         let compares = pagination.pages > 1 && !self.key.ordered;
-        let lookup = || {
-            views.query_with_witnesses::<edges::retained::QueryTargets>(
-                &self.key.answer,
-                self.paging.1,
-            )
-        };
+        let lookup =
+            || views.query_with_witnesses::<QueryMaterial>(&self.key.answer, self.paging.1);
         let mut held = compares.then(lookup).flatten();
         let mut comparisons = 1;
         loop {
@@ -1959,7 +2036,7 @@ impl QueryRetention<'_> {
                 None => None,
             };
             if let Some((view, (epoch, older, warnings, display))) = &alike
-                && self.targets.is_empty()
+                && self.material.is_empty()
                 && held
                     .as_ref()
                     .is_some_and(|(_, _, targets)| targets.is_none())
@@ -1972,7 +2049,14 @@ impl QueryRetention<'_> {
             let answer = alike
                 .as_ref()
                 .map_or(self.answer, |(_, (_, older, ..))| older);
-            let display = QueryDisplay::for_answer(answer).with_contexts(self.key.contexts.clone());
+            let display = QueryDisplay::for_answer(answer)
+                .with_blank_prefix(
+                    self.material
+                        .symbols
+                        .as_ref()
+                        .map_or(0, |rows| rows.blank_prefix),
+                )
+                .with_contexts(self.key.contexts.clone());
             let kept = (self.key.epoch, answer, &self.warnings, &display);
             let bytes = serde_json::to_vec(&kept).map_err(encoding_failure)?;
             let storing = STORING
@@ -2013,8 +2097,8 @@ impl QueryRetention<'_> {
             .into_iter()
             .min();
         let mut input = input.with_query(self.key.answer.clone(), bytes, expires, pagination);
-        if !self.targets.is_empty() {
-            input = input.with_query_witnesses(Arc::clone(&self.targets), self.targets.bytes());
+        if !self.material.is_empty() {
+            input = input.with_query_witnesses(Arc::clone(&self.material), self.material.bytes());
         }
         let mut response = None;
         let limits = views.limits_for(self.configuration);
@@ -2035,6 +2119,7 @@ impl QueryRetention<'_> {
 
     fn page_options(&self, display: QueryDisplay) -> QueryPageOptions<'_> {
         QueryPageOptions {
+            window_total: self.material.symbols.as_ref().map(|page| page.total),
             include: self.paging.2.clone(),
             configuration: self.configuration,
             page: self.paging.0,
@@ -2113,27 +2198,51 @@ fn query_key(
 fn evaluate_local_graph(
     dataset: &GraphDataset,
     query: &GraphQuery,
+    window: Option<&rift_search::sparql::NameWindow>,
     cancellation: &QueryCancellation,
 ) -> Result<Result<QueryAnswer, SymbolUnavailableReason>, RiftError> {
     rift_tracing::traced!(
         component = "search",
         operation = "search.graph.evaluate",
         triples = dataset.triple_count(),
-        { evaluate_acquired_query(dataset, query, cancellation) }
+        { evaluate_acquired_query(dataset, query, window, cancellation) }
     )
 }
 
 fn evaluate_acquired_query(
     dataset: &GraphDataset,
     query: &GraphQuery,
+    window: Option<&rift_search::sparql::NameWindow>,
     cancellation: &QueryCancellation,
 ) -> Result<Result<QueryAnswer, SymbolUnavailableReason>, RiftError> {
-    let mut answer: QueryAnswer = match dataset.evaluate(query, cancellation)? {
-        Ok(answer) => answer.into(),
-        Err(reason) => return Ok(Err(reason)),
-    };
+    let projected = window.map(|_| query.without_slice());
+    let mut answer: QueryAnswer =
+        match dataset.evaluate(projected.as_ref().unwrap_or(query), cancellation)? {
+            Ok(mut answer) => {
+                if let (Some(window), rift_search::sparql::GraphAnswer::Solutions(table)) =
+                    (window, &mut answer)
+                {
+                    // Shared IRIs outside the page were projected only to check their choices.
+                    table.rows = table
+                        .rows
+                        .drain(..)
+                        .skip(window.preceding)
+                        .take(window.rows())
+                        .collect();
+                    #[cfg(test)]
+                    NAME_ROWS.set(NAME_ROWS.get() + table.rows.len());
+                }
+                answer.into()
+            }
+            Err(reason) => return Ok(Err(reason)),
+        };
     dataset.annotate_providers(&mut answer)?;
     Ok(Ok(answer))
+}
+
+#[cfg(test)]
+thread_local! {
+    static NAME_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Selects one fixed-size answer page within the accepted response byte bound.
@@ -2148,7 +2257,7 @@ pub(crate) fn query_page(
         rift_protocol::query::RdfTerm::Iri { value } if value == provider.as_str())
     };
     let total = match answer {
-        QueryAnswer::Bindings { bindings, .. } => bindings.len(),
+        QueryAnswer::Bindings { bindings, .. } => options.window_total.unwrap_or(bindings.len()),
         QueryAnswer::Graph { triples } => triples.iter().filter(visible).count(),
         QueryAnswer::Boolean { .. } => 1,
     };
@@ -2162,10 +2271,17 @@ pub(crate) fn query_page(
         QueryAnswer::Bindings {
             variables,
             bindings,
-        } => QueryAnswer::Bindings {
-            variables: variables.clone(),
-            bindings: bindings[start..end].to_vec(),
-        },
+        } => {
+            let rows = if options.window_total.is_some() {
+                bindings.clone()
+            } else {
+                bindings[start..end].to_vec()
+            };
+            QueryAnswer::Bindings {
+                variables: variables.clone(),
+                bindings: rows,
+            }
+        }
         QueryAnswer::Graph { triples } => QueryAnswer::Graph {
             triples: triples
                 .iter()
@@ -2443,6 +2559,7 @@ mod tests {
                             .then_some(QuerySection::Providers)
                             .into_iter()
                             .collect(),
+                        window_total: None,
                         configuration: &QueryConfiguration::default(),
                         page,
                         max_results: 1,
@@ -2852,7 +2969,7 @@ mod tests {
                     warnings: Vec::new(),
                     acquired: &[],
                     retrieved: &[],
-                    targets: Arc::default(),
+                    material: Arc::default(),
                 };
                 let input = reads.local_search_view_input()?;
                 let output = retention.store(&views, input, &QueryCancellation::new())?;
@@ -2886,6 +3003,168 @@ mod tests {
             .reads
             .tree_revision()
             .to_owned())
+    }
+
+    #[test]
+    fn ordered_name_reads_only_the_page() -> TestResult {
+        let root = tempfile::tempdir()?;
+        for number in 0..43 {
+            std::fs::write(
+                root.path().join(format!("part{number}.js")),
+                "export function shared() {}\n",
+            )?;
+        }
+        let reads = Arc::new(rift_server::ReadService::build(
+            root.path(),
+            rift_index::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            rift_protocol::configuration::HistoryConfiguration::default(),
+        )?);
+        reads.prepare_reads();
+        let views = std::sync::OnceLock::from(rift_server::LocalSymbolViews::new([7; 32]));
+        for (name, order, total) in [
+            ("shared", "?item", 43),
+            ("absent", "?item", 0),
+            ("shared", "DESC(?item) LIMIT 8 OFFSET 2", 8),
+        ] {
+            let limits = GraphLimits::default();
+            let query = GraphQuery::parse(
+                &format!("SELECT DISTINCT ?item {{ ?item :name '{name}' }} ORDER BY {order}"),
+                &limits,
+            )?;
+            let key = query_key(
+                &query,
+                QueryLanguage::Sparql,
+                &reads.served_revision()?,
+                1,
+                &SymbolNamespace::Local,
+            )?;
+            let graph = AcquiredGraph {
+                limits,
+                reads: Arc::clone(&reads),
+                selected: None,
+                local_semantics: None,
+                acquired: AcquiredAdjacency::default(),
+                exact: None,
+                retrieved: Vec::new(),
+                configuration: QueryConfiguration::default(),
+                warnings: Vec::new(),
+            };
+            NAME_ROWS.set(0);
+            let assembled = rift_index::objects_assembled();
+            let before = rift_index::symbol_rows_read();
+            let output = AcquiredGraph::evaluate(
+                vec![(query, graph)],
+                (
+                    RequestDeadline::starting(std::time::Duration::from_secs(60)),
+                    Arc::default(),
+                ),
+                &QueryCancellation::new(),
+                &views,
+                (1, 5, rift_protocol::query::QueryInclude::default()),
+                key,
+                edges::retained::QuerySources::default(),
+            )?;
+            let read = rift_index::symbol_rows_read() - before + NAME_ROWS.get();
+            let QueryReadResult::Results(result) = output.result else {
+                return Err("name query result".into());
+            };
+            assert_eq!(result.pagination, Some(Pagination::new(1, 5, total)));
+            let QueryAnswer::Bindings { bindings, .. } = result.answer else {
+                return Err("name bindings".into());
+            };
+            assert_eq!(bindings.len(), usize::try_from(total.min(5))?);
+            assert_eq!(read, bindings.len(), "{name} read {read} rows");
+            assert!(rift_index::objects_assembled() - assembled <= bindings.len());
+            if order.starts_with("DESC") {
+                let mut expected = (0..43)
+                    .map(|n| format!("rift://symbol/javascript/part{n}#shared"))
+                    .collect::<Vec<_>>();
+                expected.sort();
+                let wanted = expected
+                    .into_iter()
+                    .rev()
+                    .skip(2)
+                    .take(5)
+                    .map(|value| rift_protocol::query::RdfTerm::Iri { value })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    bindings
+                        .iter()
+                        .map(|row| row["item"].clone())
+                        .collect::<Vec<_>>(),
+                    wanted
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ordered_name_pages_keep_each_address_once() -> TestResult {
+        let root = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(root.path(), "")?;
+        let mut expected = Vec::new();
+        for number in 0..23 {
+            std::fs::write(
+                root.path().join(format!("part{number}.js")),
+                "export function shared() {}\n",
+            )?;
+            expected.push(format!("rift://symbol/javascript/part{number}#shared"));
+        }
+        expected.sort();
+        let server = RiftMcp::build_settled(
+            &root.path().canonicalize()?,
+            rift_index::WorkspaceIndexLimits::default(),
+        )
+        .await?;
+        let mut request = QueryParams {
+            context: SymbolNamespace::Local,
+            query: "SELECT DISTINCT ?item { ?item :name 'shared' } ORDER BY ?item".to_owned(),
+            max_results: 7,
+            ..Default::default()
+        };
+        let mut view = None;
+        for (page, size) in [(1, 7), (2, 7), (3, 7), (4, 7), (5, 7), (5, 5)] {
+            request.page = page;
+            request.max_results = size;
+            let output = server
+                .graph_query(request.clone())
+                .await
+                .map_err(|error| format!("{error:?}"))?
+                .0;
+            let QueryReadResult::Results(result) = output.result else {
+                return Err("name query result".into());
+            };
+            let pagination = Pagination::new(page, size, 23);
+            assert_eq!(result.pagination.as_ref(), Some(&pagination));
+            if page == 1 {
+                view = result.view.clone();
+                assert!(view.is_some());
+                request.revision = result.revision.clone();
+            }
+            assert_eq!(result.view, view);
+            let QueryAnswer::Bindings { bindings, .. } = result.answer else {
+                return Err("bindings".into());
+            };
+            let actual = bindings
+                .iter()
+                .map(|row| match &row["item"] {
+                    rift_protocol::query::RdfTerm::Iri { value } => value,
+                    term => panic!("expected an address, found {term:?}"),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual,
+                expected
+                    .iter()
+                    .skip(pagination.offset())
+                    .take(usize::try_from(size)?)
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(())
     }
 
     /// The rows on page `page` of the answer to `query`, seven to a page.

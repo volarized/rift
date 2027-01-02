@@ -38,6 +38,7 @@ fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
 fn parts(facts: &SyntaxFacts) -> SyntaxFactsParts {
     SyntaxFactsParts {
         origin: facts.origin(),
+        places: facts.places().clone(),
         language: facts.language().clone(),
         symbols: facts.symbols().to_vec(),
         left_out_symbols: facts.left_out_symbols().to_vec(),
@@ -1698,7 +1699,8 @@ fn typescript_global_augmentation_exports_restore_under_their_written_scope() {
 fn retained_source_whitespace_roundtrips_without_portable_identity() {
     for whitespace in ["\n", "\r", "\t", "\u{000c}"] {
         let source = format!(
-            ".first,{whitespace}.second {{ color: red; }}\n.neighbor {{ display: block; }}\n"
+            ".first,{whitespace}.second {{ display: block; }}\n\
+             [title=\"\\41{whitespace}B\"] {{ color: red; }}\n.neighbor {{ display: block; }}\n"
         );
         let document = parsed(ShippedLanguage::Css, &source);
         assert!(!document.has_errors());
@@ -1708,7 +1710,15 @@ fn retained_source_whitespace_roundtrips_without_portable_identity() {
             .iter()
             .find(|symbol| symbol.kind == "selector")
             .expect("original selector with source whitespace");
-        assert!(retained.name.contains(whitespace));
+        // A separator is normalized, while the whitespace terminating a
+        // hexadecimal escape inside a quoted value is part of the spelling.
+        assert!(
+            facts
+                .symbols()
+                .iter()
+                .any(|row| row.name == ".first, .second")
+        );
+        assert_eq!(retained.name, format!("[title=\"\\41{whitespace}B\"]"));
         assert!(!rift_core::is_portable_name(&retained.name));
         assert!(rift_protocol::read::symbol_name_is_retained(
             &retained.name,

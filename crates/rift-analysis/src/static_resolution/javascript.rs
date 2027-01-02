@@ -1144,14 +1144,14 @@ impl<'source> Index<'source> {
         Some(found)
     }
 
-    /// Follows direct identifiers only, using the existing nesting and work limits.
+    /// Follows direct identifiers, stopping at a repeated binding.
     fn javascript_lexical_callable(
         &self,
         file: &File<'source>,
         value: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        work.javascript_lookup(|work| {
+        work.javascript_chain(file, value, |work, value, next| {
             let target = self.javascript_unchanged_local(file, value, work)?;
             if target.symbol.syntax_element_kind
                 == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
@@ -1159,11 +1159,8 @@ impl<'source> Index<'source> {
                 target.symbol.body_range?;
                 return target.callable();
             }
-            self.javascript_lexical_callable(
-                file,
-                Self::javascript_alias_initializer(target)?,
-                work,
-            )
+            *next = Self::javascript_alias_initializer(target);
+            None
         })
     }
 
@@ -1368,7 +1365,7 @@ impl<'source> Index<'source> {
             return None;
         }
         let (file, name) = self.files.of(target).zip(target.symbol.name_range)?;
-        work.javascript_lookup(|work| {
+        work.javascript_lookup(file, name, |work| {
             let binding = js_binding(
                 file,
                 &self.javascript,

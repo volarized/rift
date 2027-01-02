@@ -40,54 +40,47 @@ impl Name<'_> {
     }
 }
 
-/// The names of modules that one lookup passed through.
+/// The stack position of each unfinished import and the positions waiting
+/// for star imports. A back edge selects the first such import in the cycle.
 #[derive(Default)]
-struct ImportedNames<'index, 'source> {
-    /// The names whose lookup has not ended, each one asked for by the one before it.
-    open: Vec<OpenName<'index>>,
-    /// What the others name.
-    ended: BTreeMap<ModuleName<'index>, Name<'source>>,
+pub(super) struct OpenNames<'index> {
+    positions: BTreeMap<ModuleName<'index>, usize>,
+    stars: BTreeMap<usize, ModuleName<'index>>,
 }
-
-/// A name of a module whose lookup has not ended.
-pub(super) struct OpenName<'index> {
-    name: ModuleName<'index>,
-    /// Whether it waits for a star import of the module.
-    is_starred: bool,
-}
-
-impl<'index> OpenName<'index> {
-    pub(super) const fn new(name: ModuleName<'index>) -> Self {
-        Self {
-            name,
-            is_starred: false,
+impl<'index> OpenNames<'index> {
+    pub(super) fn contains(&self, name: ModuleName<'_>) -> bool {
+        self.positions.contains_key(&name)
+    }
+    pub(super) fn push(&mut self, name: ModuleName<'index>) {
+        self.positions.insert(name, self.positions.len());
+    }
+    fn pop(&mut self, name: ModuleName<'index>) {
+        if let Some(position) = self.positions.remove(&name) {
+            self.stars.remove(&position);
         }
     }
-}
-
-pub(super) fn is_open(open: &[OpenName<'_>], name: ModuleName<'_>) -> bool {
-    open.iter().any(|open| open.name == name)
-}
-
-/// Marks the last name as one that a star import of its module gives.
-pub(super) fn wait_for_star(open: &mut [OpenName<'_>]) {
-    if let Some(last) = open.last_mut() {
-        last.is_starred = true;
+    pub(super) fn star(&mut self, name: ModuleName<'index>) {
+        self.stars.insert(self.positions[&name], name);
+    }
+    pub(super) fn behind(&mut self, name: ModuleName<'_>) -> Option<ModuleName<'index>> {
+        let first = *self.positions.get(&name)?;
+        let position = *self.stars.range(first..).next()?.0;
+        self.stars.remove(&position)
     }
 }
 
-/// Where a lookup that leads back to the open `name` goes on: at the first name from it on
-/// that waits for a star import. The module bound that name before the star import ran, and
-/// `name` got its value from there. It waits no longer, so a cycle ends. `None` when no name
-/// waits.
-pub(super) fn starred_behind<'index>(
-    open: &mut [OpenName<'index>],
-    name: ModuleName<'_>,
-) -> Option<ModuleName<'index>> {
-    let first = open.iter().position(|open| open.name == name)?;
-    let starred = open.iter_mut().skip(first).find(|open| open.is_starred)?;
-    starred.is_starred = false;
-    Some(starred.name)
+enum Import<'index, 'source> {
+    Visit(ModuleName<'index>),
+    Close(ModuleName<'index>),
+    Restore(ModuleName<'index>),
+    Own(ModuleName<'index>),
+    Answer(Name<'source>),
+    Bindings(
+        &'index File<'source>,
+        std::vec::IntoIter<&'source StaticBinding>,
+        Name<'source>,
+        bool,
+    ),
 }
 
 /// One earlier direct initialization whose scope has other bindings to verify.
@@ -587,7 +580,7 @@ impl<'source> Index<'source> {
                     return Name::Refused;
                 };
                 let name = (selected.document.path.as_str(), name);
-                return self.python_exported_name(name, &mut ImportedNames::default(), work);
+                return self.python_imports(Import::Visit(name), work);
             }
             StarName::Unknown => return Name::Refused,
         }
@@ -617,47 +610,187 @@ impl<'source> Index<'source> {
         bindings: &[&'source StaticBinding],
         work: &mut Work,
     ) -> Name<'source> {
-        self.python_agreed_name(file, bindings, &mut ImportedNames::default(), work)
+        self.python_imports(
+            Import::Bindings(
+                file,
+                Vec::from(bindings).into_iter(),
+                Name::Local,
+                bindings.iter().copied().any(imports),
+            ),
+            work,
+        )
     }
 
-    /// The one declaration `bindings` name. Bindings of one scope bind one name, so the ones
-    /// that import nothing name the declaration of that name.
-    fn python_agreed_name<'index>(
+    /// Keep the remaining bindings and the agreed answer on the heap. Each
+    /// child completes before its parent reads the next binding.
+    fn python_imports<'index>(
         &'index self,
-        file: &File<'source>,
-        bindings: &[&'source StaticBinding],
-        followed: &mut ImportedNames<'index, 'source>,
+        start: Import<'index, 'source>,
         work: &mut Work,
     ) -> Name<'source> {
-        let mut agreed = Name::Local;
-        let mut imported = false;
-        let mut undeclared = false;
-        for binding in bindings {
-            work.charge();
-            let import = imports(binding);
-            imported |= import;
-            let named = if import {
-                work.python_lookup(|work| {
-                    Some(self.python_imported_name(file, binding, followed, work))
-                })
-                .unwrap_or(Name::Refused)
-            } else if let Some(target) = file.target_at(binding.name) {
-                Name::Declared(target)
-            } else {
-                undeclared = true;
-                continue;
-            };
-            if matches!(named, Name::Refused)
-                || !(matches!(agreed, Name::Local) || agreed.agrees(&named))
-            {
+        let mut scratch = crate::resolution_budget::Scratch::new();
+        let mut open = OpenNames::default();
+        let mut ended = BTreeMap::<ModuleName<'index>, Name<'source>>::new();
+        let mut stack = vec![start];
+        let mut answer = Name::Local;
+        while let Some(step) = stack.pop() {
+            if scratch.take(0).is_none() {
                 return Name::Refused;
             }
-            agreed = named;
+            match step {
+                Import::Answer(named) => answer = named,
+                Import::Visit((path, name)) => {
+                    let Some(at) = self.python.follow(path, name) else {
+                        return Name::Refused;
+                    };
+                    if let Some(known) = ended.get(&at) {
+                        answer = known.clone();
+                        continue;
+                    }
+                    if open.contains(at) {
+                        let Some(before) = open.behind(at) else {
+                            return Name::Refused;
+                        };
+                        stack.push(Import::Restore(before));
+                        stack.push(Import::Own(before));
+                        continue;
+                    }
+                    if scratch
+                        .take(5 * size_of::<Import<'_, '_>>() + 8 * size_of::<ModuleName<'_>>())
+                        .is_none()
+                    {
+                        return Name::Refused;
+                    }
+                    open.push(at);
+                    stack.push(Import::Close(at));
+                    if self
+                        .python_visit_import(at, &mut open, &mut stack, work)
+                        .is_none()
+                    {
+                        return Name::Refused;
+                    }
+                }
+                Import::Close(at) => {
+                    open.pop(at);
+                    if matches!(answer, Name::Local) {
+                        return Name::Refused;
+                    }
+                    ended.insert(at, answer.clone());
+                }
+                Import::Restore(before) => {
+                    open.star(before);
+                    if matches!(answer, Name::Local) {
+                        return Name::Refused;
+                    }
+                }
+                Import::Own((path, name)) => {
+                    answer = self.python_own_import((path, name), &mut stack, &mut scratch, work);
+                    if matches!(answer, Name::Refused) {
+                        return answer;
+                    }
+                }
+                Import::Bindings(file, mut bindings, agreed, imported) => {
+                    if matches!(answer, Name::Refused)
+                        || !(matches!(agreed, Name::Local) || agreed.agrees(&answer))
+                    {
+                        return Name::Refused;
+                    }
+                    if let Some(binding) = bindings.next() {
+                        work.charge();
+                        let next = if imports(binding) {
+                            if work.python_reads.waits() {
+                                return Name::Refused;
+                            }
+                            self.python_imported_name(file, binding, work)
+                        } else if let Some(target) = file.target_at(binding.name) {
+                            Import::Answer(Name::Declared(target))
+                        } else {
+                            // A local without a declaration is harmless only in a
+                            // group that contains no imports.
+                            if imported {
+                                return Name::Refused;
+                            }
+                            stack.push(Import::Bindings(file, bindings, agreed, false));
+                            continue;
+                        };
+                        stack.push(Import::Bindings(file, bindings, answer, imported));
+                        stack.push(next);
+                        answer = Name::Local;
+                    }
+                }
+            }
         }
-        if imported && undeclared {
+        answer
+    }
+
+    fn python_own_import<'index>(
+        &'index self,
+        (path, name): ModuleName<'index>,
+        stack: &mut Vec<Import<'index, 'source>>,
+        scratch: &mut crate::resolution_budget::Scratch,
+        work: &mut Work,
+    ) -> Name<'source> {
+        let Some(file) = self.files.names(path) else {
+            return Name::Refused;
+        };
+        let bindings = file.python_held_bindings(name);
+        if bindings.is_empty() {
+            let Some(identity) = file
+                .qualified_target(".")
+                .and_then(super::super::Target::admitted_identity)
+            else {
+                return Name::Refused;
+            };
+            let Some(module) =
+                super::importable_namespace(&identity.path()).map(|path| path.join("."))
+            else {
+                return Name::Refused;
+            };
+            return self
+                .python_module_target(&format!("{module}.{name}"))
+                .unwrap_or(Name::Refused);
+        }
+        if bindings.iter().copied().any(imports)
+            && !self.python_module_slot_available(file, name, work)
+        {
             return Name::Refused;
         }
-        agreed
+        if scratch
+            .take(std::mem::size_of_val(bindings.as_slice()))
+            .is_none()
+        {
+            return Name::Refused;
+        }
+
+        let imported = bindings.iter().copied().any(imports);
+        stack.push(Import::Bindings(
+            file,
+            bindings.into_iter(),
+            Name::Local,
+            imported,
+        ));
+        Name::Local
+    }
+
+    fn python_visit_import<'index>(
+        &'index self,
+        at: ModuleName<'index>,
+        open: &mut OpenNames<'index>,
+        stack: &mut Vec<Import<'index, 'source>>,
+        work: &mut Work,
+    ) -> Option<()> {
+        let file = self.files.names(at.0)?;
+        if let StarName::Module(starred) = self.python_star_passed_on(file, at.1, work) {
+            if !self.python_module_slot_available(file, at.1, work) {
+                return None;
+            }
+            open.star(at);
+            let next = self.python_export_file(starred, at.1, work)?;
+            stack.push(Import::Visit((next.document.path.as_str(), at.1)));
+        } else {
+            stack.push(Import::Own(at));
+        }
+        Some(())
     }
 
     /// What one import binds: the declaration its chain ends at.
@@ -665,9 +798,8 @@ impl<'source> Index<'source> {
         &'index self,
         file: &File<'source>,
         binding: &StaticBinding,
-        followed: &mut ImportedNames<'index, 'source>,
         work: &mut Work,
-    ) -> Name<'source> {
+    ) -> Import<'index, 'source> {
         let local = match binding.kind {
             StaticBindingKind::PythonImport {
                 module,
@@ -683,13 +815,11 @@ impl<'source> Index<'source> {
                     {
                         let selected =
                             self.python_export_file(self.files.names(path)?, exported, work)?;
-                        Some(self.python_exported_name(
-                            (selected.document.path.as_str(), exported),
-                            followed,
-                            work,
-                        ))
+                        Some(Import::Visit((selected.document.path.as_str(), exported)))
                     }
-                    _ => self.python_module_target(&format!("{module}.{exported}")),
+                    _ => self
+                        .python_module_target(&format!("{module}.{exported}"))
+                        .map(Import::Answer),
                 }
             })(),
             StaticBindingKind::PythonImport {
@@ -698,101 +828,26 @@ impl<'source> Index<'source> {
             } => file
                 .text(module)
                 .and_then(|module| written_module(file, module))
-                .and_then(|module| self.python_module_target(&module)),
+                .and_then(|module| self.python_module_target(&module))
+                .map(Import::Answer),
             // Importing a dotted path binds its first component.
             StaticBindingKind::PythonModule { module } => file
                 .text(module)
-                .and_then(|module| self.python_module_target(module.split('.').next()?)),
+                .and_then(|module| self.python_module_target(module.split('.').next()?))
+                .map(Import::Answer),
             _ => None,
         };
         local.unwrap_or_else(|| {
-            self.external_import(file, binding, work)
-                .map_or(Name::Refused, Name::External)
+            Import::Answer(
+                self.external_import(file, binding, work)
+                    .map_or(Name::Refused, Name::External),
+            )
         })
     }
 
     fn python_module_target(&self, module: &str) -> Option<Name<'source>> {
         let target = self.value_target(self.module_value(module)?)?;
         Some(Name::Declared(target))
-    }
-
-    /// What every binding of `name` in a module of the selection names.
-    fn python_exported_name<'index>(
-        &'index self,
-        (path, name): ModuleName<'index>,
-        followed: &mut ImportedNames<'index, 'source>,
-        work: &mut Work,
-    ) -> Name<'source> {
-        let Some(name) = self.python.follow(path, name) else {
-            return Name::Refused;
-        };
-        if let Some(known) = followed.ended.get(&name) {
-            return known.clone();
-        }
-        if is_open(&followed.open, name) {
-            let Some(before) = starred_behind(&mut followed.open, name) else {
-                return Name::Refused;
-            };
-            let file = self.files.names(before.0);
-            let named =
-                file.and_then(|file| self.python_own_export(file, before.1, followed, work));
-            // Another binding can lead back to the same name.
-            for open in &mut followed.open {
-                open.is_starred |= open.name == before;
-            }
-            return named.unwrap_or(Name::Refused);
-        }
-        followed.open.push(OpenName::new(name));
-        let named = self
-            .python_module_export(name, followed, work)
-            .unwrap_or(Name::Refused);
-        followed.open.pop();
-        followed.ended.insert(name, named.clone());
-        named
-    }
-
-    fn python_module_export<'index>(
-        &'index self,
-        (path, name): ModuleName<'index>,
-        followed: &mut ImportedNames<'index, 'source>,
-        work: &mut Work,
-    ) -> Option<Name<'source>> {
-        let file = self.files.names(path)?;
-        if let StarName::Module(starred) = self.python_star_passed_on(file, name, work) {
-            if !self.python_module_slot_available(file, name, work) {
-                return None;
-            }
-            wait_for_star(&mut followed.open);
-            let file = self.python_export_file(starred, name, work)?;
-            let name = (file.document.path.as_str(), name);
-            return work
-                .python_lookup(|work| Some(self.python_exported_name(name, followed, work)));
-        }
-        self.python_own_export(file, name, followed, work)
-    }
-
-    /// What the bindings of `name` in the module `file` name, without its star imports.
-    fn python_own_export<'index>(
-        &'index self,
-        file: &'index File<'source>,
-        name: &'index str,
-        followed: &mut ImportedNames<'index, 'source>,
-        work: &mut Work,
-    ) -> Option<Name<'source>> {
-        let bindings = file.python_held_bindings(name);
-        if bindings.is_empty() {
-            let identity = file.qualified_target(".")?.admitted_identity()?;
-            let module = super::importable_namespace(&identity.path())?.join(".");
-            return self.python_module_target(&format!("{module}.{name}"));
-        }
-        let imported = bindings.iter().copied().any(imports);
-        if imported && !self.python_module_slot_available(file, name, work) {
-            return None;
-        }
-        match self.python_agreed_name(file, &bindings, followed, work) {
-            Name::Local => None,
-            named => Some(named),
-        }
     }
 
     /// An access of a declaration that a dependency or the standard library owns, from the

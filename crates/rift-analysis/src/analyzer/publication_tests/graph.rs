@@ -2542,15 +2542,19 @@ struct GraphFixture {
 }
 
 impl GraphFixture {
+    fn analyze_source() -> PackageAnalysis {
+        fixture::package_result(
+            rift_syntax::ShippedLanguage::Rust,
+            vec![("src/lib.rs", SOURCE)],
+            None,
+        )
+        .expect("captured physical source")
+    }
+
     fn new() -> Self {
         let package = fixture::identity();
         Self {
-            analysis: fixture::package_result(
-                rift_syntax::ShippedLanguage::Rust,
-                vec![("src/lib.rs", SOURCE)],
-                None,
-            )
-            .expect("captured physical source"),
+            analysis: Self::analyze_source(),
             namespace: package.namespace().expect("canonical package owner"),
             origin: fixture::origin(&package),
             language: Language::from_identity_segment("rust").expect("language"),
@@ -2723,7 +2727,9 @@ impl GraphFixture {
             &sources,
             limits,
         )?;
-        publish(&input, self.analysis.files(), semantics, false).map(|(publication, _)| publication)
+        // Publishing moves retained syntax out of its input. Each call needs fresh files.
+        publish(&input, &mut Self::analyze_source().files, semantics, false)
+            .map(|(publication, _)| publication)
     }
 }
 

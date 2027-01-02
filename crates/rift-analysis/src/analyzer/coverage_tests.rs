@@ -84,6 +84,7 @@ fn unretained_refused_heading_count_keeps_inventory_incomplete() {
     let original = held.file.syntax();
     let parts = rift_syntax::SyntaxFactsParts {
         origin: original.origin(),
+        places: original.places().clone(),
         language: original.language().clone(),
         symbols: original.symbols().to_vec(),
         left_out_symbols: original.left_out_symbols().to_vec(),

@@ -13,7 +13,7 @@ use std::{
 
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
-use rift_syntax::{PythonExtension, ScopedIdentityAnchors, SyntaxFacts};
+use rift_syntax::{PythonExtension, ScopedIdentityAnchors, SyntaxFacts, SyntaxSymbol};
 
 use crate::{
     ExactPackageInput, FolderNames, ModulePlacementInput, PackageImportRoot,
@@ -396,7 +396,8 @@ fn prepare_partitions<T: Send, R: Send>(
 ) -> (T, R) {
     #[cfg(feature = "parallel")]
     {
-        rayon::join(typescript, rust)
+        let budget = crate::ResolutionBudget::current();
+        rayon::join(|| budget.enter(typescript), || budget.enter(rust))
     }
     #[cfg(not(feature = "parallel"))]
     {
@@ -414,7 +415,7 @@ struct CapturedWorkspace<'a> {
     anchors: &'a HeldDocumentAnchors<'a>,
 }
 
-/// Joins the Rust and TypeScript namespaces, then places the Python and document files.
+/// Joins the Rust and TypeScript namespaces, then places Python, JVM and file-based declarations.
 ///
 /// Without a `workspace` the preparation is one package's, whose projection also reads the
 /// names a public Python class inherits; a workspace build reads none.
@@ -573,58 +574,47 @@ fn prepare_documents(
         if cancelled() {
             return rift_error::errors::index::workspace_cancelled().fail();
         }
-        let language = file.syntax.language();
-        let document = matches!(
-            ShippedLanguage::of(language),
-            Some(
-                ShippedLanguage::Markdown
-                    | ShippedLanguage::Json
-                    | ShippedLanguage::Yaml
-                    | ShippedLanguage::Toml
-            )
-        );
-        if !document {
+        let Some(language) = file.syntax.shipped_language() else {
             continue;
-        }
-        // Selection pairs each file's syntax facts with the bytes they were parsed from, and
-        // the provider recorded the identity key of those bytes. Membership by path, the byte
-        // length, and that recorded key identify the captured source; comparing or hashing
-        // the content again ran over every document on every index pass.
+        };
+        let native = match language {
+            ShippedLanguage::C | ShippedLanguage::Cpp | ShippedLanguage::Cython => true,
+            ShippedLanguage::Markdown
+            | ShippedLanguage::Json
+            | ShippedLanguage::Jsonc
+            | ShippedLanguage::Yaml
+            | ShippedLanguage::Toml
+            | ShippedLanguage::Css
+            | ShippedLanguage::Html
+            | ShippedLanguage::HtmlAngular
+            | ShippedLanguage::Vue
+            | ShippedLanguage::Svelte => false,
+            _ => continue,
+        };
+        // Selection pairs the syntax facts with the bytes they were parsed from.
+        let path = file.path.as_str();
         if file.syntax.source_identity().is_none()
             || captured
-                .get(file.path.as_str())
+                .get(path)
                 .is_none_or(|source| source.text().len() != file.source.len())
         {
             continue;
         }
-        let anchors = if let Some(anchors) = workspace
-            .and_then(|workspace| (workspace.anchors)(file))
-            .and_then(|placement| placement.shared_identity_anchors().cloned())
-        {
+        if let Some(held) = workspace.and_then(|workspace| (workspace.anchors)(file)) {
+            if let Some(anchors) = held.shared_identity_anchors() {
+                prepared
+                    .anchors
+                    .insert(path.to_owned(), Arc::clone(anchors));
+            }
+            if let Some(scoped) = held.shared_scoped_identity_anchors() {
+                prepared
+                    .scoped_anchors
+                    .insert(path.to_owned(), Arc::clone(scoped));
+            }
             reused += 1;
-            anchors
-        } else {
-            let anchors = file
-                .syntax
-                .symbols()
-                .iter()
-                .filter_map(|symbol| {
-                    let path =
-                        SymbolPath::file(file.path.as_str(), vec![symbol.qualified_name.clone()]);
-                    let identity = crate::PackageAnalyzer::symbol_address(
-                        &(input.namespace().clone()),
-                        language,
-                        &path,
-                    )
-                    .ok()?;
-                    Some((symbol.qualified_name.clone(), identity))
-                })
-                .collect();
-            retain_valid_declarations(input, file, anchors).into()
-        };
-        prepared
-            .anchors
-            .insert(file.path.as_str().to_owned(), anchors);
+            continue;
+        }
+        place_document(input, file, language, native, prepared, cancelled)?;
     }
     rift_tracing::debug!(
         component = "analysis",
@@ -633,6 +623,124 @@ fn prepare_documents(
         "Prepared document modules"
     );
     Ok(())
+}
+
+fn place_document(
+    input: &ModulePlacementInput<'_>,
+    file: &SelectedFile<'_>,
+    language: ShippedLanguage,
+    native: bool,
+    prepared: &mut PreparedModule,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(), rift_error::RiftError> {
+    let Some(invalid) = errors::invalid_declarations(file, input.syntax()) else {
+        return Ok(());
+    };
+    let module = |symbol: &SyntaxSymbol| {
+        symbol
+            .kinds
+            .contains(&rift_protocol::read::SymbolKind::Module)
+    };
+    let omitted = |symbol: &SyntaxSymbol| {
+        (!module(symbol) && invalid.contains(&symbol.item_range))
+            || (language == ShippedLanguage::Html && symbol.is_unaddressed_html_markup())
+    };
+    let mut ordinary = BTreeSet::new();
+    let mut tags = BTreeSet::new();
+    let mut separate = BTreeSet::new();
+    if matches!(language, ShippedLanguage::C | ShippedLanguage::Html) || !invalid.is_empty() {
+        for symbol in file.syntax.symbols() {
+            if cancelled() {
+                return rift_error::errors::index::workspace_cancelled().fail();
+            }
+            if omitted(symbol) {
+                // A script function called main must not give <main> its address.
+                separate.insert(symbol.qualified_name.as_str());
+            } else if language == ShippedLanguage::C && symbol.is_c_ordinary_identifier() {
+                ordinary.insert(symbol.qualified_name.as_str());
+            } else if language == ShippedLanguage::C && symbol.is_c_tag() {
+                tags.insert(symbol.qualified_name.as_str());
+            }
+        }
+    }
+    let path = file.path.as_str();
+    let mut anchors = BTreeMap::new();
+    let mut scoped = ScopedIdentityAnchors::new();
+    let mut cpp_kinds = BTreeMap::new();
+    for symbol in file.syntax.symbols() {
+        if cancelled() {
+            return rift_error::errors::index::workspace_cancelled().fail();
+        }
+        if omitted(symbol) {
+            continue;
+        }
+        let name = &symbol.qualified_name;
+        // C keeps the ordinary name and separates tags and macros. In C++
+        // each kind after the first gets its own address for all its sites.
+        let marker = if language == ShippedLanguage::Cpp {
+            let kind = symbol.cpp_identity_kind();
+            let first = cpp_kinds.entry(name.as_str()).or_insert(kind);
+            (*first != kind).then_some(kind)
+        } else if symbol.is_c_macro()
+            && (ordinary.contains(name.as_str()) || tags.contains(name.as_str()))
+        {
+            Some("macro")
+        } else {
+            (symbol.is_c_tag() && ordinary.contains(name.as_str())).then_some("tag")
+        };
+        let by_ordinal = marker.is_some() || separate.contains(name.as_str());
+        if !by_ordinal && anchors.contains_key(name) {
+            continue;
+        }
+        let members = if module(symbol) {
+            Vec::new()
+        } else if native {
+            native_members(symbol, marker)
+        } else {
+            vec![name.clone()]
+        };
+        let file_path = SymbolPath::file(path, members);
+        let Ok(address) = symbol_address(input.namespace(), file.syntax.language(), &file_path)
+        else {
+            continue;
+        };
+        if by_ordinal {
+            scoped
+                .entry(name.clone())
+                .or_default()
+                .insert(symbol.declaration_ordinal, address);
+        } else {
+            anchors.insert(name.clone(), address);
+        }
+    }
+    if !scoped.is_empty() {
+        prepared
+            .scoped_anchors
+            .insert(path.to_owned(), scoped.into());
+    }
+    if !anchors.is_empty() {
+        prepared.anchors.insert(path.to_owned(), anchors.into());
+    }
+    Ok(())
+}
+
+fn native_members(symbol: &SyntaxSymbol, marker: Option<&str>) -> Vec<String> {
+    // Split only the scope. An include file name can itself contain ::.
+    let scope = symbol
+        .qualified_name
+        .strip_suffix(symbol.name.as_str())
+        .and_then(|s| s.strip_suffix("::"));
+    let mut name = symbol.name.clone();
+    if let Some(marker) = marker {
+        name.push('#');
+        name.push_str(marker);
+    }
+    scope
+        .into_iter()
+        .flat_map(|scope| scope.split("::"))
+        .map(str::to_owned)
+        .chain(std::iter::once(name))
+        .collect()
 }
 
 /// The module a selected Python file is imported as, or its script path when it has none.

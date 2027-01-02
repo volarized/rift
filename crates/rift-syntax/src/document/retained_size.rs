@@ -174,6 +174,7 @@ impl GetSize for SyntaxFacts {
             identity
                 .saturating_add(language)
                 .saturating_add(syntax_elements)
+                .saturating_add(self.places.heap_bytes())
                 .saturating_add(symbols)
                 .saturating_add(retained)
                 .saturating_add(exports)

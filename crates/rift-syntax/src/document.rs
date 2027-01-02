@@ -25,7 +25,7 @@ mod written_names;
 pub use edit_shift::{DeclarationEdit, EcmaScriptBodyEdit, EditShift, Mapped};
 pub use module_edit::ModuleEdit;
 pub use python_edit::PythonBodyEdit;
-pub use syntax_element_places::{SyntaxHolder, SyntaxPlace};
+pub use syntax_element_places::{SyntaxHolder, SyntaxPlace, SyntaxPlaces};
 pub(crate) mod rust_macros;
 
 /// Half-open UTF-8 byte range.
@@ -610,6 +610,8 @@ pub struct SyntaxFacts {
     shipped_language: Option<crate::ShippedLanguage>,
     #[serde(skip)]
     syntax_elements: Option<Arc<[SyntaxElement]>>,
+    #[serde(skip_serializing_if = "SyntaxPlaces::is_empty")]
+    places: SyntaxPlaces,
     symbols: Vec<SyntaxSymbol>,
     left_out_symbols: Vec<SyntaxSymbol>,
     export_bindings: Option<Vec<SyntaxExportBinding>>,
@@ -785,6 +787,7 @@ impl PartialEq for SyntaxFacts {
             language,
             shipped_language: _,
             syntax_elements: _,
+            places,
             symbols,
             left_out_symbols,
             export_bindings,
@@ -804,6 +807,7 @@ impl PartialEq for SyntaxFacts {
         } = self;
         *origin == other.origin
             && *language == other.language
+            && *places == other.places
             && *symbols == other.symbols
             && *left_out_symbols == other.left_out_symbols
             && *export_bindings == other.export_bindings
@@ -1023,6 +1027,7 @@ impl SyntaxDocument {
                 origin: SyntaxOrigin::Provider,
                 shipped_language: crate::ShippedLanguage::of(&language),
                 language,
+                places: SyntaxPlaces::default(),
                 syntax_elements: Some(Arc::from(syntax_elements)),
                 symbols,
                 left_out_symbols,
@@ -1263,14 +1268,36 @@ impl SyntaxDocument {
         Arc::clone(&self.facts)
     }
 
+    /// Captures the package declaration positions before releasing syntax elements.
+    #[must_use]
+    pub fn into_package_facts(self) -> Arc<SyntaxFacts> {
+        self.facts.into_package_facts()
+    }
+
     /// Returns shared path-independent facts with the complete syntax element table released.
     ///
     /// An owner that keeps facts for long, such as an index, holds no syntax element rows: a read that
     /// needs them parses the captured bytes again under the same bounds.
     #[must_use]
-    pub fn into_facts(mut self) -> Arc<SyntaxFacts> {
-        if self.facts.syntax_elements.is_some() {
-            let facts = Arc::make_mut(&mut self.facts);
+    pub fn into_facts(self) -> Arc<SyntaxFacts> {
+        self.facts.release_elements()
+    }
+}
+
+impl SyntaxFacts {
+    /// Retains positions when a supplier passes a live parse to package analysis.
+    #[must_use]
+    pub fn into_package_facts(mut self: Arc<Self>) -> Arc<Self> {
+        if let Some(elements) = self.syntax_elements() {
+            let places = SyntaxPlaces::capture(elements, self.symbols());
+            Arc::make_mut(&mut self).places = places;
+        }
+        self.release_elements()
+    }
+
+    fn release_elements(mut self: Arc<Self>) -> Arc<Self> {
+        if self.syntax_elements.is_some() {
+            let facts = Arc::make_mut(&mut self);
             facts.syntax_elements = None;
             fit_rows(&mut facts.symbols);
             fit_rows(&mut facts.left_out_symbols);
@@ -1278,11 +1305,59 @@ impl SyntaxDocument {
                 static_facts.fit_rows();
             }
         }
-        self.facts
+        self
     }
-}
 
-impl SyntaxFacts {
+    /// Binds the whole component to its indexed path, including when a content
+    /// cache supplies the same parse under a different file name.
+    #[must_use]
+    pub fn at_component_path(mut self: Arc<Self>, path: &ProjectPath, text: &str) -> Arc<Self> {
+        if !matches!(
+            self.shipped_language,
+            Some(ShippedLanguage::Vue | ShippedLanguage::Svelte)
+        ) {
+            return self;
+        }
+        let name = path.as_str();
+        if let Some(first) = self.symbols.first()
+            && first.kinds.contains(&SymbolKind::Module)
+        {
+            if first.name != name {
+                let component = &mut Arc::make_mut(&mut self).symbols[0];
+                name.clone_into(&mut component.name);
+                name.clone_into(&mut component.qualified_name);
+            }
+            return self;
+        }
+        let range = ByteRange {
+            start: 0,
+            end: text.len() as u64,
+        };
+        let component = SyntaxSymbol {
+            name: name.to_owned(),
+            qualified_name: name.to_owned(),
+            declaration_ordinal: 0,
+            container: None,
+            kind: crate::web_component::MODULE,
+            syntax_element_kind: None,
+            kinds: vec![SymbolKind::Module],
+            visibility: None,
+            range,
+            item_range: range,
+            name_range: None,
+            body_range: Some(range),
+            signatures: Arc::from([]),
+            documentation: Arc::from([]),
+            documentation_ranges: Vec::new(),
+            module_path: None,
+            python_overload: None,
+            rust_structural_impl: false,
+            ecmascript_implicit_export: false,
+        };
+        Arc::make_mut(&mut self).symbols.insert(0, component);
+        self
+    }
+
     /// Adds the source-file declaration of a library established by its Cargo manifest.
     ///
     /// The caller supplies the selected crate name. The retained Rust facts must carry the
@@ -1671,6 +1746,7 @@ impl SyntaxFacts {
             shipped_language: crate::ShippedLanguage::of(&parts.language),
             language: parts.language,
             syntax_elements: None,
+            places: parts.places,
             symbols: parts.symbols,
             left_out_symbols: parts.left_out_symbols,
             export_bindings: parts.export_bindings,

@@ -2299,14 +2299,7 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
     ) -> Self {
         let units = Units::new(index, previous);
         let Some(previous) = previous else {
-            return Self {
-                units,
-                followers: Vec::new(),
-                asking: BTreeMap::new(),
-                invalid_reads: 0,
-                invalid_units: 0,
-                carried_graph_reads: 0,
-            };
+            return Self::empty(units);
         };
         rift_tracing::traced!(
             component = "analysis",
@@ -2354,7 +2347,9 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
                 };
                 let candidates = previous.recorded(&candidates, differs, stale);
                 let stamped = units.stamped().unwrap_or(previous);
+                let budget = crate::ResolutionBudget::current();
                 let compare = |number: AskerId| {
+                    budget.ready()?;
                     let entry = askers
                         .name(number)
                         .and_then(|asker| previous.held_entry(asker))?;
@@ -2365,7 +2360,7 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
                     use rayon::prelude::{IntoParallelIterator, ParallelIterator};
                     candidates
                         .into_par_iter()
-                        .filter_map(compare)
+                        .filter_map(|number| budget.enter(|| compare(number)))
                         .collect::<Vec<_>>()
                 };
                 #[cfg(not(feature = "parallel"))]
@@ -2398,6 +2393,17 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
                 }
             }
         )
+    }
+
+    fn empty(units: Units<'index, 'source>) -> Self {
+        Self {
+            units,
+            followers: Vec::new(),
+            asking: BTreeMap::new(),
+            invalid_reads: 0,
+            invalid_units: 0,
+            carried_graph_reads: 0,
+        }
     }
 }
 

@@ -74,6 +74,8 @@ impl WorkspaceIndex {
         &self,
         request: &SymbolCandidatesParams,
     ) -> Result<SymbolCandidateCatalog, RiftError> {
+        #[cfg(any(test, feature = "fixtures"))]
+        super::ROWS.set(super::ROWS.get() + 1);
         let address = &request.fqdn;
         if self.declarations()?.rust_namespace_ambiguous(address) {
             return rift_error::errors::server::read_unavailable()
@@ -208,8 +210,22 @@ impl WorkspaceIndex {
             .collect()
     }
 
-    /// The module that the JavaScript or TypeScript file at `path` is. A component file, such
-    /// as a `.vue` one, is no module of its own.
+    /// The implicit module of one served file, even if another file also declares it.
+    #[must_use]
+    pub fn file_module_at(&self, path: &rift_core::ProjectPath) -> Option<SymbolAddress> {
+        self.file_module(path.as_str(), self.file(path)?)
+    }
+
+    /// An implicit module names a file, with no declaration subtree of its own.
+    #[must_use]
+    pub fn is_file_module(row: &CandidateContribution) -> bool {
+        let owner = row.identity().owner();
+        !owner.as_str().contains('#')
+            && module_identity(owner).is_ok_and(|identity| &identity == row.identity())
+    }
+
+    /// The implicit module of a JavaScript or TypeScript file. Component files already
+    /// declare their modules in the index.
     fn file_module(&self, path: &str, file: &IndexedFile) -> Option<SymbolAddress> {
         let language = file.syntax().language();
         if !ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript) {
@@ -286,7 +302,7 @@ impl WorkspaceIndex {
                             CandidateContribution::new(
                                 identity,
                                 owner.clone(),
-                                source_address(member, &self.files)?,
+                                source_address(member.source(), member.origin(), &self.files)?,
                                 facts,
                                 member.origin(),
                             )
@@ -678,7 +694,7 @@ fn append_group(
         let Some(source_facts) = member.facts() else {
             continue;
         };
-        let uri = match source_address(member, files) {
+        let uri = match source_address(member.source(), member.origin(), files) {
             Ok(uri) if selects_coordinates(request, &uri) => uri,
             Ok(_) => continue,
             // A source-selected read cannot select a source without an address.
@@ -736,12 +752,13 @@ fn source_language<'source>(
         .map_or_else(|| facts.language(), |file| file.syntax().language())
 }
 
-/// The source address of `member`, derived from its declaration binding and origin.
-fn source_address(
-    member: &Contribution,
+/// The source address derived from a declaration binding and origin.
+pub(super) fn source_address(
+    binding: Option<&rift_core::DeclarationBinding>,
+    origin: &rift_core::ContributionOrigin,
     files: &LayeredMap<Arc<IndexedFile>>,
 ) -> Result<SourceAddress, RiftError> {
-    let target = match member.source() {
+    let target = match binding {
         Some(source) => SourceTarget::Path(source.unit().key().as_str().to_owned()),
         None => {
             return rift_error::errors::server::read_unavailable()
@@ -750,7 +767,7 @@ fn source_address(
                 .fail();
         }
     };
-    let mut builder = match member.origin().location() {
+    let mut builder = match origin.location() {
         Some(SourceLocation::Dependency { package }) => {
             let namespace = match package.manager.as_str() {
                 "cargo" => SourceNamespace::Cargo,
@@ -779,7 +796,7 @@ fn source_address(
                 .fail();
         }
     };
-    if let Some(source) = member.source() {
+    if let Some(source) = binding {
         let mut range = TextRange {
             start: source.range().start(),
             end: source.range().end(),

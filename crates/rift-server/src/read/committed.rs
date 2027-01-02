@@ -521,6 +521,7 @@ impl ReadService {
             dependency_configuration: DependenciesConfiguration::default(),
             stored_history: std::sync::OnceLock::new(),
             captured_edges: super::HeldEdges::default(),
+            blank_names: Arc::default(),
             commit_trees: Arc::default(),
         }))
     }

@@ -186,6 +186,40 @@ fn assembled<T>(read: impl FnOnce() -> T) -> (T, usize) {
 }
 
 #[test]
+fn a_named_component_read_assembles_only_the_requested_module() {
+    let root = tempfile::tempdir().expect("workspace");
+    for number in 0..16 {
+        for (extension, text) in [
+            ("vue", "<template><p>Title</p></template>"),
+            ("svelte", "<p>Title</p>"),
+        ] {
+            let path = format!("Panel{number}.{extension}");
+            fs::write(root.path().join(path), text).expect("component");
+        }
+    }
+    let index = built(root.path());
+    let view = index.symbol_view().expect("view");
+    let (selected, count) = assembled(|| {
+        view.objects_matching(|_, facts| facts.name() == "Panel7.vue")
+            .map(|(identity, object)| {
+                assert_eq!(object.expect("module").facts().name(), "Panel7.vue");
+                identity.as_str()
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(selected, ["rift://symbol/vue/Panel7.vue"]);
+    assert_eq!(count, 1);
+    let (all, count) = assembled(|| {
+        view.objects()
+            .map(|(_, object)| object.expect("component").facts().name())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(all.len(), 32);
+    assert!(all.contains(&"Panel7.svelte"));
+    assert_eq!(count, 31, "inventory reuses the named component");
+}
+
+#[test]
 fn a_view_assembles_the_objects_that_are_read() {
     let root = tempfile::tempdir().expect("workspace");
     let source = (0..40)

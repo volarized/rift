@@ -4047,6 +4047,7 @@ mod commonjs_argument_require_tests {
         assert_eq!(&restored, facts);
         let parts = SyntaxFactsParts {
             origin: captured.origin(),
+            places: captured.places().clone(),
             language: captured.language().clone(),
             symbols: captured.symbols().to_vec(),
             left_out_symbols: captured.left_out_symbols().to_vec(),

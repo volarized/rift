@@ -1,4 +1,4 @@
-//! The bounds of one Python lookup.
+//! Memoized questions and cycle detection for Python lookups.
 //!
 //! What a name holds can depend on several others: on each value appended to a list, on each
 //! assignment of a name bound more than once, on each write of a member. These can lead to
@@ -13,10 +13,6 @@ use rift_syntax::{ByteRange, StaticBinding};
 use super::super::kept_target::KeptTarget;
 use super::super::{File, Index, Target, Work};
 use super::Value;
-
-/// How many nested lookups one lookup runs in all. Each value appended to a list and each
-/// write of a member takes a few of them, so this leaves room for tens of thousands.
-pub(in crate::static_resolution) const LOOKUPS_MAX: usize = 1 << 18;
 
 /// What a nested lookup asks about its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,11 +59,6 @@ pub(super) enum Step {
     /// The class of what a function without a return annotation returns, by its name.
     Returned(ByteRange),
 }
-
-/// How deep in one lookup a step is still read where it is asked for. Below that it is read
-/// on its own, and the steps that wait for it are read again once it is known. So a chain of
-/// them takes no more stack the longer it gets.
-const STEPS_DEPTH_MAX: u8 = 16;
 
 /// A file by the address of its path, and a declaration in it by its range.
 pub(super) type Place = (usize, ByteRange);
@@ -136,7 +127,7 @@ fn question(file: &File<'_>, asked: Asked, work: &Work) -> Question {
 pub(in crate::static_resolution) struct Refusals {
     /// An expression whose type depends on it. It is refused only below itself.
     pub(in crate::static_resolution) cycles: usize,
-    /// A lookup past the bounds.
+    /// An incomplete class order cannot answer a later lookup.
     pub(in crate::static_resolution) cuts: usize,
 }
 
@@ -155,12 +146,12 @@ pub(in crate::static_resolution) struct Reads {
     steps: BTreeMap<Question, Option<KeptValue>>,
     /// The classes that methods are called on.
     classes: BTreeMap<Place, KeptTarget>,
-    /// The nested lookups of the outermost lookup so far.
-    pub(in crate::static_resolution) run: usize,
+    /// Questions on this branch, including bindings and receiver lookups.
+    active: BTreeSet<Question>,
+    pub(super) order_steps: usize,
     pub(in crate::static_resolution) refusals: Refusals,
-    /// The other answers below the outermost lookup. One above a cut has the depth it was
-    /// asked at, and holds there alone.
-    answers: BTreeMap<(Question, Option<u8>), Option<KeptValue>>,
+    /// Other answers below this outermost lookup.
+    answers: BTreeMap<Question, Option<KeptValue>>,
     /// The outermost step and the ones it waits for, each before the one it waits for.
     open: BTreeSet<Question>,
     /// The awaited steps above a refusal, which hold until the outermost step is read.
@@ -207,19 +198,14 @@ impl Reads {
         }
     }
 
-    /// The answer to `question` at `depth`, when there is one. The inner `None` is an answer:
-    /// the question has no value.
+    /// The inner `None` is an answer with no value.
     #[allow(clippy::option_option)]
-    fn known(&mut self, question: Question, depth: u8) -> Option<Option<KeptValue>> {
-        let clean = self
+    fn known(&mut self, question: Question) -> Option<Option<KeptValue>> {
+        if let Some(known) = self
             .steps
             .get(&question)
-            .or_else(|| self.answers.get(&(question, None)));
-        if let Some(known) = clean {
-            return Some(known.clone());
-        }
-        if let Some(known) = self.answers.get(&(question, Some(depth))) {
-            self.refusals.cuts += 1;
+            .or_else(|| self.answers.get(&question))
+        {
             return Some(known.clone());
         }
         let (known, refused) = self.awaited_answers.get(&question)?;
@@ -228,17 +214,15 @@ impl Reads {
         Some(known.clone())
     }
 
-    /// Keeps an answer found at `depth` since the refusals were `before`.
-    fn keep(&mut self, question: Question, depth: u8, before: Refusals, answer: Option<KeptValue>) {
-        if self.refusals.cycles != before.cycles {
+    /// Only answers independent of an active question hold elsewhere.
+    fn keep(&mut self, question: Question, before: Refusals, answer: Option<KeptValue>) {
+        if self.refusals != before {
             return;
         }
-        if self.refusals.cuts != before.cuts {
-            self.answers.insert((question, Some(depth)), answer);
-        } else if let Asked::Step(_) = question.asked {
+        if let Asked::Step(_) = question.asked {
             self.steps.insert(question, answer);
         } else {
-            self.answers.insert((question, None), answer);
+            self.answers.insert(question, answer);
         }
     }
 
@@ -321,12 +305,21 @@ impl<'source> Index<'source> {
             return None;
         }
         let question = question(file, asked, work);
-        let depth = work.python_depth;
-        if let Some(known) = work.python_reads.known(question, depth) {
+        if let Some(known) = work.python_reads.known(question) {
             return self.kept_value(&known?);
         }
+        if work.python_reads.open.contains(&question) || !work.python_reads.active.insert(question)
+        {
+            work.python_reads.refusals.cycles += 1;
+            return None;
+        }
         let before = work.python_reads.refusals;
+        if work.scratch.take(0).is_none() {
+            work.python_reads.active.remove(&question);
+            return None;
+        }
         let found = work.python_lookup(lookup);
+        work.python_reads.active.remove(&question);
         // The outermost lookup has ended, and what it found with it.
         if work.python_depth == 0 || work.python_reads.waits() {
             return found;
@@ -336,7 +329,9 @@ impl<'source> Index<'source> {
             None => Some(None),
         };
         if let Some(answer) = answer {
-            work.python_reads.keep(question, depth, before, answer);
+            work.scratch
+                .take(2 * size_of::<(Question, Option<KeptValue>)>())?;
+            work.python_reads.keep(question, before, answer);
         }
         found
     }
@@ -381,17 +376,12 @@ impl<'source> Index<'source> {
             if reads.open.is_empty() {
                 return self.python_outermost_step(file, step, work);
             }
-            // A step that waits already depends on itself. It is read in place, down to the
-            // bound of the lookup.
-            if work.python_depth > STEPS_DEPTH_MAX && !reads.open.contains(&question) {
-                reads.awaited = Some(Awaited {
-                    path: file.document.path.clone(),
-                    step,
-                    question,
-                });
-                return None;
-            }
-            self.python_read_step(file, step, work)
+            reads.awaited = Some(Awaited {
+                path: file.document.path.clone(),
+                step,
+                question,
+            });
+            None
         })
     }
 
@@ -420,7 +410,9 @@ impl<'source> Index<'source> {
         work.python_reads.open.insert(outermost);
         let mut found = self.python_read_step(file, step, work);
         while let Some(awaited) = work.python_reads.awaited.take() {
+            work.scratch.take(0)?;
             self.python_awaited_steps(awaited, work);
+            work.scratch.take(0)?;
             found = self.python_read_step(file, step, work);
         }
         work.python_reads.open.clear();
@@ -440,6 +432,17 @@ impl<'source> Index<'source> {
         work.python_reads.open.insert(awaited.question);
         let mut open = vec![awaited];
         while let Some(next) = open.last() {
+            if work
+                .scratch
+                .take(
+                    2 * size_of::<(Question, Option<KeptValue>)>()
+                        + size_of::<Awaited>()
+                        + next.path.as_str().len(),
+                )
+                .is_none()
+            {
+                break;
+            }
             let before = work.python_reads.refusals;
             work.python_comparing = next.question.comparing;
             work.python_importing = next.question.importing;

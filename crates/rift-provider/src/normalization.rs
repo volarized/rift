@@ -342,6 +342,22 @@ impl NormalizedGraph {
         self.members_with(position, crate::ProviderPublication::at)
     }
 
+    /// The physical binding and origin of a record's only member. Both are independent
+    /// of the publication revision, so a carried file need not rebind its rows.
+    #[must_use]
+    pub fn sole_record_source(
+        &self,
+        position: usize,
+    ) -> Option<(Option<&DeclarationBinding>, &rift_core::ContributionOrigin)> {
+        let [_] = self.records.template(position)?.contributions() else {
+            return None;
+        };
+        let member = self
+            .members_with(position, crate::ProviderPublication::template)
+            .next()?;
+        Some((member.source(), member.origin()))
+    }
+
     /// The physical binding and portable facts for each current record member.
     pub fn record_member_facts(
         &self,

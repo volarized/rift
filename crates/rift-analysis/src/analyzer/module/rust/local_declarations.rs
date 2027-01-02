@@ -88,8 +88,6 @@ pub(super) struct LocalDeclarations<'input, 'walk, 'held> {
     moved: BTreeMap<String, Vec<usize>>,
     admission: &'walk Modules<'walk, 'walk>,
     rows: &'walk mut FileRows<'held>,
-    /// The declarations and bindings the lookups may read.
-    work_max: usize,
 }
 
 impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
@@ -103,7 +101,6 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
         ),
         admission: &'walk Modules<'walk, 'walk>,
         rows: &'walk mut FileRows<'held>,
-        work_max: usize,
     ) -> Self {
         let mut declarations = Self {
             files: Vec::new(),
@@ -111,7 +108,6 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
             moved: BTreeMap::new(),
             admission,
             rows,
-            work_max,
         };
         for file in selected {
             let path = file.path.as_str();
@@ -153,10 +149,13 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
         declarations
     }
 
-    /// Counts `read` more rows of work; `None` once the lookups read all they may.
-    pub(super) fn charge(&self, work: &mut usize, read: usize) -> Option<()> {
-        *work = work.checked_add(read)?;
-        (*work <= self.work_max).then_some(())
+    /// Counts the rows visited, rejecting arithmetic overflow.
+    pub(super) fn charge(work: &mut usize, read: usize) -> Option<()> {
+        crate::ResolutionBudget::current().ready()?;
+        *work = work
+            .checked_add(read)
+            .or_else(|| crate::ResolutionBudget::current().overrun())?;
+        Some(())
     }
 
     /// What the file at `index` declares, read and counted once.
@@ -174,7 +173,7 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
             || ExportedRows::read(file, anchors, modules),
         );
         declaring.rows = Some(Arc::clone(&rows));
-        self.charge(work, rows.read)?;
+        Self::charge(work, rows.read)?;
         Some(rows)
     }
 
@@ -184,7 +183,7 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
         let mut found = BTreeSet::new();
         let modules = prefixes(key).filter_map(|module| self.modules.get(module));
         for files in modules.chain(self.moved.get(key)) {
-            self.charge(work, files.len().saturating_sub(1))?;
+            Self::charge(work, files.len().saturating_sub(1))?;
             found.extend(files);
         }
         Some(found)
@@ -224,12 +223,12 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
         Some(false)
     }
 
-    /// The names declared directly below the path `target`, sorted; `None` once the
-    /// lookups read all they may.
+    /// The names declared directly below the path `target`, sorted.
     pub(super) fn members(
         &mut self,
         target: &[String],
         work: &mut usize,
+        scratch: &mut crate::resolution_budget::Scratch,
     ) -> Option<BTreeSet<String>> {
         let target = path_key(target);
         let below = format!("{target}{SEPARATOR}");
@@ -241,12 +240,12 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
         let mut files = self.files_at(&target, work)?;
         let own = self.modules.get(&target).into_iter().flatten();
         for file in own {
-            self.charge(work, 1)?;
+            Self::charge(work, 1)?;
             files.insert(*file);
         }
         let moved = self.moved.range(below.clone()..);
         for (key, moved) in moved.take_while(|(key, _)| key.starts_with(&below)) {
-            self.charge(work, moved.len())?;
+            Self::charge(work, moved.len())?;
             if member(key).is_some() {
                 files.extend(moved);
             }
@@ -260,9 +259,10 @@ impl<'input, 'walk, 'held> LocalDeclarations<'input, 'walk, 'held> {
                 if !key.starts_with(&below) {
                     break;
                 }
+                scratch.take(3 * size_of::<String>() + key.len())?;
                 members.extend(member(key));
             }
-            self.charge(work, read)?;
+            Self::charge(work, read)?;
         }
         Some(members)
     }

@@ -450,7 +450,7 @@ impl<'source> Index<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<ReturnedObject<'index, 'source>> {
-        work.javascript_lookup(|work| {
+        work.javascript_lookup(file, call.range, |work| {
             let (function, declared, objects) =
                 self.javascript_call_returned_objects(file, call, work)?;
             if ShippedLanguage::of(declared.document.facts.language())

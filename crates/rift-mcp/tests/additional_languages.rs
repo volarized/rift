@@ -16,7 +16,7 @@ struct SourceCase {
     path: &'static str,
     text: &'static str,
     language: &'static str,
-    symbol: Option<&'static str>,
+    symbol: Option<(&'static str, &'static str)>,
 }
 
 const SOURCE_CASES: &[SourceCase] = &[
@@ -24,79 +24,79 @@ const SOURCE_CASES: &[SourceCase] = &[
         path: "plain.html",
         text: "<!-- 灯 --><main><script>function html_beacon() { return 1; }</script></main>",
         language: "html",
-        symbol: Some("html_beacon"),
+        symbol: Some(("html_beacon", "html_beacon")),
     },
     SourceCase {
         path: "plain.css",
         text: "/* 灯 */ .css_beacon { --color: blue; color: var(--color); }",
         language: "css",
-        symbol: Some(".css_beacon"),
+        symbol: Some((".css_beacon", ".css_beacon")),
     },
     SourceCase {
         path: "panel.vue",
         text: "<template><main>灯</main></template><script lang=\"ts\">export function vue_beacon(): number { return 1; }</script>",
         language: "vue",
-        symbol: Some("vue_beacon"),
+        symbol: Some(("vue_beacon", "vue_beacon")),
     },
     SourceCase {
         path: "panel.svelte",
         text: "<script lang=\"ts\">export function svelte_beacon(): number { return 1; }</script><main>灯</main>",
         language: "svelte",
-        symbol: Some("svelte_beacon"),
+        symbol: Some(("svelte_beacon", "%3Cinstance%3E.svelte_beacon")),
     },
     SourceCase {
         path: "client.c",
         text: "/* 灯 */ int c_beacon(void) { return 1; }",
         language: "c",
-        symbol: Some("c_beacon"),
+        symbol: Some(("c_beacon", "c_beacon")),
     },
     SourceCase {
         path: "default.h",
         text: "/* 灯 */ int header_beacon(void);",
         language: "c",
-        symbol: Some("header_beacon"),
+        symbol: Some(("header_beacon", "header_beacon")),
     },
     SourceCase {
         path: "client.cpp",
         text: "// 灯\nnamespace client { class CppBeacon {}; }",
         language: "cpp",
-        symbol: Some("CppBeacon"),
+        symbol: Some(("CppBeacon", "client/CppBeacon")),
     },
     SourceCase {
         path: "client.hpp",
         text: "// 灯\nclass HeaderBeacon {};",
         language: "cpp",
-        symbol: Some("HeaderBeacon"),
+        symbol: Some(("HeaderBeacon", "HeaderBeacon")),
     },
     SourceCase {
         path: "override.h",
         text: "// 灯\nnamespace client { class OverrideBeacon {}; }",
         language: "cpp",
-        symbol: Some("OverrideBeacon"),
+        symbol: Some(("OverrideBeacon", "client/OverrideBeacon")),
     },
     SourceCase {
         path: "client.pyx",
         text: "# 灯\ninclude \"base.pxi\"\ncdef class CythonBeacon:\n    cpdef int open(self):\n        return 1\n",
         language: "cython",
-        symbol: Some("CythonBeacon"),
+        symbol: Some(("CythonBeacon", "CythonBeacon")),
     },
     SourceCase {
         path: "client.pxd",
         text: "# 灯\ncdef int cython_beacon(int port)\n",
         language: "cython",
-        symbol: Some("cython_beacon"),
+        symbol: Some(("cython_beacon", "cython_beacon")),
     },
     SourceCase {
         path: "base.pxi",
         text: "# 灯\ncdef int cython_port = 8080\n",
         language: "cython",
-        symbol: Some("cython_port"),
+        symbol: Some(("cython_port", "cython_port")),
     },
     SourceCase {
         path: "settings.jsonc",
         text: "// 灯 beacon\n{\"port\":8080}",
         language: "jsonc",
-        symbol: None,
+        symbol: Some(("port", "port")),
     },
     SourceCase {
         path: "component.html",
@@ -232,6 +232,191 @@ async fn text_only_address_keeps_the_other_answers_of_its_call() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_c_hit_joins_its_declaration_and_answers_edges() -> TestResult {
+    let (_directory, client, task) = workspace_client::served_workspace(
+        &[
+            ("a.c", "int ctop(void) { return 1; }\n"),
+            ("a.cpp", "int ctop() { return 2; }\n"),
+        ],
+        None,
+    )
+    .await?;
+    let request = json!({
+        "query": "SELECT ?s ?p { SERVICE :search { ?h :query 'ctop'; :target 'symbol'; :symbol ?s; :path ?p } ?s :name 'ctop' } ORDER BY ?p"
+    });
+    let answer = call_retrying_acceptance(&client, tool_request("search", &request)).await?;
+    let rows = workspace_client::query::rows(&answer)?;
+    assert_eq!(rows.len(), 2, "{answer}");
+    for (row, path, address) in [
+        (&rows[0], "a.c", "rift://symbol/c/a.c#ctop"),
+        (&rows[1], "a.cpp", "rift://symbol/cpp/a.cpp#ctop"),
+    ] {
+        assert_eq!(workspace_client::query::literal(row, "p")?, path);
+        assert_eq!(workspace_client::query::iri(row, "s")?, address);
+        let request = json!({"symbol": address, "direction": "out"});
+        let answer = call_retrying_acceptance(&client, tool_request("edges", &request)).await?;
+        let entry = &answer["symbols"][0];
+        assert_eq!(entry["symbol"], address, "{answer}");
+        assert!(entry["closest"].is_null(), "{answer}");
+        assert_eq!(entry["edges"]["out"]["items"], json!([]), "{answer}");
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_c_names_and_html_ids_survive_ranked_search() -> TestResult {
+    let (_directory, client, task) = workspace_client::served_workspace(
+        &[
+            ("client.c", "struct item { int value; }; int item;"),
+            (
+                "page.html",
+                r#"<h1 id="first">One</h1><h1 id="second">Two</h1><h1 class="plain">Three</h1>"#,
+            ),
+        ],
+        None,
+    )
+    .await?;
+    for (path, name, addresses) in [
+        (
+            "client.c",
+            "item",
+            vec![
+                Some("rift://symbol/c/client.c#item"),
+                Some("rift://symbol/c/client.c#item%23tag"),
+            ],
+        ),
+        (
+            "page.html",
+            "h1",
+            vec![
+                None,
+                Some("rift://symbol/html/page.html#h1%23first"),
+                Some("rift://symbol/html/page.html#h1%23second"),
+            ],
+        ),
+        ("page.html", "class", vec![None]),
+    ] {
+        let answer = search_after_population(
+            &client,
+            &json!({
+                "query": name, "target":"symbol", "paths":{"include":[path]}
+            }),
+        )
+        .await?;
+        let mut hits = answer["results"]
+            .as_array()
+            .ok_or("search results")?
+            .iter()
+            .map(|hit| &hit["hit"]["symbol"])
+            .filter(|symbol| symbol["name"] == name)
+            .map(|symbol| symbol["fqdn"].as_str())
+            .collect::<Vec<_>>();
+        hits.sort_unstable();
+        assert_eq!(hits, addresses, "{answer}");
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_selectors_and_qualified_definitions_keep_all_sources() -> TestResult {
+    let (_directory, client, task) = workspace_client::served_workspace(&[
+        ("client.cpp", "struct Widget { int beam(); };\nint Widget::beam() { return 1; }\nint beam() { return 2; }"),
+        ("style.css", ".panel /* old */ .title {\n color: red;\n}\n.panel .title { color: blue; }\n.panel > .title { color: green; }"),
+    ], None).await?;
+    for (address, count) in [
+        ("rift://symbol/cpp/client.cpp#Widget/beam", 2),
+        ("rift://symbol/cpp/client.cpp#beam", 1),
+        ("rift://symbol/css/style.css#.panel%20.title", 2),
+        (
+            "rift://symbol/css/style.css#.panel%20.title%20%3E%20color",
+            2,
+        ),
+        ("rift://symbol/css/style.css#.panel%3E.title", 1),
+    ] {
+        let request = workspace_client::symbol_request(address)?;
+        let read = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
+        let entry = &read["symbols"][0];
+        assert_eq!(entry["symbol"], address, "{read}");
+        assert_eq!(
+            entry["sources"].as_array().map(Vec::len),
+            Some(count),
+            "{read}"
+        );
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_components_with_and_without_scripts_agree_across_reads() -> TestResult {
+    let files = [
+        ("ui/Panel.vue", "<template><p>Title</p></template>"),
+        ("ui/Panel.svelte", "<p>Title</p>"),
+        ("src/Panel.vue", "<script>function label() {}</script>"),
+        ("src/Panel.svelte", "<script>function label() {}</script>"),
+    ];
+    let (_directory, client, task) = workspace_client::served_workspace(&files, None).await?;
+    let request = json!({
+        "query": "SELECT ?symbol ?name { ?symbol a :Symbol; :kind 'module'; :name ?name }"
+    });
+    let answer = call_retrying_acceptance(&client, tool_request("search", &request)).await?;
+    let rows = workspace_client::query::rows(&answer)?;
+    for ((path, text), language) in files.into_iter().zip(["vue", "svelte", "vue", "svelte"]) {
+        let address = format!("rift://symbol/{language}/{path}");
+        assert!(
+            rows.iter().any(|row| {
+                workspace_client::query::iri(row, "symbol").ok() == Some(address.as_str())
+                    && workspace_client::query::literal(row, "name").ok() == Some(path)
+            }),
+            "{answer}"
+        );
+        let named = json!({
+            "query": format!("SELECT ?symbol {{ ?symbol a :Symbol; :kind 'module'; :name '{path}' }}")
+        });
+        let named = call_retrying_acceptance(&client, tool_request("search", &named)).await?;
+        let selected = workspace_client::query::rows(&named)?;
+        assert_eq!(selected.len(), 1, "{named}");
+        assert_eq!(
+            workspace_client::query::iri(&selected[0], "symbol")?,
+            address
+        );
+
+        let search = search_after_population(
+            &client,
+            &json!({
+                "query": "Panel", "target":"symbol", "paths":{"include":[path]}
+            }),
+        )
+        .await?;
+        let results = search["results"].as_array().ok_or("component search")?;
+        assert_eq!(results.len(), 1, "{search}");
+        let symbol = &results[0]["hit"]["symbol"];
+        assert_eq!(symbol["name"], path, "{search}");
+        assert_eq!(symbol["fqdn"], address, "{search}");
+        assert_eq!(symbol["kind"], "module", "{search}");
+        let request = workspace_client::symbol_request(&address)?;
+        let read = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
+        let entry = &read["symbols"][0];
+        assert_eq!(entry["symbol"], address, "{read}");
+        assert_eq!(entry["sources"].as_array().map(Vec::len), Some(1), "{read}");
+        assert_eq!(entry["sources"][0]["path"], path, "{read}");
+        let source = rift_protocol::identity::SourceAddress::parse(
+            entry["sources"][0]["source"].as_str().ok_or("source")?,
+        )?;
+        let range = source.range().ok_or("component range")?;
+        assert_eq!((range.start, range.end), (0, text.len() as u64));
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn workspace_discovers_native_web_and_explicit_template_languages() -> TestResult {
     let mut files: Vec<_> = SOURCE_CASES
         .iter()
@@ -242,8 +427,8 @@ async fn workspace_discovers_native_web_and_explicit_template_languages() -> Tes
         served_relative_workspace(&files, Some(CONFIGURATION.to_owned())).await?;
     for case in SOURCE_CASES {
         assert_workspace_search(&client, case).await?;
-        if let Some(name) = case.symbol {
-            assert_workspace_symbol(&client, case, name).await?;
+        if let Some((name, member)) = case.symbol {
+            assert_workspace_symbol(&client, case, name, member).await?;
         }
     }
     client.cancel().await?;
@@ -273,7 +458,12 @@ async fn assert_workspace_search(client: &Client, case: &SourceCase) -> TestResu
     Ok(())
 }
 
-async fn assert_workspace_symbol(client: &Client, case: &SourceCase, name: &str) -> TestResult {
+async fn assert_workspace_symbol(
+    client: &Client,
+    case: &SourceCase,
+    name: &str,
+    member: &str,
+) -> TestResult {
     let output = search_after_population(
         client,
         &json!({
@@ -292,10 +482,14 @@ async fn assert_workspace_symbol(client: &Client, case: &SourceCase, name: &str)
     assert_eq!(matching.len(), 1, "{name} physical declaration: {output}");
     let hit = matching[0];
     let symbol = &hit["hit"]["symbol"];
-    assert!(
-        symbol["fqdn"].is_null(),
-        "fixture has no captured namespace context: {hit}"
-    );
+    let address = format!("rift://symbol/{}/{}#{member}", case.language, case.path);
+    assert_eq!(symbol["fqdn"], address, "{hit}");
+    let request = workspace_client::symbol_request(&address)?;
+    let read = call_retrying_acceptance(client, tool_request("symbols", &request)).await?;
+    let entry = &read["symbols"][0];
+    assert_eq!(entry["symbol"], address, "{read}");
+    assert_eq!(entry["name"], name, "{read}");
+    assert_eq!(entry["sources"][0]["path"], case.path, "{read}");
     assert_eq!(symbol["language"], case.language, "{hit}");
     if case.path == "default.h" {
         assert_eq!(symbol["kind"], "function", "C function prototype: {hit}");

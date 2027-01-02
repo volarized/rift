@@ -448,11 +448,15 @@ impl crate::WorkspaceIndex {
         }) {
             return Ok(self.admitted(context, Vec::new(), (claims, false))?);
         }
-        accept_language(&request.fqdn)?;
         look(0, cancelled)?;
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
         let selected = self.selected_members(context, request)?;
+        // A declaration establishes the requested address even in a language
+        // without static calls. Keep any adjacent claims supplied by an engine.
+        if selected.is_empty() {
+            accept_language(&request.fqdn)?;
+        }
         let provider = self
             .own_graph()
             .publications()
@@ -467,7 +471,7 @@ impl crate::WorkspaceIndex {
             records: Vec::new(),
             reached: BTreeMap::new(),
             contested: None,
-            complete: calls_complete(self)?,
+            complete: produces_calls(&language) && calls_complete(self)?,
         };
         let mut members = reached::ReachedMembers::new(self, &request.fqdn.language(), context)?
             .cancelled_by(cancelled);
@@ -1405,7 +1409,7 @@ fn local_source(
         .map_err(|_| SymbolUnavailableReason::Selection)
 }
 
-/// Refuses an address whose language emits no static calls, logging the gap for operators.
+/// Refuses an undeclared address whose language emits no static calls.
 fn accept_language(
     address: &rift_protocol::identity::SymbolAddress,
 ) -> Result<(), SymbolUnavailableReason> {

@@ -27,7 +27,6 @@ pub(super) struct Tokens<'a> {
     pending: (Vec<ByteRange>, bool),
     depth: usize,
     work: Cell<usize>,
-    work_max: usize,
 }
 
 impl<'a> Tokens<'a> {
@@ -61,9 +60,6 @@ impl<'a> Tokens<'a> {
             pending: (Vec::new(), false),
             depth: limits.syntax_depth_max(),
             work: Cell::new(0),
-            work_max: limits
-                .syntax_elements_max()
-                .checked_mul(limits.syntax_depth_max())?,
         };
         let scopes = file.syntax.scope()?;
         if !matches!(scopes.first(), Some((ScopeRange::File, _))) {
@@ -513,10 +509,12 @@ impl<'a> Tokens<'a> {
     }
 
     pub(super) fn charge(&self, count: usize) -> Option<()> {
-        let work = self.work.get().checked_add(count)?;
-        if work > self.work_max {
-            return None;
-        }
+        crate::ResolutionBudget::current().ready()?;
+        let work = self
+            .work
+            .get()
+            .checked_add(count)
+            .or_else(|| crate::ResolutionBudget::current().overrun())?;
         self.work.set(work);
         Some(())
     }
@@ -2211,10 +2209,29 @@ mod tests {
     }
 
     #[test]
+    fn literal_definition_after_many_visits_keeps_the_module() {
+        let source = "macro_rules! crate_root { () => { pub mod de; }; }";
+        with_tokens(source, |tokens| {
+            let limits = SyntaxLimits::default();
+            tokens
+                .work
+                .set(limits.syntax_elements_max() * limits.syntax_depth_max());
+            let mut names = Vec::new();
+            tokens
+                .definition_modules(whole(source), "crate_root", |_, name, _, _| {
+                    names.push(name.to_owned());
+                    Some(())
+                })
+                .expect("complete module list");
+            assert_eq!(names, ["de"]);
+        });
+    }
+
+    #[test]
     fn literal_definition_callbacks_refuse_work_overflow() {
         let source = "macro_rules! crate_root { () => { pub mod de; }; }";
         with_tokens(source, |tokens| {
-            tokens.work.set(tokens.work_max);
+            tokens.work.set(usize::MAX);
             assert!(
                 tokens
                     .definition_modules(whole(source), "crate_root", |_, _, _, _| panic!(
@@ -2264,7 +2281,7 @@ mod tests {
             let mut scope = Scope::default();
             scope.insert("cfg_rt".to_owned(), true);
             assert!(tokens.item(whole(source), &mut scope, true).is_none());
-            tokens.work.set(tokens.work_max);
+            tokens.work.set(usize::MAX);
             assert!(tokens.item(whole(source), &mut scope, true).is_none());
         });
     }
@@ -2374,7 +2391,7 @@ mod tests {
                     });
                 assert!(result.is_none());
                 assert_eq!(found, expected);
-                tokens.work.set(tokens.work_max);
+                tokens.work.set(usize::MAX);
                 found.clear();
                 assert!(
                     tokens

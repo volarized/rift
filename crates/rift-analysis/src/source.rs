@@ -90,6 +90,7 @@ impl IndexedFile {
         executable: bool,
         syntax: Arc<SyntaxFacts>,
     ) -> Self {
+        let syntax = syntax.at_component_path(&path, &source);
         let declarations = EnclosingDefinitions::new(
             syntax
                 .symbols()

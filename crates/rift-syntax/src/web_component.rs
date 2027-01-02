@@ -188,9 +188,13 @@ fn syntax_element_kinds(kind: &str) -> Vec<SyntaxKind> {
     }
 }
 
-/// Components declare symbols through their embedded JavaScript, TypeScript, and CSS.
+pub(crate) const MODULE: &str = "module";
+
+/// The component file and its embedded JavaScript, TypeScript, and CSS.
 pub(crate) fn restored_symbol_kind(name: &str) -> Option<&'static str> {
-    crate::embedded::restored_symbol_kind(name)
+    (name == MODULE)
+        .then_some(MODULE)
+        .or_else(|| crate::embedded::restored_symbol_kind(name))
 }
 
 /// Adds captured inline Angular template syntax to its TypeScript document.

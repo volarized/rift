@@ -242,6 +242,7 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
         syntax.identity().limits,
         SyntaxFactsParts {
             origin: facts.origin(),
+            places: facts.places().clone(),
             language: facts.language().clone(),
             symbols,
             left_out_symbols: facts.left_out_symbols().to_vec(),
@@ -398,6 +399,14 @@ fn every_package_provider_keeps_canonical_facts_and_reports_actual_calls() {
         assert_eq!(canonical(&restored_reused), canonical(&fresh), "{path}");
         assert_eq!(restored_reused.syntax_work().provider_calls, 0, "{path}");
         assert_eq!(restored_reused.syntax_work().reused_files, 2, "{path}");
+        let places = |package: &rift_analysis::PackageAnalysis| {
+            package
+                .declaration_places()
+                .map(|(_, rows)| rows)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(places(&reused), places(&fresh), "{path}");
+        assert_eq!(places(&restored_reused), places(&fresh), "{path}");
         assert!(Arc::ptr_eq(
             reused.files()[0].file().syntax_facts(),
             retained[1].facts()

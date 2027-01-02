@@ -875,10 +875,11 @@ type PythonAppends = Vec<(ByteRange, ByteRange)>;
 #[derive(Debug)]
 struct Work {
     used: usize,
-    python_depth: u8,
+    scratch: crate::resolution_budget::Scratch,
+    python_depth: usize,
     python_importing: bool,
     /// Python expressions whose stated type is being read, by file and range.
-    python_expressions: Vec<(usize, ByteRange)>,
+    python_expressions: BTreeSet<(usize, ByteRange)>,
     /// The `append` calls read for each Python list, by file and name.
     python_appends: BTreeMap<(usize, ByteRange), Option<PythonAppends>>,
     /// Whether the assignments of one Python attribute are being compared.
@@ -888,7 +889,8 @@ struct Work {
     /// Whether a function without a return annotation gives no class.
     python_written: bool,
     python_reads: python_edges::lookups::Reads,
-    javascript_depth: u8,
+    /// Active type and value questions, by lookup site, source path and expression.
+    javascript_active: BTreeSet<(&'static str, u32, usize, ByteRange)>,
     javascript_reads: javascript_lookups::Reads,
     rust_owners: rust::ReceiverOwners,
     jvm: jvm::Guard,
@@ -898,57 +900,97 @@ impl Work {
     fn new() -> Self {
         Self {
             used: 0,
+            scratch: crate::resolution_budget::Scratch::new(),
             python_depth: 0,
             python_importing: false,
-            python_expressions: Vec::new(),
+            python_expressions: BTreeSet::new(),
             python_appends: BTreeMap::new(),
             python_comparing: false,
             python_called: None,
             python_written: false,
             python_reads: python_edges::lookups::Reads::default(),
-            javascript_depth: 0,
+            javascript_active: BTreeSet::new(),
             javascript_reads: javascript_lookups::Reads::default(),
             rust_owners: rust::ReceiverOwners::default(),
             jvm: jvm::Guard::default(),
         }
     }
 
-    /// Runs one lookup of a value or a type below a question of
-    /// [`Index::javascript_answer`], refusing past a fixed nesting depth. Each question starts
-    /// again from none, so the depth bounds what one question follows without another one.
-    fn javascript_lookup<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
-        const DEPTH_MAX: u8 = 16;
-        if self.javascript_depth >= DEPTH_MAX {
+    /// Follows a chain of expression ranges without nesting calls. Active
+    /// sites stay indexed until the entire chain has answered.
+    #[track_caller]
+    fn javascript_chain<T>(
+        &mut self,
+        file: &File<'_>,
+        mut range: ByteRange,
+        mut read: impl FnMut(&mut Self, ByteRange, &mut Option<ByteRange>) -> Option<T>,
+    ) -> Option<T> {
+        let caller = std::panic::Location::caller();
+        let mut keys = Vec::new();
+        let mut scratch = crate::resolution_budget::Scratch::new();
+        let found = loop {
+            let key = (
+                caller.file(),
+                caller.line(),
+                file.document.path.as_str().as_ptr() as usize,
+                range,
+            );
+            if scratch.take(5 * std::mem::size_of_val(&key)).is_none()
+                || !self.javascript_active.insert(key)
+            {
+                break None;
+            }
+            keys.push(key);
+            let mut next = None;
+            let answer = read(self, range, &mut next);
+            let Some(at) = next else {
+                break answer;
+            };
+            range = at;
+        };
+        for key in keys {
+            self.javascript_active.remove(&key);
+        }
+        found
+    }
+
+    /// Re-entering the same operation on the same expression is a cycle.
+    /// The caller distinguishes, for example, reading a type from reading a value.
+    #[track_caller]
+    fn javascript_lookup<T>(
+        &mut self,
+        file: &File<'_>,
+        range: ByteRange,
+        lookup: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        let caller = std::panic::Location::caller();
+        let key = (
+            caller.file(),
+            caller.line(),
+            file.document.path.as_str().as_ptr() as usize,
+            range,
+        );
+        self.scratch.take(0)?;
+        if !self.javascript_active.insert(key) {
             return None;
         }
-        self.javascript_depth += 1;
         let result = lookup(self);
-        self.javascript_depth -= 1;
+        self.javascript_active.remove(&key);
         result
     }
 
     fn python_lookup<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
-        const DEPTH_MAX: u8 = 32;
         if self.python_reads.waits() {
             return None;
         }
-        if self.python_depth >= DEPTH_MAX
-            || self.python_reads.run >= python_edges::lookups::LOOKUPS_MAX
-        {
-            self.python_reads.refusals.cuts += 1;
-            return None;
-        }
-        self.python_reads.run += 1;
+        self.scratch.take(0)?;
         self.python_depth += 1;
         let result = lookup(self);
         self.python_depth -= 1;
         if self.python_depth == 0 {
-            let is_cut = self.python_reads.run >= python_edges::lookups::LOOKUPS_MAX;
-            // The next lookup does not depend on this one.
+            let incomplete = self.python_reads.refusals.cuts != 0;
             self.python_reads.end();
-            // A write of a member that was not read would count as no write of it, so a
-            // lookup that used up its bound finds nothing.
-            if is_cut {
+            if incomplete {
                 return None;
             }
         }
@@ -960,18 +1002,39 @@ impl Work {
     fn python_expression<T>(
         &mut self,
         file: &str,
-        range: ByteRange,
-        lookup: impl FnOnce(&mut Self) -> Option<T>,
+        mut range: ByteRange,
+        mut lookup: impl FnMut(&mut Self, ByteRange, &mut Option<ByteRange>) -> Option<T>,
     ) -> Option<T> {
-        let expression = (file.as_ptr() as usize, range);
-        if self.python_expressions.contains(&expression) {
-            self.python_reads.refusals.cycles += 1;
-            return None;
-        }
-        self.python_expressions.push(expression);
-        let result = self.python_lookup(lookup);
-        self.python_expressions.pop();
-        result
+        // Keep aliases active until the last expression answers. A long chain
+        // spends scratch space, without a stack frame per assignment.
+        self.python_lookup(|work| {
+            let mut active = Vec::new();
+            let mut scratch = crate::resolution_budget::Scratch::new();
+            let result = loop {
+                let key = (file.as_ptr() as usize, range);
+                if scratch.take(5 * std::mem::size_of_val(&key)).is_none() {
+                    break None;
+                }
+                if !work.python_expressions.insert(key) {
+                    work.python_reads.refusals.cycles += 1;
+                    break None;
+                }
+                active.push(key);
+                let mut next = None;
+                let found = lookup(work, range, &mut next);
+                let Some(alias) = next else {
+                    break found;
+                };
+                if work.python_reads.waits() {
+                    break None;
+                }
+                range = alias;
+            };
+            for key in active {
+                work.python_expressions.remove(&key);
+            }
+            result
+        })
     }
 
     /// Compares the assignments of one Python attribute. The attributes their values read are
@@ -3213,12 +3276,16 @@ impl<'source> Index<'source> {
         run: &[&File<'source>],
         replay: Option<&replay::Replay<'_, 'source>>,
         edge_calls: &BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
-    ) -> Vec<replay::FileOutput> {
-        let resolve = |file: &&File<'source>| match replay {
-            Some(replay) => replay.file(file, edge_calls),
-            None => {
-                replay::FileOutput::Computed(self.resolve_file_apart(file, edge_calls), None, 0)
-            }
+    ) -> Option<Vec<replay::FileOutput>> {
+        let budget = crate::ResolutionBudget::current();
+        let resolve = |file: &&File<'source>| {
+            budget.ready()?;
+            Some(budget.enter(|| match replay {
+                Some(replay) => replay.file(file, edge_calls),
+                None => {
+                    replay::FileOutput::Computed(self.resolve_file_apart(file, edge_calls), None, 0)
+                }
+            }))
         };
         // Most files give a held result at once, and the others often lie side by side, so
         // a piece of several files would leave most of the work to one worker.
@@ -3255,7 +3322,11 @@ impl<'source> Index<'source> {
                 return;
             }
             let started = Instant::now();
-            let resolved = self.resolve_primary_group(run, replay.as_ref(), &resolution.edge_calls);
+            let Some(resolved) =
+                self.resolve_primary_group(run, replay.as_ref(), &resolution.edge_calls)
+            else {
+                return;
+            };
             evaluation += started.elapsed();
             #[cfg(test)]
             tests::PRIMARY_BATCH.set(tests::PRIMARY_BATCH.get().max(resolved.len()));
@@ -3264,6 +3335,9 @@ impl<'source> Index<'source> {
             for (file, output) in run.iter().zip(resolved) {
                 if self.rust_input.cancelled() {
                     resolution.cancelled = true;
+                    return;
+                }
+                if crate::ResolutionBudget::current().ready().is_none() {
                     return;
                 }
                 work.charge();
@@ -4352,7 +4426,11 @@ pub(crate) fn each_position<R: Send>(
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::IntoParallelIterator;
-        (0..count).into_par_iter().map(run).collect()
+        let budget = crate::ResolutionBudget::current();
+        (0..count)
+            .into_par_iter()
+            .map(|at| budget.enter(|| run(at)))
+            .collect()
     }
     #[cfg(not(feature = "parallel"))]
     {

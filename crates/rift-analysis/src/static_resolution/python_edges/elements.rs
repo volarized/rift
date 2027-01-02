@@ -204,7 +204,7 @@ impl<'source> Index<'source> {
         let Some(&first) = values.first() else {
             return Lookup::Unknown;
         };
-        work.python_expression(file.document.path.as_str(), first, |work| {
+        work.python_expression(file.document.path.as_str(), first, |work, _, _| {
             let mut agreed: Option<Target<'source>> = None;
             let mut is_refused = false;
             for &value in values {
@@ -503,7 +503,7 @@ impl<'source> Index<'source> {
         value: ByteRange,
         work: &mut Work,
     ) -> Option<Type<'index, 'source>> {
-        work.python_expression(file.document.path.as_str(), value, |work| {
+        work.python_expression(file.document.path.as_str(), value, |work, value, next| {
             if let Some(call) = call_at(file, value) {
                 return self.python_call_type(file, call, work);
             }
@@ -540,6 +540,10 @@ impl<'source> Index<'source> {
                 return Some(stated.called_on(called));
             }
             let binding = edge_python_binding(self, file, text, value.start, work)?;
+            if let StaticBindingKind::PythonAlias { value } = binding.kind {
+                *next = Some(value);
+                return None;
+            }
             if let StaticBindingKind::PythonEmptyList = binding.kind {
                 return self.python_appended_type(file, binding, value.start, work);
             }

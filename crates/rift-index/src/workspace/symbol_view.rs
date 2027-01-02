@@ -19,6 +19,18 @@ pub(super) use candidates::CandidateReads;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "fixtures"))]
+thread_local! {
+    static ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Symbol rows visited by graph projections on the calling thread.
+#[cfg(any(test, feature = "fixtures"))]
+#[must_use]
+pub fn symbol_rows_read() -> usize {
+    ROWS.get()
+}
+
 /// Immutable source and semantic material from one admitted workspace publication.
 ///
 /// Build-only path matchers, weak rebuild caches and operation observations are not retained.
@@ -96,6 +108,59 @@ impl WorkspaceIndex {
             identity_complete: !self.inventory_partial(),
             under,
         })
+    }
+
+    /// Visits possible matches in visible address order. The second argument is true
+    /// when the address has exactly one validated declaration and no file module.
+    /// Other addresses still need candidate grouping to establish their names.
+    ///
+    /// # Errors
+    /// Returns a declaration, source, cancellation or visitor failure.
+    pub fn visit_symbol_names(
+        &self,
+        name: &str,
+        descending: bool,
+        select: impl Fn(&SymbolAddress, &str) -> bool,
+        check: impl Fn() -> Result<(), RiftError>,
+        mut visit: impl FnMut(&SymbolAddress, bool) -> Result<(), RiftError>,
+    ) -> Result<(), RiftError> {
+        check()?;
+        let modules = self.undeclared_file_modules_named(name);
+        let declarations = self.declarations()?;
+        let mut modules = Vec::from_iter(modules);
+        if !descending {
+            modules.reverse();
+        }
+        for (address, object) in declarations.ordered_objects(Bound::Unbounded, descending) {
+            check()?;
+            if !object.may_state(|facts| select(address, facts.name())) {
+                continue;
+            }
+            while modules.last().is_some_and(|module| {
+                if descending {
+                    module > address
+                } else {
+                    module < address
+                }
+            }) {
+                if let Some(module) = modules.pop() {
+                    visit(&module, false)?;
+                }
+            }
+            if address.as_str().contains('#')
+                && let Some((binding, origin)) = object.sole_source()
+            {
+                candidates::source_address(binding, origin, &self.files)?;
+                visit(address, true)?;
+            } else {
+                object.read(address).as_ref().map_err(Clone::clone)?;
+                visit(address, false)?;
+            }
+        }
+        for module in modules.into_iter().rev() {
+            visit(&module, false)?;
+        }
+        Ok(())
     }
 }
 
@@ -421,7 +486,11 @@ impl WorkspaceSymbolView {
     > + 'view {
         self.declarations
             .held_objects()
-            .filter(move |(identity, object)| object.may_state(|facts| select(identity, facts)))
+            .filter(move |(identity, object)| {
+                #[cfg(any(test, feature = "fixtures"))]
+                ROWS.set(ROWS.get() + 1);
+                object.may_state(|facts| select(identity, facts))
+            })
             .map(|(identity, object)| {
                 let object = object.read(identity).as_ref();
                 (identity, object.map_err(Clone::clone))
@@ -494,7 +563,7 @@ impl WorkspaceSymbolView {
     /// Returns the original provider failure when captured facts cannot be assembled.
     pub fn unestablished_declarations<'view>(
         &'view self,
-        names: Option<&[&str]>,
+        names: Option<&[&'view str]>,
         language: Option<&str>,
     ) -> impl Iterator<Item = Result<ReadableSymbol, RiftError>> + use<'view> {
         self.unestablished(Vec::new(), names, language)
@@ -505,7 +574,7 @@ impl WorkspaceSymbolView {
     fn unestablished<'view>(
         &'view self,
         hidden: Vec<&'view BTreeSet<ProjectPath>>,
-        names: Option<&[&str]>,
+        names: Option<&[&'view str]>,
         language: Option<&str>,
     ) -> Box<dyn Iterator<Item = Result<ReadableSymbol, RiftError>> + 'view> {
         let below = self.under.as_ref().map(|under| {
@@ -515,6 +584,22 @@ impl WorkspaceSymbolView {
         });
         let ranges = &self.declarations.unidentified;
         let selected: Box<dyn Iterator<Item = _> + 'view> = match names {
+            // A single common name may cover every run. Stream the runs in
+            // provider order without materializing the matching positions.
+            Some(&[name]) if language.is_none() => Box::new(ranges.iter().filter(move |range| {
+                let key = &self.declarations.provider[range.start].0;
+                let Some(pos) = self.semantics.record_position(key.as_str()) else {
+                    return false;
+                };
+                let graph = self.semantics.graph();
+                matches!(graph.record_state(pos), Some((_, None)))
+                    && self.declarations.records.as_ref().is_some_and(|records| {
+                        !records.readable(pos)
+                            || graph
+                                .record_member_facts(pos)
+                                .any(|(_, facts)| facts.is_some_and(|facts| facts.name() == name))
+                    })
+            })),
             Some(names) => Box::new(
                 self.declarations
                     .named_unidentified(names, language)

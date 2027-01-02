@@ -993,11 +993,132 @@ fn python_integer_alias_proofs_take_work_in_proportion_to_the_chain() {
             ("pyproject.toml", "[project]\nname = 'app'\n"),
             &|index, file, call, work| {
                 assert!(index.edge_python_call(file, call, work).is_some());
-                assert_eq!(work.python_reads.refusals.cuts, 0);
+                assert_eq!(
+                    work.python_reads.refusals,
+                    crate::static_resolution::python_edges::lookups::Refusals::default()
+                );
                 work.used
             },
         )
     };
     let (small, large) = (used(50), used(200));
     assert!(large < small * 6, "{large} is not in proportion to {small}");
+}
+
+#[test]
+fn nested_value_lookups_keep_the_last_answer_and_stop_cycles() {
+    fn python(work: &mut Work, links: usize) -> Option<usize> {
+        work.python_lookup(|work| match links.checked_sub(1) {
+            Some(left) => python(work, left),
+            None => Some(links),
+        })
+    }
+    fn javascript(file: &File<'_>, work: &mut Work, links: u64) -> Option<u64> {
+        let range = rift_syntax::ByteRange {
+            start: links,
+            end: links + 1,
+        };
+        work.javascript_lookup(file, range, |work| match links.checked_sub(1) {
+            Some(left) => javascript(file, work, left),
+            None => Some(links),
+        })
+    }
+    fn circular(file: &File<'_>, work: &mut Work) -> Option<()> {
+        let range = rift_syntax::ByteRange { start: 0, end: 1 };
+        work.javascript_lookup(file, range, |work| circular(file, work))
+    }
+    assert_eq!(python(&mut Work::new(), 128), Some(0));
+    most_work(
+        (
+            "javascript",
+            "src/index.js",
+            "export function run() { return run(); }",
+        ),
+        PACKAGE,
+        &|_, file, _, work| {
+            assert!(circular(file, work).is_none());
+            assert_eq!(javascript(file, work, 30), Some(0));
+            work.used
+        },
+    );
+}
+
+#[test]
+fn import_walks_resolve_the_last_definition_and_stop_at_a_back_edge() {
+    for imported in ["f", "*"] {
+        let mut files = vec![(
+            "pkg/__init__.py".to_owned(),
+            format!("from .m0 import {imported}\ndef entry(): return f()\n"),
+        )];
+        for i in 0..64 {
+            files.push((
+                format!("pkg/m{i}.py"),
+                format!("from .m{} import {imported}\n", i + 1),
+            ));
+        }
+        let read = |last: &str| {
+            let mut rows = files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect::<Vec<_>>();
+            rows.push(("pkg/m64.py", last));
+            resolution("python", &rows, &[])
+        };
+        assert!(calls(&read("def f(): pass\n"), "m64#f"), "{imported}");
+        let cycle = read(&format!(
+            "from .m0 import {imported}\ndef kept(): pass\ndef other(): kept()\n"
+        ));
+        assert!(!calls(&cycle, "#f"));
+        assert!(calls(&cycle, "m64#kept"));
+    }
+}
+
+#[test]
+fn lookup_passes_refuse_exhaustion_and_cancellation_before_publishing() {
+    use rift_error::errors;
+    let [js, _] = ecmascript_links("javascript", 24);
+    let python = python_locals(24, |name| format!("{name}.a()"));
+    for (language, path, text, metadata) in [
+        ("javascript", "src/index.js", js.as_str(), PACKAGE),
+        (
+            "python",
+            "main.py",
+            python.as_str(),
+            ("pyproject.toml", "[project]\nname='app'\n"),
+        ),
+    ] {
+        let read = |budget: crate::ResolutionBudget| {
+            let error = Cell::new(None);
+            let result = resolution_by(
+                language,
+                &[(path, text)],
+                &[metadata],
+                &|graph, files, input| {
+                    budget
+                        .checked(|| super::resolve_unshared(graph, files, input))
+                        .unwrap_or_else(|failure| {
+                            error.set(Some(failure.slug()));
+                            StaticResolution::default()
+                        })
+                },
+            );
+            (result, error.get())
+        };
+        let (found, error) = read(crate::ResolutionBudget::new(8 << 20, || false));
+        assert_eq!(error, None);
+        assert!(calls(&found, "#K/go"));
+        let small = read(crate::ResolutionBudget::new(1, || false));
+        assert_eq!(
+            small.1,
+            Some(errors::core::server_memory_limit().error().slug())
+        );
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let stopped = read(crate::ResolutionBudget::new(8 << 20, move || {
+            checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 4
+        }));
+        assert_eq!(
+            stopped.1,
+            Some(errors::index::workspace_cancelled().error().slug())
+        );
+    }
 }

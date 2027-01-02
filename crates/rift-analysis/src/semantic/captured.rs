@@ -51,6 +51,7 @@ impl AdmittedSource {
 #[derive(Debug, Default)]
 pub(super) struct AdmittedSources {
     owner: Option<rift_protocol::identity::SymbolNamespace>,
+    syntax: Option<rift_syntax::SyntaxLimits>,
     files: BTreeMap<rift_core::ProjectPath, AdmittedSource>,
     /// The module of each Rust unit several crates or module paths reach, at the placement
     /// its own occurrences were resolved in.
@@ -105,9 +106,10 @@ impl AdmittedSources {
         &self,
         owner: &rift_protocol::identity::SymbolNamespace,
         file: &SelectedFile<'_>,
+        limits: rift_syntax::SyntaxLimits,
     ) -> Option<Arc<DocumentPlacement>> {
-        // An errorful document may need validation under the current syntax limits.
-        if file.syntax.has_errors() || self.owner.as_ref() != Some(owner) {
+        // Malformed declarations were checked under the limits of this preparation.
+        if self.syntax != Some(limits) || self.owner.as_ref() != Some(owner) {
             return None;
         }
         let held = self.files.get(file.path)?;
@@ -450,6 +452,7 @@ impl PreparedProjectSemantics<'_> {
             .and_then(|held| graph.carried_units_from(held));
         trace_admission(graph, &self.admitted, moved.map_or(0, BTreeSet::len));
         if pass != StaticPass::Deferred && admitted_all {
+            built.semantics.captured_sources.syntax = Some(self.input.syntax());
             built.semantics.captured_sources.owner = Some(self.input.namespace().clone());
             built.semantics.captured_sources.resolved_modules =
                 resolved_modules(&placements, &self.shared);
@@ -642,10 +645,12 @@ impl WorkspaceSemantics {
                     ecmascript_kept: kept,
                     python: held().find_map(|prior| prior.python_module_cache.as_deref()),
                     documents: &|file| {
-                        previous.into_iter().chain(base).find_map(|prior| {
-                            prior
-                                .captured_sources
-                                .document_anchors(input.namespace(), file)
+                        held().find_map(|prior| {
+                            prior.captured_sources.document_anchors(
+                                input.namespace(),
+                                file,
+                                input.syntax(),
+                            )
                         })
                     },
                 },
@@ -802,7 +807,9 @@ impl WorkspaceSemantics {
             rust,
             typescript,
             python,
-        } = Self::prepared_namespaces(input, &selected, tree, (previous, kept), cancelled)?;
+        } = crate::ResolutionBudget::current().checked(|| {
+            Self::prepared_namespaces(input, &selected, tree, (previous, kept), cancelled)
+        })??;
         let prior_sources = placed_before
             .map(|previous| &previous.captured_sources)
             .filter(|sources| sources.owner.as_ref() == Some(input.namespace()));

@@ -43,12 +43,12 @@ use rift_protocol::read::{
     EdgeKind, ExactKind, Language, ProjectPath, SourceAddress, SourceLocationKind, Symbol,
     SymbolKind, SymbolOrigin, TextRange,
 };
+use rift_syntax::RustKeyword;
 use rift_syntax::{
     ByteRange, DocumentPlacement, EcmaScriptKeyword, EcmaScriptNodeKind, EcmaScriptSymbolKind,
     EcmaScriptSyntheticKind, EcmaScriptWellKnownName, ShippedLanguage, StaticBinding,
     StaticBindingKind, SyntaxFacts, SyntaxSymbol,
 };
-use rift_syntax::{RustGrammarSyntaxKind, RustKeyword};
 
 use rift_ranking::split_identifier_words;
 
@@ -99,7 +99,7 @@ pub struct AnalyzedFile {
     withdrawn_ambient_roots: BTreeSet<String>,
     /// Whether a consumer can import the file's own module.
     reached: bool,
-    item_kinds: BTreeMap<(u64, u64), &'static str>,
+    published: Vec<bool>,
     role: ModuleRole,
 }
 
@@ -162,22 +162,19 @@ impl AnalyzedFile {
             self.file.get_size(),
             self.placed_syntax.get_heap_size(),
             module_source.map_or(0, GetSize::get_size),
-            rift_protocol::btree_material_bytes::<(u64, u64), &str>(self.item_kinds.len()),
+            self.published.capacity(),
         ];
         let all = placements.chain(names).chain(others);
         all.fold(0, usize::saturating_add)
     }
 
-    /// The grammar kind of the item syntax element of the declaration bound at `range`; absent when
-    /// the syntax provider names none.
-    fn item_kind(&self, range: rift_core::SourceRange, qualified_name: &str) -> Option<String> {
-        if rift_syntax::RustSourceModule::parse(qualified_name).is_some()
-            && self.file.syntax().shipped_language() == Some(ShippedLanguage::Rust)
-        {
-            return Some(RustGrammarSyntaxKind::SourceFile.as_str().to_owned());
-        }
-        let key = (range.start(), range.end());
-        self.item_kinds.get(&key).map(|kind| (*kind).to_owned())
+    /// Physical declarations in the order used by package syntax holders.
+    pub fn declaration_symbols(&self) -> impl Iterator<Item = &rift_syntax::SyntaxSymbol> {
+        self.placed_syntax().symbols().iter().chain(
+            self.rust_module_source
+                .iter()
+                .flat_map(|facts| facts.symbols()),
+        )
     }
 
     /// The unit, origin, and identity path the file's declarations carry.
@@ -272,6 +269,23 @@ impl PackageAnalysis {
         &self.files
     }
 
+    /// Returns each file and its syntax places in element order. Declaration
+    /// holders index [`AnalyzedFile::declaration_symbols`]. Unpublished items
+    /// remain part of the enclosing declaration or unit.
+    pub fn declaration_places(
+        &self,
+    ) -> impl Iterator<Item = (&AnalyzedFile, Vec<rift_syntax::SyntaxPlace>)> {
+        self.files.iter().map(|file| {
+            let places = file
+                .file
+                .syntax()
+                .placed_element_places(file.declaration_symbols(), |index, _| {
+                    file.published[index]
+                });
+            (file, places)
+        })
+    }
+
     /// Takes the run apart for a consumer that keeps every part.
     #[must_use]
     pub fn into_parts(
@@ -310,19 +324,6 @@ fn analyzed_file(
         input.language(),
         input.limits().syntax(),
     );
-    let candidate = supplied(&source).filter(|facts| source.accepts(facts));
-    let accepted = candidate.is_some();
-    let syntax = match candidate {
-        Some(syntax) => syntax,
-        None => source.parse()?,
-    };
-    work.provider_calls = work
-        .provider_calls
-        .checked_add(source.provider_calls())
-        .expect("package syntax provider call count must fit u64");
-    if accepted && source.provider_calls() == 0 && context.for_path(file.path()).is_none() {
-        work.reused_files += 1;
-    }
     let facts = if context.for_path(file.path()).is_some() {
         let document = source.parse_document()?;
         let (document, found, calls) = context.apply_for_publication(
@@ -334,12 +335,25 @@ fn analyzed_file(
             input.limits().syntax(),
             document,
         )?;
-        work.provider_calls += 1 + calls;
+        work.provider_calls += calls;
         warnings.extend(found);
-        document.shared_facts()
+        document.into_package_facts()
     } else {
+        let syntax = match supplied(&source).filter(|facts| source.accepts(facts)) {
+            Some(syntax) => {
+                if source.provider_calls() == 0 {
+                    work.reused_files += 1;
+                }
+                syntax
+            }
+            None => source.parse()?,
+        };
         std::sync::Arc::clone(syntax.facts())
     };
+    work.provider_calls = work
+        .provider_calls
+        .checked_add(source.provider_calls())
+        .expect("package syntax provider call count must fit u64");
     let parsed = IndexedFile::new_with_shared_syntax(
         file.path().clone(),
         file.text().to_owned().into(),
@@ -355,7 +369,6 @@ fn analyzed_file(
         parsed.source(),
         parsed.syntax(),
     );
-    let item_kinds = item_kinds(parsed.syntax().symbols());
     Ok(AnalyzedFile {
         file: parsed,
         placed_syntax: None,
@@ -365,22 +378,9 @@ fn analyzed_file(
         public_names,
         withdrawn_ambient_roots: BTreeSet::new(),
         reached: true,
-        item_kinds,
+        published: Vec::new(),
         role: ModuleRole::Unpaired,
     })
-}
-
-/// The grammar kind of each declaration's item syntax element, keyed by the item range a declaration
-/// binding spans. One pass over the file's declarations, so a binding's lookup is
-/// logarithmic.
-fn item_kinds(symbols: &[rift_syntax::SyntaxSymbol]) -> BTreeMap<(u64, u64), &'static str> {
-    symbols
-        .iter()
-        .filter_map(|symbol| {
-            let kind = symbol.syntax_element_kind?;
-            Some(((symbol.item_range.start, symbol.item_range.end), kind))
-        })
-        .collect()
 }
 
 /// The exported targets outside this package, keyed by their provider symbol identity.
@@ -503,7 +503,7 @@ impl PackageAnalyzer {
         let mut semantics = assemble_package_graph(&input, &analyzed, &namespace, revision)?;
         let (mut publication, notebook_cells) = publish(
             &input,
-            &analyzed,
+            &mut analyzed,
             &mut semantics,
             namespace.unresolved_exports,
         )?;
@@ -673,7 +673,8 @@ fn place_namespace(
 ) -> Result<module::PreparedModule, RiftError> {
     let package = input.namespace();
     let selected = selected_files(analyzed);
-    let mut namespace = module::prepare(input, &selected);
+    let mut namespace =
+        crate::ResolutionBudget::current().checked(|| module::prepare(input, &selected))?;
     let placements = analyzed
         .iter()
         .map(|held| &held.placement)
@@ -721,7 +722,6 @@ fn place_namespace(
             place_rust_module_source(held, module);
         }
         if let Some(methods) = namespace.rust_macro_items.remove(path.as_str()) {
-            held.item_kinds.extend(item_kinds(&methods));
             let facts = held
                 .placed_syntax
                 .take()
@@ -899,7 +899,7 @@ fn place_rust_module_source(held: &mut AnalyzedFile, module: &SymbolAddress) {
 /// order the files arrived in.
 fn publish(
     input: &ExactPackageInput<'_>,
-    analyzed: &[AnalyzedFile],
+    analyzed: &mut [AnalyzedFile],
     semantics: &mut WorkspaceSemantics,
     unresolved_exports: bool,
 ) -> Result<
@@ -916,7 +916,17 @@ fn publish(
         retained_source: limits.retained_source(),
         ..Records::default()
     };
-    for held in analyzed {
+    for held in analyzed.iter_mut() {
+        let language = held.placed_syntax().language().identity_segment();
+        for placement in std::iter::once(&held.placement).chain(&held.shared_rust_placements) {
+            for (index, symbol) in held.declaration_symbols().enumerate() {
+                let address = symbol.provider_address(&language, placement.identity_path());
+                records.items.insert(
+                    rift_core::ProviderSymbolId::for_symbol(&address)?,
+                    (index, symbol.syntax_element_kind),
+                );
+            }
+        }
         records.file(package, held)?;
     }
     records.graph(package, &origin, semantics, analyzed)?;
@@ -944,6 +954,15 @@ fn publish(
         unresolved_exports,
         retained_syntax_complete,
     );
+    for held in analyzed.iter_mut() {
+        let mut published = vec![false; held.declaration_symbols().count()];
+        if let Some(indices) = records.holders.remove(held.file.path().as_str()) {
+            for index in indices {
+                published[index] = true;
+            }
+        }
+        held.published = published;
+    }
     let release_targets = records
         .objects
         .iter()
@@ -1589,6 +1608,8 @@ fn documentation_warning_kind(error: &RiftError) -> DocumentationWarningKind {
 /// The records one publication is assembled from, and what the assembly could not do.
 #[derive(Default)]
 struct Records {
+    items: BTreeMap<rift_core::ProviderSymbolId, (usize, Option<&'static str>)>,
+    holders: BTreeMap<String, Vec<usize>>,
     units: Vec<PackageSourceUnit>,
     objects: Vec<Symbol>,
     declarations: Vec<PackageSymbol>,
@@ -2481,6 +2502,14 @@ impl Records {
         let implementation = facts.kind().0 == "impl_item"
             && object.kind.0 != "impl_item"
             && facts.language().name == "rust";
+        let key = contribution.key().reference().symbol();
+        let syntax_element_kind = self.items.get(key).copied().and_then(|(index, kind)| {
+            self.holders
+                .entry(held.file.path().as_str().to_owned())
+                .or_default()
+                .push(index);
+            kind.map(str::to_owned)
+        });
         let record = PackageSymbol {
             symbol: id.clone(),
             origin: rift_provider::AssembledSymbol::wire_origin(contribution.origin()),
@@ -2489,7 +2518,7 @@ impl Records {
                 start: binding.range().start(),
                 end: binding.range().end(),
             },
-            syntax_element_kind: held.item_kind(binding.range(), facts.qualified_name()),
+            syntax_element_kind,
             line: line_of(starts, binding.range().start()),
             signature_indices: fact_indices(owner, &object.signatures, facts.signatures_slice())?,
             type_indices: fact_indices(owner, &object.types, facts.type_bindings())?,
