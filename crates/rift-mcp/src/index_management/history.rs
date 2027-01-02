@@ -29,7 +29,7 @@ pub(super) fn sync(
             Some(revisions) => analysis.with_selection_bound(revisions),
             None => analysis,
         },
-        Err(error) if error.slug() == errors::history::unversioned::SLUG => return Ok(0),
+        Err(error) if rift_history::is_live_only(&error) => return Ok(0),
         Err(error) => return Err(error),
     };
     let revision = scoped_revision(root, configuration)?;
@@ -97,6 +97,14 @@ struct PruneInputs {
 }
 
 impl PruneInputs {
+    fn capture(common: &Path) -> Self {
+        Self {
+            common: common.to_owned(),
+            registrations: Self::registrations(common),
+            settings: BTreeMap::new(),
+        }
+    }
+
     fn registrations(common: &Path) -> Option<rift_protocol::file_identity::FileStat> {
         std::fs::metadata(common.join("worktrees"))
             .ok()
@@ -163,16 +171,12 @@ impl PruneRun {
         let repository = match Repository::open(root) {
             Ok(repository) => repository,
             // A project outside Git holds no indexed revision.
-            Err(error) if error.slug() == errors::history::unversioned::SLUG => {
+            Err(error) if rift_history::is_live_only(&error) => {
                 return Ok(super::Pruned::default());
             }
             Err(error) => return Err(error),
         };
-        let mut inputs = PruneInputs {
-            common: repository.common_directory().to_owned(),
-            registrations: PruneInputs::registrations(repository.common_directory()),
-            settings: BTreeMap::new(),
-        };
+        let mut inputs = PruneInputs::capture(repository.common_directory());
         let (roots, offline) = repository.registered_worktree_roots()?;
         for path in offline {
             self.skipped
@@ -211,16 +215,15 @@ impl PruneRun {
         }
         // A locked checkout must still name a readable commit even when its folder is offline.
         let inputs = std::sync::Arc::new(inputs);
-        if !self.skipped.is_empty() {
-            repository.checkouts()?;
-        }
+        let readable = repository.require_history().is_ok();
+        let mut history_kept = false;
         let path = rift_index::WorkspaceContentCache::index_path_in(&repository);
         let before = state::index_file_bytes(&path)?;
         // A window length is not part of the scope key. An unreadable checkout
         // could share any of these stores, so none of them can be shortened safely.
         let mut revisions = 0_usize;
-        if self.skipped.is_empty() {
-            let mut visited = false;
+        let mut visited = false;
+        if self.skipped.is_empty() || !readable {
             for (revision, configuration) in stores {
                 let location = StoreLocation::repository(repository.common_directory(), &revision);
                 state::ensure_directory(location.folder())?;
@@ -228,6 +231,10 @@ impl PruneRun {
                     continue;
                 }
                 visited = true;
+                if !readable {
+                    history_kept = true;
+                    break;
+                }
                 let scope = PruneScope {
                     inputs: std::sync::Arc::clone(&inputs),
                     root: repository.root().to_owned(),
@@ -235,9 +242,9 @@ impl PruneRun {
                 };
                 revisions = revisions.saturating_add(trim(location, scope)?);
             }
-            if !visited {
-                repository.checkouts()?;
-            }
+        }
+        if !visited && readable {
+            repository.checkouts()?;
         }
         if stop.is_cancelled() {
             return Err(super::prune_stopped());
@@ -257,6 +264,7 @@ impl PruneRun {
         }
         Ok(super::Pruned {
             revisions,
+            history_kept,
             bytes_before: before,
             bytes_after: state::index_file_bytes(&path)?,
             free_bytes: rift_tracing::PageCounts::read(&path)

@@ -14,13 +14,38 @@ use rift_protocol::read::{ReadWarning, ResultOrder, SearchHit, SourceAddress};
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// As [`super::local_change`], for a caller that waits for the whole answer.
-fn local_change(
+fn whole_change(
     root: &Path,
     params: &ChangeSelection,
     current: &ReadService,
     limits: WorkspaceIndexLimits,
 ) -> Result<ChangeResult, RiftError> {
     super::local_change(root, params, current.into(), limits, &|| false)
+}
+
+/// As [`whole_change`], for a caller that asks for no entries of whole files.
+fn local_change(
+    root: &Path,
+    params: &ChangeSelection,
+    current: &ReadService,
+    limits: WorkspaceIndexLimits,
+) -> Result<ChangeResult, RiftError> {
+    whole_change(root, params, current, limits).map(without_files)
+}
+
+/// `answer` without the entries of whole files: neither the page nor the total holds those of
+/// the page.
+fn without_files(mut answer: ChangeResult) -> ChangeResult {
+    let listed = answer.changes.len();
+    answer.changes.retain(|change| !is_of_a_file(change));
+    answer.pagination.total -= (listed - answer.changes.len()) as u64;
+    answer
+}
+
+/// Whether `change` is about a whole file: its sources name no range.
+fn is_of_a_file(change: &ContributionChange) -> bool {
+    let side = change.after.as_ref().or(change.before.as_ref());
+    side.is_some_and(|side| side.source.range().is_none())
 }
 
 /// As [`super::search_change`], for a caller that waits for the whole answer.
@@ -2264,7 +2289,7 @@ fn uncovered_removal_emits_an_operator_warning() -> TestResult {
     fs::write(root.path().join(".gitignore"), "lib.rs\n")?;
     fs::remove_file(root.path().join("lib.rs"))?;
     let current = published(root.path())?;
-    let answer = local_change(
+    let answer = whole_change(
         root.path(),
         &ChangeSelection {
             from: LocalState {
@@ -2278,7 +2303,11 @@ fn uncovered_removal_emits_an_operator_warning() -> TestResult {
         current.workspace_limits(),
     )?;
     assert_operator_warning(&mut drain, "change.compare");
-    assert!(answer.changes.is_empty());
+    let [ignore_file] = answer.changes.as_slice() else {
+        return Err(format!("the entry of `.gitignore` alone: {answer:?}").into());
+    };
+    let written = changed_path(&serde_json::to_value(&ignore_file.after)?);
+    assert_eq!(written.as_deref(), Some(".gitignore"));
     Ok(())
 }
 
@@ -2413,7 +2442,7 @@ fn shared_comparison_accepts_git_clean_lf_worktree_with_autocrlf() -> TestResult
         json!({"from":{"cached":true},"to":{}}),
     ] {
         let selection = serde_json::from_value(selection)?;
-        let answer = local_change(
+        let answer = whole_change(
             root.path(),
             &selection,
             &current,
@@ -3166,6 +3195,8 @@ fn uncertain_changes_do_not_consume_a_result_page() -> TestResult {
         fixture.directory.path(),
         &ChangeSelection {
             max_results: Some(1),
+            // The first page holds the entry of `a.rs` itself.
+            page: 2,
             from: LocalState {
                 revision: Some("baseline".into()),
                 ..Default::default()
@@ -3174,7 +3205,6 @@ fn uncertain_changes_do_not_consume_a_result_page() -> TestResult {
                 revision: Some("HEAD".into()),
                 ..Default::default()
             },
-            ..Default::default()
         },
         &current,
         limits,
@@ -3185,8 +3215,8 @@ fn uncertain_changes_do_not_consume_a_result_page() -> TestResult {
         changed_path(&serde_json::to_value(&answer.changes[0].after)?),
         Some("z.rs".to_owned())
     );
-    assert_eq!(answer.pagination.total, 2);
-    assert_eq!(answer.pagination.pages, 2);
+    assert_eq!(answer.pagination.total, 3);
+    assert_eq!(answer.pagination.pages, 3);
     assert_operator_warning(&mut drain, "change.compare");
     Ok(())
 }
@@ -4207,7 +4237,9 @@ fn another_worktree_answers_from_its_published_state() -> TestResult {
         let own = &others[0].reads;
         let worktree = own.index().root().to_str().ok_or("checkout")?;
         let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
-        let expected = local_change(own.index().root(), &selection, own, limits)?;
+        let root = own.index().root();
+        let expected =
+            super::local_change(root, &selection, own.as_ref().into(), limits, &|| false)?;
 
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
             .capture("rift_index=info")
@@ -4686,7 +4718,8 @@ fn a_comparison_ends_while_it_compares_re_exports() -> TestResult {
     let rows = (&params, SearchRows::Page);
     super::search_change(root, rows, &selection, reads, limits, &count)?;
     let (searched, listed) = (looks.load(Ordering::SeqCst), counted[1]);
-    assert!(searched >= listed + NAMES, "{searched} {listed}");
+    // A list looks once more at each compared file, which is one here.
+    assert!(searched + 1 >= listed + NAMES, "{searched} {listed}");
     Ok(())
 }
 
@@ -4782,9 +4815,14 @@ fn a_declaration_moved_to_or_from_a_module_file_is_one_change() -> TestResult {
 
 /// The changes from `HEAD` to the saved files of `service`.
 fn uncommitted_changes(service: &ReadService) -> TestResult<ChangeResult> {
+    all_uncommitted(service).map(without_files)
+}
+
+/// As [`uncommitted_changes`], with the entries of whole files.
+fn all_uncommitted(service: &ReadService) -> TestResult<ChangeResult> {
     let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
     let (root, limits) = (service.index().root(), service.workspace_limits());
-    Ok(local_change(root, &selection, service, limits)?)
+    Ok(whole_change(root, &selection, service, limits)?)
 }
 
 /// A commit holds files that the rules of the checkout ignore. They are not compared, so the
@@ -4798,7 +4836,7 @@ fn an_ignored_file_is_not_compared_and_logged_once_edited() -> TestResult {
     let ignored: &[(&str, &str)] = &[(".gitignore", "made/\n")];
     let checkouts = LinkedWorktree::of(&[("first", files.as_slice()), ("ignored", ignored)])?;
     let clean = checkouts.whole_main()?;
-    assert!(uncommitted_changes(&clean)?.changes.is_empty());
+    assert!(all_uncommitted(&clean)?.changes.is_empty());
     assert_eq!(clean.commits_in_memory(), 0);
     assert_eq!(compare_warnings(&mut drain), Vec::<String>::new());
 
@@ -4807,7 +4845,7 @@ fn an_ignored_file_is_not_compared_and_logged_once_edited() -> TestResult {
         ("pkg/lamp.py", None),
     ])?;
     let edited = checkouts.edited_main(&clean)?;
-    let changes = uncommitted_changes(&edited)?.changes;
+    let changes = all_uncommitted(&edited)?.changes;
     assert!(!changes.is_empty());
     for change in &changes {
         assert_eq!(change.kind, ChangeKind::Removed);
@@ -4854,7 +4892,7 @@ fn an_unedited_lockfile_is_not_compared() -> TestResult {
     files.push(("Cargo.lock", "version = 4\n"));
     let checkouts = LinkedWorktree::of(&[("first", files.as_slice())])?;
     let clean = checkouts.whole_main()?;
-    assert!(uncommitted_changes(&clean)?.changes.is_empty());
+    assert!(all_uncommitted(&clean)?.changes.is_empty());
     assert_eq!(clean.commits_in_memory(), 0);
 
     checkouts.edit_main(&[("Cargo.lock", Some("version = 4\n# edited\n"))])?;
@@ -5019,7 +5057,7 @@ fn a_commit_is_prepared_after_the_first_comparison() -> TestResult {
     rebased.prepare_commit(&|| false)?;
     assert!(!rebased.owes_commit(&third));
     assert_eq!(rebased.commits_in_memory(), 1, "the former commit left");
-    assert!(uncommitted_changes(&rebased)?.changes.is_empty());
+    assert!(all_uncommitted(&rebased)?.changes.is_empty());
     Ok(())
 }
 
@@ -5172,7 +5210,7 @@ fn a_checkout_with_converted_line_endings_is_compared_from_memory() -> TestResul
     }
     let clean = published(root.path())?;
     let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
-    let answer = local_change(root.path(), &selection, &clean, clean.workspace_limits())?;
+    let answer = whole_change(root.path(), &selection, &clean, clean.workspace_limits())?;
     assert!(answer.changes.is_empty(), "{answer:?}");
     assert_eq!(clean.commits_in_memory(), 0, "no file is compared");
 
@@ -5393,7 +5431,7 @@ fn submodule_rows_apply_outer_rules_without_a_saved_side() -> TestResult {
         let selection = serde_json::from_value(json!({
             "from": {"revision": "baseline"}, "to": {"revision": "HEAD"},
         }))?;
-        let answer = local_change(root, &selection, &current, fixture.limits)?;
+        let answer = whole_change(root, &selection, &current, fixture.limits)?;
         assert_eq!(answer.pagination.total, expected, "{configuration}");
         assert_eq!(answer.changes.len() as u64, expected);
     }
@@ -5452,7 +5490,7 @@ fn submodule_rows_apply_named_worktree_and_profile_rules_without_publication() -
             profile: profile.then(|| "docs".into()),
             ..Default::default()
         };
-        let answer = local_change(
+        let answer = whole_change(
             root,
             &ChangeSelection {
                 from: side("baseline"),
@@ -5462,7 +5500,9 @@ fn submodule_rows_apply_named_worktree_and_profile_rules_without_publication() -
             &current,
             fixture.limits,
         )?;
-        assert_eq!(answer.pagination.total, 0, "profile: {profile}");
+        let wire = serde_json::to_string(&answer)?;
+        assert!(!wire.contains("vendor"), "profile: {profile}: {wire}");
+        assert_eq!(without_files(answer).pagination.total, 0, "{wire}");
     }
     Ok(())
 }
@@ -5541,8 +5581,10 @@ fn assert_unnamed(
         for to in [json!({"revision": "HEAD"}), json!({})] {
             let selection =
                 serde_json::from_value(json!({"from": {"revision": "baseline"}, "to": to}))?;
-            let answer = local_change(root, &selection, &current, limits)?;
-            assert_eq!(answer.pagination.total, 0, "{is_checked_out}: {answer:?}");
+            let answer = whole_change(root, &selection, &current, limits)?;
+            let wire = serde_json::to_string(&answer)?;
+            assert!(!wire.contains("vendor"), "{is_checked_out}: {wire}");
+            assert_eq!(without_files(answer).pagination.total, 0, "{wire}");
         }
     }
     Ok(())
@@ -5625,7 +5667,7 @@ fn a_submodule_with_a_conflict_stays_one() -> TestResult {
     merge_conflict(root, "other");
     let current = published(root)?;
     let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
-    let answer = local_change(root, &selection, &current, fixture.limits)?;
+    let answer = whole_change(root, &selection, &current, fixture.limits)?;
     assert_eq!(answer.pagination.total, 0, "{answer:?}");
     Ok(())
 }
@@ -5673,7 +5715,7 @@ fn saved_submodule_head_is_read_on_the_request() -> TestResult {
         Some(head.as_str())
     );
     commit_all(root, "record new child head");
-    let answer = local_change(root, &selection, &current, fixture.limits)?;
+    let answer = whole_change(root, &selection, &current, fixture.limits)?;
     assert_eq!(answer.pagination.total, 0);
     Ok(())
 }
@@ -5686,7 +5728,9 @@ fn saved_submodule_edit_has_one_typed_row() -> TestResult {
     let root = fixture.directory.path();
     let current = published(root)?;
     let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
-    let answer = local_change(root, &selection, &current, fixture.limits)?;
+    let answer = super::local_change(root, &selection, (&current).into(), fixture.limits, &|| {
+        false
+    })?;
     assert_eq!(answer.pagination.total, 1);
     let row = &answer.changes[0];
     let child = row.submodule.as_ref().ok_or("edited child row")?;
@@ -5716,7 +5760,7 @@ fn saved_submodule_edits_obey_outer_and_child_ignore_rules() -> TestResult {
         fs::write(child.join("inner.py"), "def hiddenedit(): return 2\n")?;
         let current = published(root)?;
         let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
-        let answer = local_change(root, &selection, &current, fixture.limits)?;
+        let answer = whole_change(root, &selection, &current, fixture.limits)?;
         assert_eq!(answer.pagination.total, 0, "child rules: {child_rules}");
     }
     Ok(())
@@ -5740,7 +5784,7 @@ fn a_submodule_that_is_not_checked_out_holds_the_recorded_commit() -> TestResult
     );
     let current = published(&linked)?;
     let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
-    let answer = local_change(&linked, &selection, &current, fixture.limits)?;
+    let answer = whole_change(&linked, &selection, &current, fixture.limits)?;
     assert_eq!(answer.pagination.total, 0);
     let selection = serde_json::from_value(json!({"from": {"revision": "baseline"}}))?;
     let answer = local_change(&linked, &selection, &current, fixture.limits)?;
@@ -5766,7 +5810,7 @@ fn saved_submodule_uses_child_attributes_before_reporting_an_edit() -> TestResul
     fs::write(child.join("inner.py"), "def innerone(): return 1\r\n")?;
     let current = published(root)?;
     let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
-    let answer = local_change(root, &selection, &current, fixture.limits)?;
+    let answer = whole_change(root, &selection, &current, fixture.limits)?;
     assert_eq!(answer.pagination.total, 0);
     Ok(())
 }
@@ -5824,7 +5868,7 @@ fn an_edited_submodule_is_no_change_between_the_same_live_files() -> TestResult 
     fs::write(child.join("inner.py"), "def innertwo(): return 1\n")?;
     let current = published(root)?;
     let selection = serde_json::from_value(json!({"from": {}, "to": {}}))?;
-    let answer = local_change(root, &selection, &current, fixture.limits)?;
+    let answer = whole_change(root, &selection, &current, fixture.limits)?;
     assert_eq!(answer.pagination.total, 0, "{answer:?}");
     Ok(())
 }
@@ -5867,7 +5911,7 @@ fn compared_beside_closed_child(
     fs::set_permissions(&folder, fs::Permissions::from_mode(mode))?;
     let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
     let answer =
-        published(root).and_then(|current| local_change(root, &selection, &current, outer.limits));
+        published(root).and_then(|current| whole_change(root, &selection, &current, outer.limits));
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
     Ok(answer?)
 }
@@ -5918,7 +5962,7 @@ fn a_broken_submodule_is_logged_once_and_only_when_the_rules_show_it() -> TestRe
         let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         for _ in 0..2 {
-            let answer = local_change(root, &selection, &current, fixture.limits)?;
+            let answer = whole_change(root, &selection, &current, fixture.limits)?;
             assert_eq!(answer.pagination.total, 0, "{answer:?}");
         }
         let records = drain.queued_records();
@@ -5948,7 +5992,7 @@ fn compared_with_closed(
     fs::set_permissions(root.join(closed), fs::Permissions::from_mode(0o000))?;
     let current = published(root)?;
     let selection = serde_json::from_value(json!({"from": from}))?;
-    Ok(local_change(root, &selection, &current, fixture.limits)?)
+    Ok(whole_change(root, &selection, &current, fixture.limits)?)
 }
 
 #[cfg(unix)]
@@ -6031,7 +6075,8 @@ fn a_new_file_that_cannot_be_read_is_added_and_an_ignored_one_is_not_named() -> 
         edit_other(root)?;
         Ok(fs::write(root.join(".gitignore"), "other.py\n")?)
     })?;
-    assert_eq!(answer.pagination.total, 0, "{answer:?}");
+    assert_eq!(answer.pagination.total, 1, "`.gitignore`: {answer:?}");
+    assert!(!serde_json::to_string(&answer)?.contains("other.py"));
     Ok(())
 }
 
@@ -6107,7 +6152,7 @@ fn a_closed_file_of_a_linked_worktree_is_compared_by_what_is_known() -> TestResu
     let to = json!({"worktree": linked.to_str().ok_or("checkout")?});
     let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": to}))?;
     let limits = main.workspace_limits();
-    let unchanged = local_change(main.index().root(), &selection, &main, limits)?;
+    let unchanged = whole_change(main.index().root(), &selection, &main, limits)?;
     assert_eq!(unchanged.pagination.total, 0, "{unchanged:?}");
 
     let folder = main.index().root().join("pkg");
@@ -6166,7 +6211,7 @@ fn compared_with_closed_folder(
         fs::set_permissions(&folder, fs::Permissions::from_mode(mode))?;
         let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": to}))?;
         let answer = published(root)
-            .and_then(|current| local_change(root, &selection, &current, fixture.limits));
+            .and_then(|current| whole_change(root, &selection, &current, fixture.limits));
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
         Ok(answer?)
     };
@@ -6292,5 +6337,309 @@ fn a_closed_folder_without_a_compared_file_the_rules_show_is_not_named() -> Test
         let rows = unreadable_rows(&answer);
         assert_eq!(rows, [("folder", "pkg")], "{answer:?}");
     }
+    Ok(())
+}
+
+/// The kind and the path of each entry for a whole file, from `from` to the state `to`. The
+/// total counts them beside the others.
+fn file_changes(
+    current: &ReadService,
+    from: &str,
+    to: &Value,
+) -> TestResult<Vec<(ChangeKind, String)>> {
+    let selection = serde_json::from_value(json!({"from": {"revision": from}, "to": to}))?;
+    let (root, limits) = (current.index().root(), current.workspace_limits());
+    let answer = super::local_change(root, &selection, current.into(), limits, &|| false)?;
+    assert_eq!(answer.pagination.total, answer.changes.len() as u64);
+    let files = answer.changes.iter().filter(|change| is_of_a_file(change));
+    files
+        .map(|change| {
+            let side = change.after.as_ref().or(change.before.as_ref());
+            let path = changed_path(&serde_json::to_value(side)?).ok_or("a path")?;
+            Ok((change.kind, path))
+        })
+        .collect()
+}
+
+/// The entries for whole files from `baseline` to the saved files of `root`, which are the same
+/// once these are committed.
+fn files_since_baseline(root: &Path) -> TestResult<Vec<(ChangeKind, String)>> {
+    let saved = file_changes(&published(root)?, "baseline", &json!({}))?;
+    commit_all(root, "head");
+    let committed = file_changes(&published(root)?, "baseline", &json!({"revision": "HEAD"}))?;
+    assert_eq!(saved, committed, "saved and committed");
+    Ok(saved)
+}
+
+/// Files of which no symbol changes: a path, its text and the edited one.
+const EDITED_OUTSIDE_SYMBOLS: &[(&str, &str, &str)] = &[
+    ("Dockerfile", "FROM alpine:3.19\n", "FROM alpine:3.20\n"),
+    ("beacon.toml", "lit = 1\n", "lit = 1\ndark = \n"),
+    (
+        "build.gradle.kts",
+        "plugins {\n    kotlin(\"jvm\") version \"2.0.0\"\n}\n",
+        "plugins {\n    kotlin(\"jvm\") version \"2.0.1\"\n}\n",
+    ),
+    (
+        "go.mod",
+        "module beacon\n\ngo 1.22\n",
+        "module beacon\n\ngo 1.23\n",
+    ),
+    // Keep a change outside the declaration even if the damaged function
+    // header is recovered as a symbol in its own right.
+    (
+        "lamp.kt",
+        "fun lit() = 1\n",
+        "fun lit() = 1\n// draft\nfun g(\n",
+    ),
+    (
+        "main.go",
+        "package main\n\nfunc main() {\n\tprintln(1)\n}\n",
+        "package main\n\nfunc main() {\n\tprintln(2)\n}\n",
+    ),
+    ("note.txt", "one\n", "two\n"),
+    ("stmt.ts", "console.log(1);\n", "console.log(2);\n"),
+];
+
+#[test]
+fn an_edited_file_without_a_changed_symbol_has_an_entry() -> TestResult {
+    let before = EDITED_OUTSIDE_SYMBOLS
+        .iter()
+        .map(|(path, before, _)| (*path, *before))
+        .collect::<Vec<_>>();
+    let fixture = Fixture::baseline(&before)?;
+    let root = fixture.directory.path();
+    let mut expected = Vec::new();
+    for (path, _, after) in EDITED_OUTSIDE_SYMBOLS {
+        fs::write(root.join(path), after)?;
+        expected.push((ChangeKind::Modified, (*path).to_owned()));
+        let listed = file_changes(&published(root)?, "baseline", &json!({}))?;
+        assert_eq!(listed, expected, "{path}");
+    }
+    assert_eq!(files_since_baseline(root)?, expected);
+    Ok(())
+}
+
+/// The bytes of a file without text are compared too, and one written again with the same bytes
+/// has no entry.
+#[test]
+fn an_added_a_removed_and_a_binary_file_have_an_entry() -> TestResult {
+    let fixture = Fixture::baseline(&[
+        ("gone.txt", "gone\n"),
+        ("image.bin", "\0one"),
+        ("kept.log", "kept\n"),
+        ("same.bin", "\0same"),
+        ("same.txt", "same\n"),
+    ])?;
+    let root = fixture.directory.path();
+    fs::remove_file(root.join("gone.txt"))?;
+    // The rules hide one file that Git tracks and one that it does not.
+    let edited = [
+        (".gitignore", "*.log\n"),
+        ("fresh.txt", "fresh\n"),
+        ("hidden.log", "hidden\n"),
+        ("image.bin", "\0two"),
+        ("same.bin", "\0same"),
+        ("same.txt", "same\n"),
+    ];
+    write_all(root, &edited)?;
+    let expected = [
+        (ChangeKind::Added, ".gitignore".to_owned()),
+        (ChangeKind::Added, "fresh.txt".to_owned()),
+        (ChangeKind::Removed, "gone.txt".to_owned()),
+        (ChangeKind::Modified, "image.bin".to_owned()),
+    ];
+    assert_eq!(files_since_baseline(root)?, expected);
+    Ok(())
+}
+
+/// An edited symbol shows its own text. What differs outside the listed symbols is shown by the
+/// entry of the file, which stands before theirs.
+#[test]
+fn an_edit_beside_the_listed_symbols_has_an_entry_for_the_file() -> TestResult {
+    const BEFORE: &str =
+        "import { a } from './a';\n\nexport function one(): number {\n  return a;\n}\n";
+    let edited = BEFORE.replace("return a;", "return a + 1;");
+    let grown = format!("{edited}\n\nexport function two(): number {{\n  return 2;\n}}\n");
+    let imported = edited.replace("{ a }", "{ a, b }");
+    for (after, files, symbols) in [(&edited, 0, 1), (&grown, 0, 2), (&imported, 1, 1)] {
+        let fixture = Fixture::baseline(&[
+            ("a.ts", "export const a = 1;\nexport const b = 2;\n"),
+            ("app.ts", BEFORE),
+        ])?;
+        let root = fixture.directory.path();
+        fs::write(root.join("app.ts"), after)?;
+        let answer = {
+            let current = published(root)?;
+            let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+            let limits = fixture.limits;
+            super::local_change(root, &selection, (&current).into(), limits, &|| false)?
+        };
+        let is_of_a_file = answer.changes.iter().map(is_of_a_file).collect::<Vec<_>>();
+        let expected = [vec![true; files], vec![false; symbols]].concat();
+        assert_eq!(is_of_a_file, expected, "{after}: {answer:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn punctuation_inside_an_unlisted_statement_is_a_file_change() -> TestResult {
+    let source = |value, text| {
+        format!("export function one() {{ return {value}; }}\nconsole.log(\"{text}\");\n")
+    };
+    let fixture = Fixture::baseline(&[("app.ts", &source(1, "a,b"))])?;
+    let root = fixture.directory.path();
+    fs::write(root.join("app.ts"), source(2, "ab"))?;
+    let current = published(root)?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+    let limits = fixture.limits;
+    let answer = super::local_change(root, &selection, (&current).into(), limits, &|| false)?;
+    assert_eq!(answer.changes.len(), 2, "{answer:?}");
+    assert!(is_of_a_file(&answer.changes[0]));
+    assert!(!is_of_a_file(&answer.changes[1]));
+    Ok(())
+}
+
+/// Line endings that Git converts are no change of a file without symbols.
+#[test]
+fn a_text_file_is_compared_in_the_form_git_stores() -> TestResult {
+    let fixture = Fixture::baseline(&[("go.mod", "module beacon\n"), ("note.txt", "one\n")])?;
+    let root = fixture.directory.path();
+    git(root, &["config", "core.autocrlf", "true"]);
+    let converted = [("go.mod", "module beacon\r\n"), ("note.txt", "two\r\n")];
+    write_all(root, &converted)?;
+    let listed = file_changes(&published(root)?, "HEAD", &json!({}))?;
+    assert_eq!(listed, [(ChangeKind::Modified, "note.txt".to_owned())]);
+    Ok(())
+}
+
+/// No bytes are compared where Git runs a program of its own. The length that Git recorded tells
+/// of an edit, and the log names a file that has it still.
+#[test]
+fn a_filtered_file_with_another_length_has_an_entry() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let attributes = (".gitattributes", "*.dat filter=other\n");
+    let fixture = Fixture::baseline(&[
+        attributes,
+        ("long.dat", "one\n"),
+        ("same.dat", "one\n"),
+        ("other.dat", "one\n"),
+    ])?;
+    let root = fixture.directory.path();
+    write_all(
+        root,
+        &[
+            ("long.dat", "three\n"),
+            ("same.dat", "two\n"),
+            ("other.dat", "six\n"),
+        ],
+    )?;
+    let listed = file_changes(&published(root)?, "HEAD", &json!({}))?;
+    assert_eq!(listed, [(ChangeKind::Modified, "long.dat".to_owned())]);
+    let warnings = compare_warnings(&mut drain);
+    for name in ["same.dat", "other.dat"] {
+        assert!(
+            warnings.iter().any(|fields| fields.contains(name)),
+            "{warnings:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The index of a checkout names no file that neither a language nor the text selection takes.
+/// Such a file is there all the same, and an edited one has its entry.
+#[test]
+fn a_file_the_text_selection_leaves_out_is_not_removed() -> TestResult {
+    let fixture = Fixture::baseline(&[
+        ("gone.go", "package gone\n"),
+        ("kept.go", "package kept\n"),
+        ("main.go", "package main\n"),
+        ("rift.toml", "[search.text]\ninclude = ['docs/**']\n"),
+    ])?;
+    let root = fixture.directory.path();
+    fs::remove_file(root.join("gone.go"))?;
+    fs::write(root.join("main.go"), "package other\n")?;
+    let listed = file_changes(&configured(root, fixture.limits)?, "HEAD", &json!({}))?;
+    let expected = [
+        (ChangeKind::Removed, "gone.go".to_owned()),
+        (ChangeKind::Modified, "main.go".to_owned()),
+    ];
+    assert_eq!(listed, expected);
+    Ok(())
+}
+
+/// A binary file is read for the answer. One that is saved again meanwhile, a log for one, has
+/// its entry whatever its bytes are then, and the comparison ends with the first attempt.
+#[test]
+fn a_binary_file_saved_during_a_comparison_has_an_entry() -> TestResult {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    let fixture = Fixture::baseline(&[("image.bin", "\0one")])?;
+    let root = fixture.directory.path();
+    let image = root.join("image.bin");
+    fs::write(&image, "\0two")?;
+    let current = published(root)?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}}))?;
+    let saves = AtomicU64::new(0);
+    // Each save has the committed bytes and a time of its own.
+    let save_again = || {
+        let seconds = 1_000 + saves.fetch_add(1, Ordering::SeqCst);
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let file =
+            fs::write(&image, "\0one").and_then(|()| fs::File::options().write(true).open(&image));
+        file.and_then(|file| file.set_modified(modified)).is_err()
+    };
+    let reads = (&current).into();
+    let answer = super::local_change(root, &selection, reads, fixture.limits, &save_again)?;
+    assert_eq!(answer.changes.len(), 1, "{answer:?}");
+    assert_eq!(answer.changes[0].kind, ChangeKind::Modified);
+    assert!(is_of_a_file(&answer.changes[0]), "{answer:?}");
+    Ok(())
+}
+
+/// Where a file system keeps a name in decomposed Unicode, the file is found by that name alone.
+#[test]
+fn a_binary_file_with_a_decomposed_name_is_compared() -> TestResult {
+    let stored = "e\u{301}.bin";
+    let fixture = Fixture::baseline(&[(stored, "\0one")])?;
+    let root = fixture.directory.path();
+    let head = |current: &ReadService| file_changes(current, "HEAD", &json!({}));
+    assert!(head(&published(root)?)?.is_empty());
+    fs::write(root.join(stored), "\0three")?;
+    let edited = (ChangeKind::Modified, "\u{e9}.bin".to_owned());
+    let current = published(root)?;
+    assert_eq!(head(&current)?, [edited]);
+    let reverse = serde_json::from_value(json!({"from": {}, "to": {"revision": "HEAD"}}))?;
+    let answer = whole_change(root, &reverse, &current, fixture.limits)?;
+    assert_eq!(answer.changes.len(), 1, "{answer:?}");
+    assert_eq!(answer.changes[0].kind, ChangeKind::Modified);
+    assert!(is_of_a_file(&answer.changes[0]));
+    fs::write(root.join(".gitignore"), "*.bin\n")?;
+    commit_all(root, "ignore binary files");
+    fs::write(root.join(stored), "\0another edit")?;
+    assert!(head(&published(root)?)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn binary_files_of_two_checkouts_are_compared() -> TestResult {
+    let files = [("image.bin", "\0one"), ("same.bin", "\0one")];
+    let fixture = Fixture::baseline(&files)?;
+    let root = fixture.directory.path();
+    let parent = tempfile::tempdir()?;
+    let linked = parent.path().canonicalize()?.join("linked");
+    let name = linked.to_str().ok_or("checkout")?;
+    git(root, &["worktree", "add", "-q", "--detach", name, "HEAD"]);
+    write_all(root, &files)?;
+    write_all(&linked, &[("image.bin", "\0two"), ("same.bin", "\0one")])?;
+    let selection = serde_json::from_value(json!({"to": {"worktree": name}}))?;
+    let current = published(root)?;
+    let answer = super::local_change(root, &selection, (&current).into(), fixture.limits, &|| {
+        false
+    })?;
+    assert_eq!(answer.changes.len(), 1, "{answer:?}");
+    assert_eq!(answer.changes[0].kind, ChangeKind::Modified);
+    assert!(is_of_a_file(&answer.changes[0]), "{answer:?}");
     Ok(())
 }

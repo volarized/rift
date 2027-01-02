@@ -696,3 +696,52 @@ async fn a_storage_refusal_is_a_terminal_mcp_error() -> TestResult {
     assert_eq!(fixture.received.lock().expect("requests").len(), 1);
     Ok(())
 }
+
+/// Main's retained place is final; an active read in a linked worktree remains retryable.
+#[tokio::test]
+async fn a_single_workspace_limit_is_a_typed_request_refusal() -> TestResult {
+    for (token, final_refusal) in [("main_only", true), ("limit", false)] {
+        let served = fixture(
+            StatusCode::CONFLICT,
+            "",
+            &[
+                (crate::http::WORKSPACE_REFUSAL_HEADER, token),
+                (crate::http::WORKSPACE_LIMIT_HEADER, "1"),
+                (crate::http::WORKSPACE_HELD_HEADER, "1"),
+            ],
+        )
+        .await?;
+        let client = client();
+        let answer = client
+            .post_message(
+                Arc::clone(&served.uri),
+                request(),
+                None,
+                None,
+                HashMap::new(),
+            )
+            .await;
+        if final_refusal {
+            let StreamableHttpPostResponse::Json(JsonRpcMessage::Error(error), _) = answer? else {
+                return Err("workspace limit must answer a typed error".into());
+            };
+            let expected = workspace_limit_error(crate::http::WorkspaceRefusal::MainOnly);
+            assert_eq!(error.error.message, expected.to_string());
+            let data = error.error.data.ok_or("typed refusal")?;
+            assert_eq!(data["code"], "invalid_request");
+            assert_eq!(data["retry"], "never");
+            assert_eq!(
+                client.admission_refusal(),
+                Some(crate::http::WorkspaceRefusal::MainOnly)
+            );
+        } else {
+            assert!(matches!(
+                answer,
+                Err(StreamableHttpError::UnexpectedServerResponse(_))
+            ));
+            assert!(client.admission_refusal().is_none());
+        }
+        assert_eq!(served.received.lock().expect("requests").len(), 1);
+    }
+    Ok(())
+}

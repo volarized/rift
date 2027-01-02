@@ -595,6 +595,12 @@ const WORKSPACE_PREPARING: (StatusCode, &str) = (
 const WORKSPACE_LIMIT: (StatusCode, &str) =
     (StatusCode::CONFLICT, "repository workspace limit reached");
 
+/// The worktree supplying server settings retains the sole place.
+const WORKSPACE_MAIN_ONLY: (StatusCode, &str) = (
+    StatusCode::CONFLICT,
+    "settings worktree retains the only place",
+);
+
 /// The refusal of a background build that finds no held worktree older than its own.
 const WORKSPACE_NOT_OLDER: (StatusCode, &str) = (
     StatusCode::CONFLICT,
@@ -610,6 +616,25 @@ enum Admission {
     /// A background build of a worktree of `activity`: a worktree of older activity leaves;
     /// a place in transition is waited for until `deadline`.
     Background { activity: u64, deadline: Instant },
+}
+
+impl Admission {
+    fn check_main(self, places: usize, main: bool) -> Result<(), (StatusCode, &'static str)> {
+        if places == 1 && main {
+            return Err(match self {
+                Self::Background { .. } => WORKSPACE_NOT_OLDER,
+                Self::Read { .. } => WORKSPACE_MAIN_ONLY,
+            });
+        }
+        Ok(())
+    }
+
+    fn busy(self, workspace: &RepositoryWorkspace) -> bool {
+        match self {
+            Self::Read { .. } => workspace.activity.is_reading(),
+            Self::Background { .. } => workspace.activity.active_requests() > 0,
+        }
+    }
 }
 
 impl RepositoryWorkspaceRegistry {
@@ -631,6 +656,8 @@ impl RepositoryWorkspaceRegistry {
             crate::http::WorkspaceRefusal::Held.response()
         } else if refusal == WORKSPACE_OUTSIDE {
             crate::http::WorkspaceRefusal::Outside.response()
+        } else if refusal == WORKSPACE_MAIN_ONLY {
+            crate::http::WorkspaceRefusal::MainOnly.response()
         } else if refusal == WORKSPACE_LIMIT {
             crate::http::WorkspaceRefusal::Limit {
                 limit: self.settings.workspaces(),
@@ -1132,6 +1159,10 @@ impl RepositoryWorkspaceRegistry {
                     wait_for_workspace_transition(admission, &self.stop).await?;
                     continue;
                 }
+                admission.check_main(
+                    self.settings.workspaces(),
+                    workspaces.contains_key(&self.authority_root),
+                )?;
                 if workspaces.stored.contains_key(root)
                     || workspaces.indexed_count() < self.settings.workspaces()
                 {
@@ -1162,12 +1193,7 @@ impl RepositoryWorkspaceRegistry {
                         transitioning = true;
                         break;
                     }
-                    let busy = match admission {
-                        Admission::Read { .. } => workspace.activity.is_reading(),
-                        // A background build of another worktree is work in progress too.
-                        Admission::Background { .. } => workspace.activity.active_requests() > 0,
-                    };
-                    if !busy {
+                    if !admission.busy(workspace) {
                         held.push((
                             path.clone(),
                             Some(Arc::clone(cell)),
@@ -9250,6 +9276,124 @@ mod tests {
             cells.push(cell);
         }
         Ok(cells)
+    }
+
+    /// Main occupies the only place even with no read in progress (#2072).
+    #[tokio::test]
+    async fn one_workspace_names_the_place_retained_by_main()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let main = committed_workspace(directory.path())?;
+        let registry = unserved_registry_of(&main, 1)?;
+        let cells = built_cells(&registry, &[&main]).await?;
+        assert_eq!(
+            cells[0]
+                .get()
+                .ok_or("main is built")?
+                .activity
+                .active_requests(),
+            0,
+        );
+        let background = super::Admission::Background {
+            activity: u64::MAX,
+            deadline: super::Instant::now() + STEP_MAX,
+        };
+        let refusal = registry
+            .workspace_cell(&main.join("linked"), background)
+            .await
+            .map(drop)
+            .expect_err("a background build takes no place from main");
+        assert_eq!(refusal, super::WORKSPACE_NOT_OLDER);
+        let refusal = registry
+            .workspace_cell(&main.join("linked"), asked())
+            .await
+            .map(drop)
+            .expect_err("main retains the only place");
+        let answer = registry.refusal_response(refusal).await;
+        let refusal = crate::http::WorkspaceRefusal::named_by(answer.headers())
+            .ok_or("typed workspace refusal")?;
+        assert_eq!(refusal, crate::http::WorkspaceRefusal::MainOnly);
+        assert_eq!(
+            refusal.remedy(),
+            "the worktree supplying the server settings takes the only place allowed by server.workspaces = 1; set server.workspaces to at least 2 to read another worktree"
+        );
+        registry
+            .shutdown(tokio::time::Instant::now() + STEP_MAX)
+            .await?;
+        Ok(())
+    }
+
+    /// A linked worktree can take the free place before main, so main retries (#2072).
+    #[tokio::test]
+    async fn one_workspace_keeps_the_retry_when_a_linked_worktree_is_reading()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let registry = unserved_registry_of(&main, 1)?;
+        let cells = built_cells(&registry, &[&linked]).await?;
+        let read = cells[0].get().ok_or("linked is built")?.activity.begin();
+        let refusal = registry
+            .workspace_cell(&main, asked())
+            .await
+            .map(drop)
+            .expect_err("linked has a read in progress");
+        assert_eq!(refusal, super::WORKSPACE_LIMIT);
+        drop(read);
+        registry
+            .workspace_cell(&main, asked())
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(registry.workspaces.lock().await.contains_key(&main));
+        let response = registry.refusal_response(refusal).await;
+        assert_eq!(
+            crate::http::WorkspaceRefusal::named_by(response.headers()),
+            Some(crate::http::WorkspaceRefusal::Limit { limit: 1, held: 1 })
+        );
+        assert!(registry.workspace_cell(&main, asked()).await.is_ok());
+        registry
+            .shutdown(tokio::time::Instant::now() + STEP_MAX)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_bare_repository_names_the_worktree_supplying_settings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let parent = tempfile::tempdir()?;
+        let bare = parent.path().join("bare");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "clone",
+                "--bare",
+                main.to_str().ok_or("main path")?,
+                bare.to_str().ok_or("bare path")?,
+            ],
+        );
+        let linked_parent = tempfile::tempdir()?;
+        let linked = add_linked_worktree(&bare, linked_parent.path())?;
+        let serving =
+            crate::repository::repository_serving(&linked).ok_or("repository selection")?;
+        assert_eq!(serving.authority_root, linked);
+        let registry = unserved_registry_of(&linked, 1)?;
+        let _cells = built_cells(&registry, &[&linked]).await?;
+        let refusal = registry
+            .workspace_cell(&linked.join("other"), asked())
+            .await
+            .map(drop)
+            .expect_err("settings worktree stays");
+        assert_eq!(refusal, super::WORKSPACE_MAIN_ONLY);
+        let response = registry.refusal_response(refusal).await;
+        let refusal =
+            crate::http::WorkspaceRefusal::named_by(response.headers()).ok_or("typed refusal")?;
+        assert_eq!(
+            refusal.remedy(),
+            "the worktree supplying the server settings takes the only place allowed by server.workspaces = 1; set server.workspaces to at least 2 to read another worktree"
+        );
+        registry
+            .shutdown(tokio::time::Instant::now() + STEP_MAX)
+            .await?;
+        Ok(())
     }
 
     /// With every place taken, a newer worktree makes the oldest read one leave; the main

@@ -139,7 +139,7 @@ pub(crate) fn owner_store_revision(
             }
             serde_json::json!([revision, prefix.as_os_str().as_encoded_bytes(), owner]).to_string()
         }
-        Err(error) if error.slug() == errors::history::unversioned::SLUG => {
+        Err(error) if rift_history::is_live_only(&error) => {
             if matches!(owner, rift_protocol::identity::SymbolNamespace::Local) {
                 return Ok(revision);
             }

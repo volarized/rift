@@ -1277,6 +1277,28 @@ fn prune_older_checkout(older: &str, invalid_window: bool) -> TestResult {
     Ok(())
 }
 
+/// Which commits a repository moved to reftable references still uses cannot be read: a
+/// prune leaves its history store whole and still drops the state of a removed worktree.
+#[test]
+fn pruning_keeps_the_history_store_of_a_reftable_repository_and_prunes_the_rest() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, _worktree, shared) = older_checkout(directory.path())?;
+    let removed = root.join(".git/.rift/worktree-state/linked-removed.json");
+    fs::create_dir_all(removed.parent().ok_or("the records folder")?)?;
+    fs::write(&removed, "")?;
+    // The settings a migration leaves; the installed Git may be too old to migrate.
+    git(&root, &["config", "core.repositoryformatversion", "1"]);
+    git(&root, &["config", "extensions.refStorage", "reftable"]);
+
+    let pruned = prune(&root, &|_, _| {})?;
+
+    assert!(pruned.history_kept, "{pruned:?}");
+    assert_eq!(pruned.revisions, 0);
+    assert_eq!(held(&shared)?.len(), 4);
+    assert!(!removed.exists());
+    Ok(())
+}
+
 #[test]
 fn pruning_refuses_a_refused_configuration_at_the_served_root_and_keeps_the_store() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -1612,6 +1634,36 @@ fn worktree_record_is_replaced_while_a_reader_holds_it_open() -> TestResult {
 fn worktree_state_outside_git_lists_nothing() -> TestResult {
     let directory = tempfile::tempdir()?;
     assert!(super::worktree_states(directory.path())?.is_empty());
+    Ok(())
+}
+
+/// A sync builds the live files of a reftable repository, analyzes no commit, and its
+/// worktree is stored as indexed.
+#[tokio::test]
+async fn a_reftable_repository_syncs_and_is_stored_as_indexed() -> TestResult {
+    use super::{MeasuredWorktree, WorktreeState};
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    if !rift_history::fixture::init_reftable(&root) {
+        return Ok(());
+    }
+    fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+    commit_all(&root, "source");
+    let measured = MeasuredWorktree::read(&root)?.ok_or("the main worktree is listed")?;
+    let mode = (SyncMode::Initial, None);
+    let synced = sync(&root, BuildCheckout::Unversioned, mode, &|_| {}).await?;
+    assert_eq!(synced.revisions_written, 0);
+    assert!(synced.counts.symbols >= 1, "{:?}", synced.counts);
+    super::record_worktree_synced(measured, (1, 0), 3)?;
+    let entry = super::worktree_states(&root)?.remove(0);
+    assert!(matches!(
+        entry.state,
+        WorktreeState::Indexed { symbols: 1, .. }
+    ));
+    assert!(
+        !super::worktree_current(&entry)?,
+        "no commit to compare with"
+    );
     Ok(())
 }
 

@@ -18,12 +18,12 @@ use rift_protocol::revision::Revision;
 
 use super::targets::{TargetOwners, is_name_only};
 
-/// One use of a symbol in the project: the file, the occurrence in it, and the relation.
+/// One use of a symbol: its file and occurrence, with the relation for edge answers.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct UsePlace {
     path: String,
     occurrence: String,
-    kind: ExactKind,
+    kind: Option<ExactKind>,
 }
 
 impl UsePlace {
@@ -31,7 +31,7 @@ impl UsePlace {
         Some(Self {
             path: file_path(&record.source)?.to_owned(),
             occurrence: record.key.clone(),
-            kind: record.kind.clone(),
+            kind: Some(record.kind.clone()),
         })
     }
 
@@ -41,7 +41,7 @@ impl UsePlace {
         Some(Self {
             path: file_path(&span.unit)?.to_owned(),
             occurrence: format!("{}-{}", span.range.start, span.range.end),
-            kind: edge.kind.clone(),
+            kind: Some(edge.kind.clone()),
         })
     }
 }
@@ -58,6 +58,7 @@ fn file_path(source: &SourceAddress) -> Option<&str> {
 pub(super) struct EngineTarget {
     pub(super) symbol: SymbolAddress,
     pub(super) revision: Revision,
+    pub(super) source: Option<SourceAddress>,
 }
 
 impl EngineTarget {
@@ -80,6 +81,7 @@ impl EngineTarget {
         .then(|| Self {
             symbol: symbol.clone(),
             revision: revision.clone(),
+            source: None,
         })
     }
 
@@ -108,8 +110,13 @@ impl EngineTarget {
 }
 
 /// The library declarations language engines found, by the use they stand at.
-#[derive(Debug, Default)]
-pub(in crate::server::candidates) struct EngineTargets(BTreeMap<UsePlace, Vec<EngineTarget>>);
+#[derive(Clone, Debug, Default)]
+pub(in crate::server::candidates) struct EngineTargets {
+    places: BTreeMap<UsePlace, Vec<EngineTarget>>,
+    claims: BTreeMap<UsePlace, Vec<(SymbolAddress, Option<Revision>)>>,
+    /// A flow groups every relation at one occurrence, as the walk does.
+    flow: bool,
+}
 
 impl EngineTargets {
     /// Those among `records`.
@@ -121,7 +128,10 @@ impl EngineTargets {
             let target = &record.target;
             found.add(
                 UsePlace::of_record(record),
-                EngineTarget::of(record.provider, &target.symbol, target.revision.as_ref()),
+                record.provider,
+                &target.symbol,
+                target.revision.as_ref(),
+                target.source.as_ref(),
             );
         }
         found
@@ -133,19 +143,70 @@ impl EngineTargets {
         for edge in edges {
             found.add(
                 UsePlace::of_edge(edge),
-                EngineTarget::of(edge.provider, &edge.to, edge.target_revision.as_ref()),
+                edge.provider,
+                &edge.to,
+                edge.target_revision.as_ref(),
+                None,
             );
         }
         found
     }
 
-    fn add(&mut self, place: Option<UsePlace>, target: Option<EngineTarget>) {
-        let (Some(place), Some(target)) = (place, target) else {
+    /// The normalized engine records of a flow, joined across relation kinds.
+    pub(super) fn of_flow_records<'record>(
+        records: impl IntoIterator<Item = &'record StoredOccurrence>,
+    ) -> Self {
+        let mut found = Self {
+            flow: true,
+            ..Self::default()
+        };
+        for record in records {
+            found.add(
+                UsePlace::of_record(record),
+                record.provider,
+                &record.target.symbol,
+                record.target.revision.as_ref(),
+                record.target.source.as_ref(),
+            );
+        }
+        found
+    }
+
+    fn place(&self, mut place: UsePlace) -> UsePlace {
+        if self.flow {
+            place.kind = None;
+        }
+        place
+    }
+
+    fn add(
+        &mut self,
+        place: Option<UsePlace>,
+        provider: EdgeProvider,
+        symbol: &SymbolAddress,
+        revision: Option<&Revision>,
+        source: Option<&SourceAddress>,
+    ) {
+        let Some(place) = place else {
             return;
         };
-        let held = self.0.entry(place).or_default();
-        if !held.contains(&target) {
-            held.push(target);
+        if provider == EdgeProvider::Static {
+            return;
+        }
+        let place = self.place(place);
+        let claim = (symbol.clone(), revision.cloned());
+        let claims = self.claims.entry(place.clone()).or_default();
+        if !claims.contains(&claim) {
+            claims.push(claim);
+        }
+        if let Some(mut target) = EngineTarget::of(provider, symbol, revision) {
+            if self.flow {
+                target.source = source.cloned();
+            }
+            let held = self.places.entry(place).or_default();
+            if !held.contains(&target) {
+                held.push(target);
+            }
         }
     }
 
@@ -158,8 +219,8 @@ impl EngineTargets {
         release: Option<&Revision>,
     ) -> Option<&EngineTarget> {
         let mut same = self
-            .0
-            .get(place)?
+            .places
+            .get(&self.place(place.clone()))?
             .iter()
             .filter(|target| target.is_same_item(written, owner, release));
         let first = same.next()?;
@@ -183,6 +244,8 @@ pub(super) struct JoinedUses {
     names: BTreeMap<SymbolAddress, JoinedName>,
     /// The name the project writes at each use where an engine found its declaration.
     uses: BTreeMap<UsePlace, SymbolAddress>,
+    /// Retained to keep a name unchanged where an engine found another target.
+    engine: EngineTargets,
 }
 
 impl JoinedUses {
@@ -196,7 +259,7 @@ impl JoinedUses {
         let mut names = BTreeMap::<SymbolAddress, Option<JoinedName>>::new();
         let mut uses = BTreeMap::<UsePlace, SymbolAddress>::new();
         let mut selected = BTreeMap::<&SymbolAddressNamespace, Option<Revision>>::new();
-        if engine.0.is_empty() {
+        if engine.places.is_empty() {
             return Self::default();
         }
         for record in records.into_iter().filter(|record| is_name_only(record)) {
@@ -223,14 +286,43 @@ impl JoinedUses {
                         written: record.target.clone(),
                     })
                 });
-            uses.entry(place).or_insert_with(|| name.clone());
+            uses.entry(engine.place(place))
+                .or_insert_with(|| name.clone());
         }
         let names = names
             .into_iter()
             .filter_map(|(name, joined)| Some((name, joined?)))
             .collect::<BTreeMap<_, _>>();
         uses.retain(|_, name| names.contains_key(name));
-        Self { names, uses }
+        Self {
+            names,
+            uses,
+            engine: engine.clone(),
+        }
+    }
+
+    /// Whether engine targets exist at this use and none names the joined declaration.
+    pub(super) fn conflicts_with(&self, record: &StoredOccurrence) -> bool {
+        let Some(joined) = self.names.get(&record.target.candidate.owner) else {
+            return false;
+        };
+        let Some(place) = UsePlace::of_record(record) else {
+            return false;
+        };
+        self.engine
+            .claims
+            .get(&self.engine.place(place))
+            .is_some_and(|targets| {
+                let agrees = |(symbol, revision): &(SymbolAddress, Option<Revision>)| {
+                    symbol == &joined.declaration.symbol
+                        && revision.as_ref() == Some(&joined.declaration.revision)
+                };
+                if self.engine.flow {
+                    !targets.iter().all(agrees)
+                } else {
+                    !targets.iter().any(agrees)
+                }
+            })
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -253,7 +345,8 @@ impl JoinedUses {
         else {
             return;
         };
-        let written = UsePlace::of_record(record).and_then(|place| self.uses.get(&place));
+        let written =
+            UsePlace::of_record(record).and_then(|place| self.uses.get(&self.engine.place(place)));
         let joined = self
             .names
             .get(written.unwrap_or(&found.symbol))
@@ -377,6 +470,7 @@ mod tests {
     fn one_item_found_at_a_use_joins_the_name_written_there() {
         for (name, declaration) in [
             (STD_READ, CORE_READ),
+            (CORE_READ, CORE_READ),
             // Another module of the library exports the item.
             (
                 "std/collections#HashMap",

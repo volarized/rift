@@ -374,6 +374,66 @@ fn held_configuration(common_directory: &Path) -> Option<ConfigurationHold> {
         .filter(|hold| hold.server == std::process::id())
 }
 
+/// Refuses the nearest `.git` file when its `gitdir:` target is missing, before electing a
+/// folder server. Other Git discovery failures keep their ordinary folder behavior.
+///
+/// # Errors
+/// Names the workspace's Git entry and the command that repairs it.
+pub fn accept_repository_location(workspace_root: &Path) -> Result<(), rift_error::RiftError> {
+    let Ok(absolute) = std::path::absolute(workspace_root) else {
+        return Ok(());
+    };
+    accept_repository_location_at(workspace_root, &absolute)
+}
+
+/// Looks up from `absolute`, while retaining the caller's spelling in a refusal.
+fn accept_repository_location_at(
+    workspace_root: &Path,
+    absolute: &Path,
+) -> Result<(), rift_error::RiftError> {
+    let entry = absolute
+        .ancestors()
+        .enumerate()
+        .map(|(up, folder)| (up, folder.join(".git")))
+        .find(|(_, entry)| std::fs::symlink_metadata(entry).is_ok());
+    let Some((up, entry)) = entry.filter(|(_, entry)| entry.is_file()) else {
+        return Ok(());
+    };
+    let Some(target) = Repository::git_file_target(&entry) else {
+        return Ok(());
+    };
+    if target.try_exists().is_ok_and(|exists| !exists) {
+        let mut supplied = workspace_root.to_path_buf();
+        for _ in 0..up {
+            supplied.push("..");
+        }
+        supplied.push(".git");
+        return rift_error::errors::server::read_invalid()
+            .field("context")
+            .violation(format!(
+                "the Git folder named by {} does not exist; run `{}`",
+                supplied.display(),
+                missing_git_directory_repair(&target),
+            ))
+            .fail();
+    }
+    Ok(())
+}
+
+/// Git stores absorbed submodules below `modules` and linked worktrees below `worktrees`.
+/// The last administrative folder also distinguishes a worktree of a submodule.
+fn missing_git_directory_repair(target: &Path) -> &'static str {
+    for component in target.parent().unwrap_or(target).components().rev() {
+        if component.as_os_str() == "worktrees" {
+            break;
+        }
+        if component.as_os_str() == "modules" {
+            return "git submodule update --init";
+        }
+    }
+    "git worktree repair"
+}
+
 /// Discovers the canonical common Git directory of the repository holding `workspace_root`.
 #[must_use]
 pub fn discover_common_directory(workspace_root: &Path) -> Option<PathBuf> {
@@ -483,6 +543,117 @@ mod tests {
             super::discover_common_directory(&second),
             Some(process.clone())
         );
+    }
+
+    #[test]
+    fn a_moved_main_worktree_does_not_turn_a_linked_worktree_into_a_folder() {
+        let parent = tempfile::tempdir().expect("repository parent");
+        let main = parent.path().join("main");
+        fs::create_dir(&main).expect("main folder");
+        init(&main);
+        fs::write(main.join("lib.rs"), "pub fn beacon() {}\n").expect("source");
+        commit_all(&main, "add source");
+        let linked = add_linked_worktree(&main, parent.path());
+        fs::create_dir(linked.join("src")).expect("nested folder");
+        super::accept_repository_location(&linked).expect("valid worktree");
+        fs::rename(&main, parent.path().join("moved")).expect("move main");
+        for root in [&linked, &linked.join("src")] {
+            let refusal = super::accept_repository_location(root).expect_err("broken Git entry");
+            assert!(refusal.to_string().contains("git worktree repair"));
+        }
+        super::accept_repository_location(parent.path()).expect("folder outside Git");
+    }
+
+    #[test]
+    fn only_a_missing_target_of_the_nearest_git_file_is_refused() {
+        let parent = tempfile::tempdir().expect("parent");
+        init(parent.path());
+        let nested = parent.path().join("nested");
+        let child = nested.join("src");
+        fs::create_dir_all(&child).expect("nested workspace");
+        let entry = nested.join(".git");
+        fs::write(&entry, "gitdir: ../missing/worktrees/linked\n").expect("Git entry");
+        let refusal =
+            super::accept_repository_location(&child).expect_err("nearest entry is broken");
+        let detail = format!(
+            "the Git folder named by {} does not exist; run `git worktree repair`",
+            child.join("..").join(".git").display()
+        );
+        assert!(refusal.to_string().contains(&detail), "{refusal}");
+        assert!(refusal.to_string().contains("git worktree repair"));
+        // A present target stays accepted even when it cannot be opened as a repository.
+        fs::create_dir_all(parent.path().join("missing/worktrees/linked")).expect("present target");
+        super::accept_repository_location(&child).expect("transient Git open failure is not final");
+        fs::write(&entry, "not a Git file\n").expect("unrecognized entry");
+        super::accept_repository_location(&child).expect("ordinary discovery handles this entry");
+    }
+
+    #[test]
+    fn oversized_git_files_do_not_name_a_missing_target() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let entry = directory.path().join(".git");
+        let padding = " ".repeat(64 * 1024);
+        fs::write(entry, format!("gitdir: missing{padding}")).expect("oversized entry");
+        super::accept_repository_location(directory.path())
+            .expect("discovery rejects the whole file before parsing the path");
+    }
+
+    #[test]
+    fn unsupported_and_empty_git_directories_keep_folder_serving() {
+        let parent = tempfile::tempdir().expect("parent");
+        let empty = parent.path().join("empty");
+        fs::create_dir_all(empty.join(".git")).expect("empty Git directory");
+        super::accept_repository_location(&empty).expect("folder with empty Git directory");
+        let sha256 = parent.path().join("sha256");
+        fs::create_dir(&sha256).expect("SHA-256 repository folder");
+        git(&sha256, &["init", "-q", "--object-format=sha256"]);
+        super::accept_repository_location(&sha256).expect("SHA-256 folder is served without Git");
+        let bare = parent.path().join("bare");
+        fs::create_dir(&bare).expect("bare repository folder");
+        git(&bare, &["init", "-q", "--bare"]);
+        let linked = parent.path().join("linked");
+        fs::create_dir(&linked).expect("workspace folder");
+        fs::write(linked.join(".git"), "gitdir: ../bare\n").expect("Git file");
+        super::accept_repository_location(&linked).expect("existing bare repository target");
+    }
+
+    #[test]
+    fn relative_subfolder_preserves_the_git_entry_spelling_and_the_whole_target() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let child = directory.path().join("src");
+        fs::create_dir(&child).expect("subfolder");
+        let named = if cfg!(unix) {
+            " git\nstate"
+        } else {
+            " git-state"
+        };
+        fs::create_dir(directory.path().join(named)).expect("Git folder with a line break");
+        fs::write(directory.path().join(".git"), format!("gitdir: {named}\n")).expect("Git entry");
+        super::accept_repository_location_at(Path::new("."), &child)
+            .expect("existing whole target");
+        for (target, command) in [
+            ("missing/worktrees/linked", "git worktree repair"),
+            ("missing/modules/library", "git submodule update --init"),
+            ("missing/worktrees/modules", "git worktree repair"),
+            ("missing/modules/worktrees", "git submodule update --init"),
+            (
+                "missing/modules/library/worktrees/linked",
+                "git worktree repair",
+            ),
+        ] {
+            fs::write(directory.path().join(".git"), format!("gitdir: {target}\n"))
+                .expect("Git entry");
+            let refusal = super::accept_repository_location_at(Path::new("."), &child)
+                .expect_err("missing target");
+            let expected = format!(
+                "the Git folder named by {} does not exist; run `{command}`",
+                Path::new(".").join("..").join(".git").display()
+            );
+            let detail = refusal
+                .context()
+                .find_map(|(key, value)| (key == "violation").then_some(value));
+            assert_eq!(detail, Some(expected));
+        }
     }
 
     #[test]

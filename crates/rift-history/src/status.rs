@@ -6,6 +6,7 @@
 //! caller asks for it, and no file is read.
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -22,7 +23,7 @@ use rift_error::{RiftError, errors};
 
 use crate::git_index::StatComparison;
 use crate::spelling::{FolderNames, served_form};
-use crate::{Repository, ResolvedRevision, WorkingForm, WorkingForms};
+use crate::{Repository, ResolvedRevision, TreeFile, WorkingForm, WorkingForms};
 
 const STATUS_OPERATION: &str = "index.status";
 
@@ -186,6 +187,64 @@ impl Repository {
         }
         Ok(false)
     }
+
+    /// Whether the workspace file saved at `path`, as Git spells it, holds another content than
+    /// `committed`. Its bytes are read and compared in the form Git stores, with the conversions
+    /// `forms` keeps for the next file.
+    ///
+    /// None where that is not told: for a file that is saved or committed with more than
+    /// `bytes_max` bytes, one that Git converts with a program of its own, and one that this
+    /// process cannot open.
+    ///
+    /// # Errors
+    /// Returns [`RiftError`] for an unreadable object store, index or attribute file.
+    pub fn saved_file_differs<'a>(
+        &'a self,
+        (path, committed): (&str, &TreeFile),
+        bytes_max: usize,
+        forms: &mut Option<WorkingForms<'a>>,
+    ) -> Result<Option<bool>, RiftError> {
+        if self.blob_length(committed)? > bytes_max as u64 {
+            return Ok(None);
+        }
+        let Some(saved) = saved_bytes(&self.root().join(path), bytes_max) else {
+            return Ok(None);
+        };
+        let committed = self.blob_bytes(committed, bytes_max)?;
+        if saved == committed {
+            return Ok(Some(false));
+        }
+        let forms = match forms {
+            Some(forms) => forms,
+            unbuilt => unbuilt.insert(self.working_forms()?),
+        };
+        Ok(match forms.repository_form(path, &saved)? {
+            WorkingForm::Converted(bytes) => Some(bytes != committed),
+            WorkingForm::Filtered { .. } | WorkingForm::Encoded { .. } => None,
+        })
+    }
+}
+
+/// The bytes of the file saved at `path`. None for one with more than `bytes_max`, also when it
+/// grows while it is read, for one that this process cannot open, and where no file is.
+#[must_use]
+pub fn saved_bytes(path: &Path, bytes_max: usize) -> Option<Vec<u8>> {
+    // Asked before the file is opened: opening a named pipe waits for its writer.
+    let found = std::fs::metadata(path).ok()?;
+    if !found.is_file() || found.len() > bytes_max as u64 {
+        return None;
+    }
+    read_at_most(std::fs::File::open(path).ok()?, bytes_max)
+}
+
+/// The bytes of `reader`, and none where it holds more than `bytes_max`: one more is read at most.
+fn read_at_most(reader: impl Read, bytes_max: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take((bytes_max as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= bytes_max).then_some(bytes)
 }
 
 fn unreadable_status(error: &gix::Error) -> RiftError {
@@ -234,35 +293,17 @@ impl SavedFiles<'_> {
                 return Ok(false);
             }
         };
-        let (committed, saved) = match (committed, saved) {
+        let committed = match (committed, saved) {
             (None, None) => return Ok(false),
-            (Some(committed), Some(saved)) => (committed, saved),
+            (Some(committed), Some(_)) => committed,
             _ => return Ok(true),
         };
-        let maximum = self.bytes_max as u64;
-        if saved.len() > maximum || self.repository.blob_length(&committed)? > maximum {
-            self.undecided += 1;
-            return Ok(false);
-        }
-        let Ok(saved) = std::fs::read(&file) else {
-            self.undecided += 1;
-            return Ok(false);
-        };
-        let committed = self.repository.blob_bytes(&committed, self.bytes_max)?;
-        if saved == committed {
-            return Ok(false);
-        }
-        let forms = match &mut self.forms {
-            Some(forms) => forms,
-            unbuilt => unbuilt.insert(self.repository.working_forms()?),
-        };
-        match forms.repository_form(path, &saved)? {
-            WorkingForm::Converted(bytes) => Ok(bytes != committed),
-            WorkingForm::Filtered { .. } | WorkingForm::Encoded { .. } => {
-                self.undecided += 1;
-                Ok(false)
-            }
-        }
+        let compared = (path, &committed);
+        let differs =
+            self.repository
+                .saved_file_differs(compared, self.bytes_max, &mut self.forms)?;
+        self.undecided += usize::from(differs.is_none());
+        Ok(differs.unwrap_or(false))
     }
 }
 
@@ -354,11 +395,22 @@ impl SubmoduleStatus for NoSubmodules {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Read as _;
     use std::path::Path;
     use std::time::{Duration, SystemTime};
 
     use crate::Repository;
     use crate::fixture::{commit_all, git, init};
+
+    /// A file can grow between the look at its length and its end.
+    #[test]
+    fn no_more_than_one_byte_above_the_limit_is_read() {
+        let whole = super::read_at_most(b"abc".as_slice(), 3);
+        assert_eq!(whole.as_deref(), Some(b"abc".as_slice()));
+        let mut grown = std::io::repeat(0).take(10);
+        assert_eq!(super::read_at_most(&mut grown, 3), None);
+        assert_eq!(grown.limit(), 6, "four of the ten bytes are read");
+    }
 
     /// Writes `path` with a modification time `seconds` from now.
     fn write_at(root: &Path, path: &str, text: &str, seconds: i64) {

@@ -4604,6 +4604,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reftable_worktrees_answer_live_symbols_without_history() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().join("main");
+        fs::create_dir(&main)?;
+        let root = main.as_path();
+        let linked = directory.path().join("linked");
+        if !rift_history::fixture::init_reftable(root) {
+            return Ok(());
+        }
+        captured_rust_package(root)?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::commit_all(root, "source");
+        rift_history::fixture::git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "topic",
+                linked.to_str().ok_or("linked path")?,
+            ],
+        );
+        for root in [root.to_path_buf(), linked] {
+            let service = ReadService::build(
+                &root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+                HistoryConfiguration::default(),
+            )?;
+            assert_eq!(
+                declared(&service, "beacon")?
+                    .as_array()
+                    .ok_or("symbol rows")?
+                    .len(),
+                1
+            );
+            let error = revision_service(&root, "HEAD").expect_err("reftable commits");
+            assert_eq!(error.slug(), errors::history::reference_format::SLUG);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sha256_reads_live_symbols_and_refuses_commits() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        captured_rust_package(root)?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::git(root, &["init", "-q", "--object-format=sha256"]);
+        rift_history::fixture::commit_all(root, "source");
+        let service = ReadService::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            HistoryConfiguration::default(),
+        )?;
+        assert_eq!(
+            declared(&service, "beacon")?
+                .as_array()
+                .ok_or("symbol rows")?
+                .len(),
+            1
+        );
+        let error = revision_service(root, "HEAD").expect_err("SHA-256 commits");
+        assert_eq!(error.slug(), errors::history::object_format::SLUG);
+        Ok(())
+    }
+
+    #[test]
     fn revision_read_refuses_an_unversioned_workspace_with_the_actionable_message() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;

@@ -12,6 +12,7 @@ mod commits;
 pub mod fixture;
 mod git_index;
 mod names;
+mod reference_format;
 mod repository;
 mod source;
 mod spelling;
@@ -27,5 +28,18 @@ pub use commits::{ChangedBlob, ChangedBlobs, CommitFacts, TaggedCommit, WindowCo
 pub use git_index::{GitIndexSnapshot, GitIndexSource};
 pub use names::served_name;
 pub use repository::{RecordedSubmodules, Repository, ResolvedRevision, TreeFile, WorkingTreeRows};
+pub use status::saved_bytes;
 pub use working::{WorkingForm, WorkingForms};
 pub use worktrees::{GitWorktree, NamedRevision};
+
+/// Whether `error` leaves the live files readable without Git history: no repository, or
+/// one in a format whose commits this build does not read. A damaged one is none of these.
+#[must_use]
+pub fn is_live_only(error: &rift_error::RiftError) -> bool {
+    matches!(
+        error.slug(),
+        rift_error::errors::history::unversioned::SLUG
+            | rift_error::errors::history::object_format::SLUG
+            | rift_error::errors::history::reference_format::SLUG
+    )
+}

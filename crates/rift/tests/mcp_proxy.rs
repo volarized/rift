@@ -1975,7 +1975,8 @@ async fn assert_refused_without_a_stop(version: &str) -> TestResult {
     );
     assert!(data.message.contains(version), "{}", data.message);
     assert!(
-        data.message.contains("run rift server stop, then retry"),
+        data.message
+            .contains("reconnect the MCP client (restart `rift mcp`)"),
         "{}",
         data.message
     );

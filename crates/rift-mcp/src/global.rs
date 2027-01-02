@@ -1377,6 +1377,11 @@ pub(crate) fn merge_search(
     order_search_hits(&mut ordered, params.order);
     let (results, pagination) = page_window(ordered, params.page, limit);
     Ok(SearchResult {
+        text_revisions: if params.scope == SearchScope::Global {
+            Vec::new()
+        } else {
+            local.text_revisions
+        },
         view: None,
         revision: project_revision(params, local.revision),
         results,
@@ -1444,6 +1449,11 @@ pub(crate) fn merge_patterns(
     let mut warnings = local.warnings;
     warnings.extend(remote.warnings);
     SearchResult {
+        text_revisions: if params.scope == SearchScope::Global {
+            Vec::new()
+        } else {
+            local.text_revisions
+        },
         view: None,
         revision: project_revision(params, local.revision),
         results,
@@ -2124,6 +2134,51 @@ mod tests {
     use rift_ranking::{ParsedQuery, QueryPhase};
 
     #[test]
+    fn all_scope_keeps_local_text_revisions_for_ranked_and_pattern_merges() {
+        use rift_protocol::read::{Pagination, SearchParams, SearchResult};
+        let revision =
+            rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("revision");
+        for scope in ["local", "all", "global"] {
+            for pattern in [false, true] {
+                let mut request = serde_json::json!({"scope": scope});
+                request[if pattern { "pattern" } else { "query" }] = "beacon".into();
+                let params: SearchParams = serde_json::from_value(request).expect("search");
+                let local = SearchResult {
+                    text_revisions: vec![Some(revision.clone())],
+                    view: None,
+                    revision: None,
+                    results: Vec::new(),
+                    pagination: Pagination::new(1, 10, 0),
+                    warnings: Vec::new(),
+                };
+                let limit = rift_server::search_page_limit(&params).expect("limit");
+                let merged = if pattern {
+                    super::merge_patterns(
+                        &params,
+                        limit,
+                        local,
+                        super::GlobalPatternMatches::default(),
+                    )
+                } else {
+                    super::merge_search(
+                        &params,
+                        limit,
+                        local,
+                        super::GlobalSearchCandidates::default(),
+                    )
+                    .expect("ranked merge")
+                };
+                let expected = if scope == "global" {
+                    vec![]
+                } else {
+                    vec![Some(revision.clone())]
+                };
+                assert_eq!(merged.text_revisions, expected, "{scope} {pattern}");
+            }
+        }
+    }
+
+    #[test]
     fn selected_maven_position_source_round_trips_artifact_and_range() {
         use rift_protocol::identity::{SourceAddress, SymbolNamespace};
         use rift_protocol::source_bytes::selected_source_address;
@@ -2492,6 +2547,7 @@ mod tests {
         let params: SearchParams = serde_json::from_value(request).expect("a search");
         let limit = rift_server::search_page_limit(&params).expect("an accepted limit");
         let local = SearchResult {
+            text_revisions: Vec::new(),
             view: None,
             revision: None,
             results: hits.to_vec(),
@@ -2577,6 +2633,7 @@ mod tests {
         let limit = rift_server::search_page_limit(&params).expect("an accepted limit");
         for (hit, label, slug) in cases {
             let local = SearchResult {
+                text_revisions: Vec::new(),
                 view: None,
                 revision: None,
                 results: vec![hit],
@@ -3427,6 +3484,7 @@ mod tests {
         let merged = |request: serde_json::Value| {
             let params: SearchParams = serde_json::from_value(request).expect("search request");
             let local = SearchResult {
+                text_revisions: Vec::new(),
                 view: None,
                 revision: None,
                 results: vec![project.clone()],
@@ -3515,6 +3573,7 @@ mod tests {
         )
         .expect("search request");
         let local = SearchResult {
+            text_revisions: Vec::new(),
             view: None,
             revision: None,
             results: Vec::new(),
@@ -3591,6 +3650,7 @@ mod tests {
         )
         .expect("search request");
         let local = SearchResult {
+            text_revisions: Vec::new(),
             view: None,
             revision: None,
             results: Vec::new(),

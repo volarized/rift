@@ -308,7 +308,7 @@ pub(super) fn context_label(
         .collect()
 }
 
-/// Widest column used for padding. Longer cells print in full without widening other rows.
+/// Maximum padding width shared by aligned rows and query tables. Longer cells print in full.
 pub(super) const COLUMN_WIDTH_MAX: usize = 200;
 
 /// The lines of one block of rows, with the columns lined up.

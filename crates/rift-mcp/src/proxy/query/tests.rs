@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use super::super::{RiftProxy, Upstream, projects::Registrations};
 use crate::failure::McpErrorExt as _;
 use crate::output::OutputPolicy;
+use crate::server::candidates::set_retrieval_publication;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -32,6 +33,15 @@ struct RecordingUpstream {
     hold_workers: Option<(usize, Arc<tokio::sync::Semaphore>)>,
     /// The revision its pattern search names, as a served project names its own.
     revision: Option<String>,
+    /// Served tree and indexed text revisions can advance independently.
+    revisions: Option<
+        Arc<
+            Mutex<(
+                rift_protocol::revision::Revision,
+                rift_protocol::revision::Revision,
+            )>,
+        >,
+    >,
     root: String,
     publications: Vec<&'static str>,
     empty: bool,
@@ -161,6 +171,7 @@ impl RecordingUpstream {
                 }
             }
             Some(crate::global::candidates::SearchCandidatePool {
+                text_revision: None,
                 namespace: None,
                 backend: "global".into(),
                 root: self.root.clone(),
@@ -179,6 +190,7 @@ impl RecordingUpstream {
             None
         };
         let response = crate::server::candidates::SearchCandidateResponse {
+            text_revision: self.text_revision(retrieval),
             root: self.root.clone(),
             namespace: rift_protocol::identity::SymbolNamespace::Local,
             view,
@@ -229,6 +241,9 @@ impl RecordingUpstream {
         if let Some(revision) = &self.revision {
             retrieval["revision"] = json!(revision);
         }
+        if let Some(revisions) = &self.revisions {
+            retrieval["revision"] = json!(revisions.lock().expect("revisions").0);
+        }
         if self.pinned
             && let Some(revision) = request
                 .arguments
@@ -242,6 +257,18 @@ impl RecordingUpstream {
                 json!(format!("rift://symbol/rust/app#beacon_{commit}"));
         }
         retrieval
+    }
+
+    fn text_revision(&self, retrieval: &Value) -> Option<rift_protocol::revision::Revision> {
+        match &self.revisions {
+            Some(revisions) => Some(revisions.lock().expect("revisions").1.clone()),
+            None => retrieval
+                .get("revision")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .expect("text revision"),
+        }
     }
 
     fn refused_candidates(&self) -> Result<CallToolResponse, ErrorData> {
@@ -308,8 +335,9 @@ impl rmcp::ServerHandler for RecordingUpstream {
             }
             "search_retrieval" => {
                 self.hold_query_workers(call);
+                let text_revision = self.text_revision(&retrieval);
                 let mut result = CallToolResult::structured(retrieval);
-                crate::server::candidates::set_retrieval_publication(&mut result, &publication);
+                set_retrieval_publication(&mut result, &publication, &[text_revision]);
                 Ok(result.into())
             }
             "search_candidates" if self.oversized => self.refused_candidates(),
@@ -2247,5 +2275,88 @@ async fn all_scope_refuses_a_missing_folder_before_reading_any_project() -> Test
     }
     assert!(local.received().is_empty());
     assert!(api.received().is_empty());
+    Ok(())
+}
+
+/// The producer's tree can move without changing its indexed text (#2022).
+#[tokio::test]
+async fn tree_revision_alone_does_not_invalidate_combined_pages() -> TestResult {
+    use rift_protocol::revision::Revision;
+
+    for (predicate, scope) in [
+        ("pattern", "local"),
+        ("query", "local"),
+        ("pattern", "all"),
+        ("query", "all"),
+    ] {
+        let primary = tempfile::tempdir()?;
+        let registered = tempfile::tempdir()?;
+        let proxy = proxy_with_api(primary.path(), registered.path())?;
+        let initial = Revision::tree("aaaaaaaaaaaaaaaa.1")?;
+        let revisions = Arc::new(Mutex::new((initial.clone(), initial.clone())));
+        let local = RecordingUpstream {
+            root: primary
+                .path()
+                .canonicalize()?
+                .to_string_lossy()
+                .into_owned(),
+            revisions: Some(Arc::clone(&revisions)),
+            symbol: Some("rift://symbol/rust/app#beacon_a".into()),
+            ..RecordingUpstream::default()
+        };
+        let api = RecordingUpstream {
+            root: registered
+                .path()
+                .canonicalize()?
+                .to_string_lossy()
+                .into_owned(),
+            revision: Some("bbbbbbbbbbbbbbbb.1".into()),
+            symbol: Some("rift://symbol/rust/app#beacon_b".into()),
+            ..RecordingUpstream::default()
+        };
+        let (_local, _local_connection) = connect_upstream(&proxy, local).await?;
+        let (_api, _api_connection) = connect_upstream(&proxy.backends["api"], api).await?;
+        let service = |context: &str| {
+            format!(
+                "{{ SERVICE :search {{ ?hit :{predicate} 'beacon'; :scope '{scope}'; {context} :target 'symbol'; :symbol ?symbol }} }}"
+            )
+        };
+        let statement = format!(
+            "SELECT ?symbol {{ {} UNION {} }}",
+            service(""),
+            service(":context 'project=api';")
+        );
+        let mut request = CallToolRequestParams::new("search").with_arguments(
+            serde_json::from_value(json!({"query": statement, "max_results": 1}))?,
+        );
+        assert_eq!(binding_count(proxy.query_forward(&request).await??)?, 1);
+        let view = proxy.query_routes.retained.lock().expect("answers")[0]
+            .view
+            .id
+            .clone();
+        revisions.lock().expect("revisions").0 = Revision::tree("aaaaaaaaaaaaaaaa.2")?;
+        request
+            .arguments
+            .get_or_insert_default()
+            .insert("page".into(), json!(2));
+        assert_eq!(binding_count(proxy.query_forward(&request).await??)?, 1);
+        assert_eq!(
+            proxy.query_routes.retained.lock().expect("answers")[0]
+                .view
+                .id,
+            view
+        );
+
+        let edited = Revision::tree("aaaaaaaaaaaaaaaa.3")?;
+        *revisions.lock().expect("revisions") = (edited.clone(), edited);
+        let refusal = proxy
+            .query_forward(&request)
+            .await
+            .expect_err("indexed text changed");
+        assert!(
+            refusal.to_string().contains("read page 1 again"),
+            "{refusal}"
+        );
+    }
     Ok(())
 }

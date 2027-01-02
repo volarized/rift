@@ -13,7 +13,9 @@ use std::io::{self, Read, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod executable;
 mod process;
+pub(crate) use executable::ClientExecutable;
 use process::{Child, Command, Stdio, detached_command_for, spawn_detached};
 
 use rift_core::constants::RIFT_STATE_DIRECTORY;
@@ -123,11 +125,11 @@ const EXIT_STDERR_TAIL_BYTES: u64 = 8 << 10;
 /// read.
 fn detached_command(root: &Path) -> Result<Command, io::Error> {
     let program = std::env::current_exe()?;
-    Ok(detached_command_for(
-        program,
-        ["server", "start", "--foreground"],
-        root,
-    ))
+    Ok(server_command(&program, root))
+}
+
+fn server_command(program: &Path, root: &Path) -> Command {
+    detached_command_for(program, ["server", "start", "--foreground"], root)
 }
 
 fn detached_command_with_owner(
@@ -352,24 +354,33 @@ impl SpawnedServer {
 ///
 /// # Errors
 ///
-/// Returns the underlying failure when this binary's path cannot be read,
-/// the process cannot be spawned, or its stderr pipe was not handed over.
+/// Returns the registered failure when the owner is invalid, the process cannot be
+/// spawned, or its stderr pipe was not handed over.
 pub(crate) fn spawn_detached_server_with_captured_stderr(
     root: &Path,
-) -> Result<StartupCapture, io::Error> {
-    capture_command(detached_command(root)?)
-}
-
-pub(crate) fn spawn_detached_server_with_captured_stderr_and_owner(
-    root: &Path,
+    program: &Path,
     owner: &rift_protocol::identity::SymbolNamespace,
 ) -> Result<StartupCapture, RiftError> {
-    capture_command(detached_command_with_owner(root, owner)?).map_err(|source| {
+    let command = captured_command(root, program, owner)?;
+    capture_command(command).map_err(|source| {
         errors::cli::server_spawn_failed()
             .operation("spawn detached server")
             .source(source)
             .error()
     })
+}
+
+fn captured_command(
+    root: &Path,
+    program: &Path,
+    owner: &rift_protocol::identity::SymbolNamespace,
+) -> Result<Command, RiftError> {
+    let scope = owner.local_scope()?;
+    let mut command = server_command(program, root);
+    if !matches!(owner, rift_protocol::identity::SymbolNamespace::Local) {
+        command.args(["--scope", &scope]);
+    }
+    Ok(command)
 }
 
 fn capture_command(mut command: Command) -> Result<StartupCapture, io::Error> {
@@ -804,21 +815,14 @@ impl<Spawned: StartedServer> SpawnWatch<Spawned> {
 }
 
 impl StartSpawns<StartupCapture> {
-    /// Spawns one more detached server with its stderr captured, reporting a
-    /// spawn that cannot launch: the poll still gives a concurrently started
-    /// server its chance.
-    pub(crate) fn spawn_captured(&mut self, root: &Path) {
-        if let Err(error) = self.spawn(|| spawn_detached_server_with_captured_stderr(root)) {
-            rift_tracing::warn!(component = "mcp", %error, "detached server spawn failed");
-        }
-    }
-
-    pub(crate) fn spawn_captured_with_owner(
+    /// A failed launch refuses immediately; only a launched child enters the start poll.
+    pub(crate) fn spawn_captured(
         &mut self,
         root: &Path,
+        program: &Path,
         owner: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<(), RiftError> {
-        self.spawn_with(|| spawn_detached_server_with_captured_stderr_and_owner(root, owner))
+        self.spawn_with(|| spawn_detached_server_with_captured_stderr(root, program, owner))
     }
 }
 
@@ -877,6 +881,53 @@ mod tests {
     }
 
     #[test]
+    fn captured_local_start_keeps_the_foreground_server_arguments() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let program = std::env::current_exe()?;
+        let command = super::captured_command(
+            directory.path(),
+            &program,
+            &rift_protocol::identity::SymbolNamespace::Local,
+        )?;
+        let expected = ["server", "start", "--foreground"];
+        #[cfg(not(windows))]
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            expected.map(std::ffi::OsStr::new)
+        );
+        #[cfg(windows)]
+        {
+            let arguments = expected
+                .map(|argument| format!("Text({argument:?})"))
+                .join(", ");
+            assert!(format!("{command:?}").contains(&format!("args: [{arguments}]")));
+        }
+        assert_eq!(command.get_current_dir(), Some(directory.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_local_launch_failure_refuses_without_entering_the_start_poll() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let mut spawns = StartSpawns::<StartupCapture>::default();
+        let missing = directory.path().join("missing-program");
+        let error = spawns
+            .spawn_captured(
+                directory.path(),
+                &missing,
+                &rift_protocol::identity::SymbolNamespace::Local,
+            )
+            .expect_err("a failed launch must reach the caller");
+        assert_eq!(
+            error.slug(),
+            rift_error::errors::cli::server_spawn_failed::SLUG
+        );
+        assert!(spawns.running().is_none());
+        assert_eq!(spawns.spawn_count, 1);
+        Ok(())
+    }
+
+    #[test]
     fn invalid_detached_owner_preserves_registered_failure_before_spawn() -> TestResult {
         use rift_protocol::identity::SymbolNamespace;
 
@@ -894,7 +945,7 @@ mod tests {
         let mut spawns = StartSpawns::<StartupCapture>::default();
         for count in 1..=START_SPAWN_COUNT_MAX {
             let error = spawns
-                .spawn_captured_with_owner(directory.path(), &owner)
+                .spawn_captured(directory.path(), &std::env::current_exe()?, &owner)
                 .expect_err("an invalid captured owner must retain the registered refusal");
             assert_eq!(
                 error.slug(),
@@ -902,7 +953,7 @@ mod tests {
             );
             assert_eq!(spawns.spawn_count, count);
         }
-        spawns.spawn_captured_with_owner(directory.path(), &owner)?;
+        spawns.spawn_captured(directory.path(), &std::env::current_exe()?, &owner)?;
         assert_eq!(spawns.spawn_count, START_SPAWN_COUNT_MAX);
         assert!(!directory.path().join(".rift").exists());
         Ok(())

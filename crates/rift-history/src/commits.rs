@@ -175,6 +175,7 @@ impl Repository {
     /// Returns an error for an unreadable reference or commit. An unborn repository
     /// has no default branch commit and returns `None`.
     pub fn default_branch_head(&self) -> Result<Option<ResolvedRevision>, RiftError> {
+        self.require_history()?;
         let result = || -> gix::Result<_> {
             let main = self.inner.main_repo()?;
             if let Some(name) = main.remote_default_name(gix::remote::Direction::Fetch) {
@@ -236,6 +237,7 @@ impl Repository {
     /// Returns [`RiftError`] when the worktrees cannot be listed, or a live worktree, its
     /// `HEAD`, or the commit `HEAD` names cannot be read.
     pub fn checkouts(&self) -> Result<Vec<ResolvedRevision>, RiftError> {
+        self.require_history()?;
         let mut heads: Vec<ResolvedRevision> = Vec::new();
         let mut push = |head: Option<ResolvedRevision>| {
             if let Some(head) = head
@@ -289,6 +291,7 @@ impl Repository {
     /// Returns [`RiftError`] when the common git directory's worktree
     /// folder cannot be listed.
     pub fn live_heads(&self) -> Result<Vec<ResolvedRevision>, RiftError> {
+        self.require_history()?;
         let mut heads: Vec<ResolvedRevision> = Vec::new();
         let mut push = |head: Option<gix::ObjectId>| {
             if let Some(commit) = head
@@ -479,6 +482,7 @@ impl Repository {
     /// Returns [`RiftError`] when the reference store cannot be read, or
     /// when a tag cannot be decoded.
     pub fn tagged_commits(&self) -> Result<Vec<TaggedCommit>, RiftError> {
+        self.require_history()?;
         let references = self.inner.references().map_err(|error| {
             errors::history::storage()
                 .operation("read references")

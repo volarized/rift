@@ -685,6 +685,7 @@ pub(super) fn validate_start(root: &Path) -> Result<(), RiftError> {
 /// One process serves every worktree of a repository, so it must outlive the worktree it
 /// started in: it enters the main worktree, or the common Git folder of a bare repository.
 fn foreground_root(root: &Path) -> Result<std::path::PathBuf, RiftError> {
+    rift_mcp::repository::accept_repository_location(root)?;
     let Some(serving) = rift_mcp::repository::repository_serving(root) else {
         return Ok(root.to_path_buf());
     };
@@ -811,6 +812,7 @@ impl StaleCause {
 /// electing a fresh one. The commands pass [`STOP_POLL_ATTEMPT_COUNT`], the
 /// probes [`STOP_WAIT_MAX`] spans.
 async fn start_detached(root: &Path, stop_attempt_count: u32) -> Result<ServerOutcome, RiftError> {
+    rift_mcp::repository::accept_repository_location(root)?;
     // A stale document keeps its bytes until the elected child scrubs it.
     // Remember them so the wait below never answers with the old document
     // read in the instant the child already holds the election. Read before the
@@ -2593,6 +2595,25 @@ mod tests {
     use std::time::Duration;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn both_start_modes_refuse_a_missing_git_directory() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let entry = directory.path().join(".git");
+        std::fs::write(directory.path().join(".git"), "gitdir: missing\n")?;
+        // Holding the folder election keeps the old detached path from spawning a server.
+        let _held = rift_mcp::claim(directory.path())?;
+        let detached = start_detached(directory.path(), 0)
+            .await
+            .expect_err("missing repository");
+        let foreground = super::foreground_root(directory.path()).expect_err("missing repository");
+        for refusal in [detached, foreground] {
+            let text = refusal.to_string();
+            assert!(text.contains(&entry.display().to_string()), "{text}");
+            assert!(text.contains("git worktree repair"), "{text}");
+        }
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn log_export_failure_is_recorded_after_provider_shutdown() -> TestResult {

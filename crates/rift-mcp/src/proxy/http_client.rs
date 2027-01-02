@@ -83,11 +83,23 @@ fn asks_for_text(message: &ClientJsonRpcMessage) -> bool {
 #[derive(Clone, Debug)]
 pub(super) struct HttpClient {
     inner: reqwest::Client,
+    admission_refusal: Arc<std::sync::Mutex<Option<crate::http::WorkspaceRefusal>>>,
 }
 
 impl HttpClient {
-    pub(super) const fn new(inner: reqwest::Client) -> Self {
-        Self { inner }
+    pub(super) fn new(inner: reqwest::Client) -> Self {
+        Self {
+            inner,
+            admission_refusal: Arc::default(),
+        }
+    }
+
+    /// The refusal observed by this connection's admission exchange.
+    pub(super) fn admission_refusal(&self) -> Option<crate::http::WorkspaceRefusal> {
+        *self
+            .admission_refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -168,6 +180,15 @@ impl StreamableHttpClient for HttpClient {
             .body(body)
             .send()
             .await?;
+        if response.status() == reqwest::StatusCode::CONFLICT
+            && let Some(refusal @ crate::http::WorkspaceRefusal::MainOnly) =
+                crate::http::WorkspaceRefusal::named_by(response.headers())
+        {
+            *self
+                .admission_refusal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refusal);
+        }
         decode_response(
             response,
             &message,
@@ -376,16 +397,21 @@ fn workspace_refusal(
     refusal: crate::http::WorkspaceRefusal,
     message: &ClientJsonRpcMessage,
 ) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
-    if refusal == crate::http::WorkspaceRefusal::Changing
-        && let ClientJsonRpcMessage::Request(request) = message
+    if matches!(
+        refusal,
+        crate::http::WorkspaceRefusal::Changing | crate::http::WorkspaceRefusal::MainOnly
+    ) && let ClientJsonRpcMessage::Request(request) = message
     {
         use crate::failure::{McpErrorExt as _, WireFailure as _};
-        let error = errors::server::read_unavailable()
-            .operation("workspace replacement")
-            .detail(refusal.remedy())
-            .error()
-            .mcp()
-            .tool_error(rift_protocol::error::ErrorPhase::Read);
+        let error = match refusal {
+            crate::http::WorkspaceRefusal::MainOnly => workspace_limit_error(refusal),
+            _ => errors::server::read_unavailable()
+                .operation("workspace replacement")
+                .detail(refusal.remedy())
+                .error(),
+        }
+        .mcp()
+        .tool_error(rift_protocol::error::ErrorPhase::Read);
         return Ok(StreamableHttpPostResponse::Json(
             JsonRpcMessage::error(error, Some(request.id.clone())),
             None,
@@ -394,6 +420,14 @@ fn workspace_refusal(
     Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
         refusal.remedy(),
     )))
+}
+
+/// The workspace limit is a refused configuration, including during discovery.
+pub(super) fn workspace_limit_error(refusal: crate::http::WorkspaceRefusal) -> RiftError {
+    errors::server::read_invalid()
+        .field("server.workspaces")
+        .violation(refusal.remedy())
+        .error()
 }
 
 /// Matches rmcp's quoted and unquoted scope handling for authentication errors.

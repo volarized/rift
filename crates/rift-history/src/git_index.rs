@@ -204,12 +204,22 @@ impl GitIndexSnapshot {
     /// modification time precedes the index file's.
     #[must_use]
     pub fn blob(&self, path: &str, file: &std::fs::File) -> Option<FileIdentity> {
+        self.blob_of(path, &gix::index::fs::Metadata::from_file(file).ok()?)
+    }
+
+    /// As [`Self::blob`], for the workspace file at `path` found at `file`, which is not opened.
+    #[must_use]
+    pub fn blob_at(&self, path: &str, file: &Path) -> Option<FileIdentity> {
+        let metadata = gix::index::fs::Metadata::from_path_no_follow(file).ok()?;
+        self.blob_of(path, &metadata)
+    }
+
+    fn blob_of(&self, path: &str, metadata: &gix::index::fs::Metadata) -> Option<FileIdentity> {
         let (entry, executable) = self.checked_entry(path)?;
-        let metadata = gix::index::fs::Metadata::from_file(file).ok()?;
         if !metadata.is_file() || (cfg!(unix) && metadata.is_executable() != executable) {
             return None;
         }
-        if !self.comparison.proves(&self.index, entry, &metadata) {
+        if !self.comparison.proves(&self.index, entry, metadata) {
             return None;
         }
         blob_identity(entry, metadata.len())
@@ -226,6 +236,22 @@ impl GitIndexSnapshot {
             return None;
         }
         blob_identity(entry, metadata.len())
+    }
+
+    /// Whether the workspace file at `path`, found at `file`, has another length than when Git
+    /// recorded that it holds `blob`. Git calls such a file modified without a look at its bytes.
+    #[must_use]
+    pub fn is_resized(&self, path: &str, blob: GitBlobId, file: &Path) -> bool {
+        let Some((entry, _)) = self.checked_entry(path) else {
+            return false;
+        };
+        let stat = gix::index::fs::Metadata::from_path_no_follow(file)
+            .ok()
+            .and_then(|metadata| gix::index::entry::Stat::from_fs(&metadata).ok());
+        // Git records no length for a file that it cannot tell from an edited one.
+        entry.stat.size != 0
+            && entry.id.as_bytes() == blob.as_bytes().as_slice()
+            && stat.is_some_and(|stat| stat.size != entry.stat.size)
     }
 
     /// The files that the index names below the workspace folder `folder`, also one with a
@@ -394,6 +420,29 @@ mod tests {
         assert_eq!(named("young.rs"), None, "as young as the index");
         fixture::git(root, &["config", "core.checkStat", "minimal"]);
         assert_eq!(named("kept.rs"), None, "size and time alone");
+    }
+
+    #[test]
+    fn a_resized_file_is_told_by_the_length_git_recorded() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        fixture::init(root);
+        write_settled(root, "image.bin", b"\0one");
+        fixture::commit_all(root, "initial");
+        let snapshot = GitIndexSource::open(root)
+            .and_then(|source| source.snapshot())
+            .expect("index snapshot");
+        let file = root.join("image.bin");
+        let opened = fs::File::open(&file).expect("open");
+        let Some(FileIdentity::Blob { id: blob, .. }) = snapshot.blob("image.bin", &opened) else {
+            panic!("a clean tracked file names its blob");
+        };
+        let other = rift_core::GitBlobId::from_bytes([7; 20]);
+        for (bytes, is_resized) in [(b"\0two".as_slice(), false), (b"\0three", true)] {
+            fs::write(&file, bytes).expect("edit");
+            assert_eq!(snapshot.is_resized("image.bin", blob, &file), is_resized);
+            assert!(!snapshot.is_resized("image.bin", other, &file));
+        }
     }
 
     #[test]

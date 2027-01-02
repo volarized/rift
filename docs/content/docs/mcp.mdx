@@ -71,6 +71,14 @@ see [Multi-worktree setup](/docs/agentic-usage#multi-worktree-setup) for client 
 The [`change`](#tool-change) tool takes a context on each side as `from` and `to`, each under the
 same rule.
 
+In SHA-256 repositories, read the live files with `revision` omitted. Rift refuses commit
+reads in that object format. In reftable repositories, live files work in the main and linked
+worktrees; select each with `worktree`. Rift refuses `revision=`, changes from commits, and
+symbol history. Run `git refs migrate --ref-format=files` to enable those reads.
+
+If a connected client reports that Rift was updated, or that its program file is gone, reconnect
+the MCP client by restarting `rift mcp`.
+
 ## Typical workflow [#agent-workflow-caption]
 
 <AgentWorkflow />
@@ -531,12 +539,18 @@ call can carry several `:evidence` occurrences, each with a `:range` for the cal
 
 ## Change [#tool-change]
 
-`change` lists the symbols that differ between two states of the repository, as `git diff`
+`change` lists the symbols and files that differ between two states of the repository, as `git diff`
 compares two commits. `from` and `to` each take a [context string](#context), such as
 `worktree=agent-a&revision=HEAD`. With one checkout, an omitted side reads its live files.
 With several checkouts, a side that reads live files, staged files or `HEAD` names its worktree;
 without `worktree` it is refused, and the refusal lists the worktrees. Files that the checkout's
 ignore rules name are not compared with its live files, also when Git tracks them.
+
+A file has an entry of its own when text outside the listed symbols differs, such as an import, a
+top-level statement or a line of a `go.mod`, and when it is binary. The entry stands before those
+of the file's symbols, and its sources name no range. A new file counts also before `git add`.
+`rift server logs` names a file that Rift cannot compare, such as an edited one with a Git filter
+whose length did not change. The `:change` service of `search` lists no such entry.
 
 A Git submodule has one entry when its commit differs between the two states, or when its live
 files are edited: the entry names its folder and both commits, and marks edited files. A new file

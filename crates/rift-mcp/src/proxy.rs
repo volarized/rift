@@ -59,8 +59,8 @@ use crate::metrics::{
 use crate::output::OutputPolicy;
 use crate::repository::serving_state_directory;
 use crate::spawn::{
-    PRESENCE_POLL_INTERVAL, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX, SpawnPollOutcome,
-    StartSpawns, StartupCapture,
+    ClientExecutable, PRESENCE_POLL_INTERVAL, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX,
+    SpawnPollOutcome, StartSpawns, StartupCapture,
 };
 #[cfg(test)]
 use crate::validation::ConfigurationState;
@@ -509,6 +509,7 @@ struct RiftProxy {
     accepted_root: Option<Arc<Path>>,
     owner: SymbolNamespace,
     identity: Arc<ProductIdentity>,
+    executable: Arc<Result<ClientExecutable, RiftError>>,
     /// The instructions every advertisement carries, built from the canonical primary root
     /// when the proxy starts, so the first answer has them before any upstream connect.
     instructions: Arc<str>,
@@ -737,6 +738,7 @@ impl RiftProxy {
             .primary_root()
             .map_or_else(|| Arc::from(root), Arc::from);
         let mut repositories = ConnectionRepositories::default();
+        let executable = Arc::new(ClientExecutable::current());
         let backends = registrations
             .entries()
             .map(|(name, root)| {
@@ -747,6 +749,7 @@ impl RiftProxy {
                     output,
                     Arc::new(registrations.server(name).unwrap_or(server).clone()),
                     repositories.of(root),
+                    Arc::clone(&executable),
                 );
                 backend.accepted_root = Some(Arc::from(root));
                 backend.project = registrations.naming(name).map(Arc::new);
@@ -771,6 +774,7 @@ impl RiftProxy {
             output,
             Arc::new(primary),
             repository,
+            executable,
         );
         proxy.accepted_root = registrations.primary_root().map(Arc::from);
         if let Some(primary) = registrations.primary_root() {
@@ -788,6 +792,7 @@ impl RiftProxy {
         output: OutputPolicy,
         server: Arc<ServerConfiguration>,
         repository: Option<ConnectionRepository>,
+        executable: Arc<Result<ClientExecutable, RiftError>>,
     ) -> Self {
         Self {
             root: Arc::from(root),
@@ -795,6 +800,7 @@ impl RiftProxy {
             accepted_root: None,
             owner,
             identity: Arc::new(identity),
+            executable,
             instructions: Arc::from(crate::server::instructions(root)),
             upstream: Arc::new(tokio::sync::Mutex::new(UpstreamSlot::empty())),
             advertised: Arc::new(std::sync::Mutex::new(None)),
@@ -1200,7 +1206,15 @@ impl RiftProxy {
                 .context_start(&rift_protocol::context::ReadContext::default())
                 .await
             {
-                Ok(root) => connect_upstream_for_owner(&root, &proxy.owner, &proxy.identity).await,
+                Ok(root) => {
+                    connect_upstream_for_owner(
+                        &root,
+                        &proxy.owner,
+                        &proxy.identity,
+                        &proxy.executable,
+                    )
+                    .await
+                }
                 Err(error) => Err(error),
             };
             let result = match connected {
@@ -1531,6 +1545,8 @@ fn reuse_current(current_generation: u64, observed: Option<u64>) -> bool {
 /// election spawns again, at most
 /// [`START_SPAWN_COUNT_MAX`](crate::spawn::START_SPAWN_COUNT_MAX) spawns in
 /// all, and any other exit refuses with the server's captured stderr.
+/// A changed or missing executable refuses before adoption, replacement or launch.
+/// A failed launch refuses at once too.
 /// When the window closes on a holder of the election without a lock document,
 /// the refusal says so and the caller resends; any other exhaustion refuses with
 /// the operator's next step.
@@ -1558,6 +1574,7 @@ async fn connect_upstream_for_owner(
     root: &Path,
     owner: &SymbolNamespace,
     identity: &ProductIdentity,
+    executable: &Result<ClientExecutable, RiftError>,
 ) -> Result<RunningService<RoleClient, ()>, RiftError> {
     if !matches!(owner, SymbolNamespace::Local) {
         crate::storage::workspace_state_directory(root, owner)?;
@@ -1566,6 +1583,8 @@ async fn connect_upstream_for_owner(
     let mut closing = StartWindowClose::default();
     let mut replacement = Replacement::default();
     let presence = observed_for_owner(root, owner).await?.presence;
+    let executable = executable.as_ref().map_err(Clone::clone)?;
+    executable.checked()?;
     if let Some(running) =
         adopt_presence_for_owner(root, owner, presence, identity, &mut replacement).await?
     {
@@ -1576,8 +1595,7 @@ async fn connect_upstream_for_owner(
     // document instead. Otherwise a lost spawn race is fine - this
     // process's own spawned server finds the workspace already served, exits
     // on its own, and the poll adopts the winner once it finishes binding. A
-    // spawn that cannot launch at all is reported, and the poll still gives
-    // a concurrently started server its chance.
+    // spawn that cannot launch at all refuses before the poll.
     let mut spawns = StartSpawns::<StartupCapture>::behind_holder();
     let mut awaiting_release = replacement.is_asked();
     if !awaiting_release
@@ -1586,7 +1604,7 @@ async fn connect_upstream_for_owner(
             ServerPresence::Starting
         )
     {
-        spawn_for_owner(&mut spawns, root, owner)?;
+        spawn_for_owner(&mut spawns, root, owner, executable)?;
     }
     let mut unpublished = false;
     let mut still_serving = None;
@@ -1601,13 +1619,14 @@ async fn connect_upstream_for_owner(
         unpublished = matches!(presence, ServerPresence::Starting);
         let election_held = presence.election_held();
         still_serving = replacement.refusal_while_serving(&presence, identity);
+        executable.checked()?;
         let adopted =
             adopt_presence_for_owner(root, owner, presence, identity, &mut replacement).await?;
         // The replaced server released the election, and no other starter
         // took it: this process starts the server it replaces it with.
         if awaiting_release && !election_held {
             awaiting_release = false;
-            spawn_for_owner(&mut spawns, root, owner)?;
+            spawn_for_owner(&mut spawns, root, owner, executable)?;
         }
         let election_blocked = election_held
             || (adopted.is_none()
@@ -1621,7 +1640,9 @@ async fn connect_upstream_for_owner(
             SpawnPollOutcome::Failed(capture) => {
                 return Err(server_start_failed(&capture.stderr, capture.reason));
             }
-            SpawnPollOutcome::ElectionUnheld => spawn_for_owner(&mut spawns, root, owner)?,
+            SpawnPollOutcome::ElectionUnheld => {
+                spawn_for_owner(&mut spawns, root, owner, executable)?;
+            }
             SpawnPollOutcome::Waiting => {}
         }
         if tokio::time::Instant::now() >= deadline {
@@ -1642,12 +1663,9 @@ fn spawn_for_owner(
     spawns: &mut StartSpawns<StartupCapture>,
     root: &Path,
     owner: &SymbolNamespace,
+    executable: &ClientExecutable,
 ) -> Result<(), RiftError> {
-    if matches!(owner, SymbolNamespace::Local) {
-        spawns.spawn_captured(root);
-        return Ok(());
-    }
-    spawns.spawn_captured_with_owner(root, owner)
+    spawns.spawn_captured(root, executable.checked()?, owner)
 }
 
 async fn replacement_claim_blocked(
@@ -1673,13 +1691,16 @@ async fn observed_for_owner(
     owner: &SymbolNamespace,
 ) -> Result<ElectionObservation, RiftError> {
     if matches!(owner, SymbolNamespace::Local) {
-        return Ok(observed(root).await);
+        return observed(root).await;
     }
     let root = root.to_path_buf();
     let owner = owner.clone();
-    tokio::task::spawn_blocking(move || crate::election::observe_with_owner(&root, &owner))
-        .await
-        .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())?
+    tokio::task::spawn_blocking(move || {
+        crate::repository::accept_repository_location(&root)?;
+        crate::election::observe_with_owner(&root, &owner)
+    })
+    .await
+    .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())?
 }
 
 async fn adopt_presence_for_owner(
@@ -1820,10 +1841,11 @@ async fn probed(root: &Path) -> ServerPresence {
 ///
 /// Dropping this future abandons the answer; the probe itself finishes on
 /// the blocking pool and changes nothing.
-async fn observed(root: &Path) -> ElectionObservation {
+async fn observed(root: &Path) -> Result<ElectionObservation, RiftError> {
     let root = root.to_path_buf();
     let fallback = ElectionObservation::unobservable(&root);
     tokio::task::spawn_blocking(move || {
+        crate::repository::accept_repository_location(&root)?;
         let mut observation = observe(&root);
         // After git init the folder server still holds the port until it restarts.
         if !observation.presence.election_held() {
@@ -1837,10 +1859,10 @@ async fn observed(root: &Path) -> ElectionObservation {
                 observation.presence = ServerPresence::Starting;
             }
         }
-        observation
+        Ok(observation)
     })
     .await
-    .unwrap_or(fallback)
+    .unwrap_or(Ok(fallback))
 }
 
 /// [`probed`] over any probe, so a test can hold one probe open.
@@ -1898,6 +1920,7 @@ async fn adopt_presence(
             );
             Ok(Some(running))
         }
+        Err(failure) if failure.slug() == errors::server::read_invalid::SLUG => Err(failure),
         Err(failure) => {
             crate::request_storage_refusal(&lock, root).await?;
             rift_tracing::info!(
@@ -2175,24 +2198,23 @@ async fn connect_recorded_with_root(
             .custom_headers
             .insert(HeaderName::from_static(WORKSPACE_ROOT_HEADER), value);
     }
-    let transport = StreamableHttpClientTransport::with_client(
-        http_client::HttpClient::new(
-            // The workspace server listens on the loopback; a proxy variable must not
-            // route the forwarded requests away.
-            reqwest::Client::builder()
-                .no_proxy()
-                .pool_max_idle_per_host(0)
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .build()
-                .map_err(|source| {
-                    errors::mcp::proxy_initialization_failed()
-                        .source(source)
-                        .error()
-                })?,
-        ),
-        config,
+    let client = http_client::HttpClient::new(
+        // The workspace server listens on the loopback; a proxy variable must not
+        // route the forwarded requests away.
+        reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|source| {
+                errors::mcp::proxy_initialization_failed()
+                    .source(source)
+                    .error()
+            })?,
     );
+    let admission = client.clone();
+    let transport = StreamableHttpClientTransport::with_client(client, config);
     // The server strips `resultType` and the cache hints from the results of a peer
     // that opened with `initialize`; a peer that opened with `server/discover` gets each
     // result as the server answered it, and the proxy forwards it so.
@@ -2201,9 +2223,12 @@ async fn connect_recorded_with_root(
     };
     match tokio::time::timeout(timeout, ().serve_with_lifecycle(transport, lifecycle)).await {
         Ok(Ok(running)) => Ok(running),
-        Ok(Err(error)) => errors::mcp::proxy_initialization_failed()
-            .source(error)
-            .fail(),
+        Ok(Err(error)) => match admission.admission_refusal() {
+            Some(refusal) => Err(http_client::workspace_limit_error(refusal)),
+            None => errors::mcp::proxy_initialization_failed()
+                .source(error)
+                .fail(),
+        },
         Err(elapsed) => errors::mcp::proxy_initialization_failed()
             .source(elapsed)
             .fail(),
@@ -2637,11 +2662,11 @@ mod tests {
     use tokio::io::AsyncBufReadExt as _;
 
     use super::{
-        Replacement, Resends, RiftProxy, ServerStanding, StreamableHttpError, Upstream,
-        UpstreamSlot, adopt_serving, connect_recorded, connect_upstream_for_owner, forwarded_error,
-        identity_refusal, initial_info, mirrored_info, never_taken, quit_reason_result,
-        reuse_current, serve_connection, server_start_failed, start_window_refusal,
-        transport_failed,
+        ClientExecutable, Replacement, Resends, RiftProxy, ServerStanding, StreamableHttpError,
+        Upstream, UpstreamSlot, adopt_serving, connect_recorded, connect_upstream_for_owner,
+        forwarded_error, identity_refusal, initial_info, mirrored_info, never_taken,
+        quit_reason_result, reuse_current, serve_connection, server_start_failed,
+        start_window_refusal, transport_failed,
     };
     use crate::election::{ServerPresence, StaleReason, claim};
     use crate::failure::McpErrorExt as _;
@@ -2709,8 +2734,63 @@ mod tests {
             root,
             &rift_protocol::identity::SymbolNamespace::Local,
             identity,
+            &ClientExecutable::current(),
         )
         .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_or_missing_program_refuses_before_the_start_poll() -> TestResult {
+        for remove in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let program = directory.path().join("rift");
+            std::fs::write(&program, b"program")?;
+            let executable = ClientExecutable::at(program.clone())?;
+            std::fs::rename(&program, directory.path().join("previous"))?;
+            let expected = if remove {
+                errors::mcp::client_executable_missing::SLUG
+            } else {
+                std::fs::write(&program, b"updated program")?;
+                errors::mcp::client_executable_changed::SLUG
+            };
+            let _election = claim(directory.path())?;
+            let result = connect_upstream_for_owner(
+                directory.path(),
+                &rift_protocol::identity::SymbolNamespace::Local,
+                &test_identity(),
+                &Ok(executable),
+            )
+            .await;
+            let error = result.expect_err("the executable refuses before connecting or launching");
+            assert_eq!(error.slug(), expected);
+        }
+        Ok(())
+    }
+
+    /// Reconnecting to an existing server also needs an unchanged client executable.
+    #[tokio::test]
+    async fn an_updated_program_refuses_before_adopting_even_its_own_build() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let installed = tempfile::tempdir()?;
+        let program = installed.path().join("rift");
+        std::fs::write(&program, b"program")?;
+        let executable = Ok(ClientExecutable::at(program.clone())?);
+        std::fs::rename(&program, installed.path().join("previous"))?;
+        std::fs::write(&program, b"updated program")?;
+        let (_servers, served) = successors(directory.path(), 1).await?;
+        let owner = rift_protocol::identity::SymbolNamespace::Local;
+        let root = directory.path();
+        let error = connect_upstream_for_owner(root, &owner, &test_identity(), &executable)
+            .await
+            .expect_err("the client must reconnect even for a matching server");
+        assert_eq!(error.slug(), errors::mcp::client_executable_changed::SLUG);
+        assert!(error.message().contains(&program.display().to_string()));
+        let error = connect_upstream_for_owner(root, &owner, &identity("0.0.10"), &executable)
+            .await
+            .expect_err("a server of a newer build is not adopted");
+        assert_eq!(error.slug(), errors::mcp::client_executable_changed::SLUG);
+        served.abort();
+        Ok(())
     }
 
     fn transport_send_failure() -> ServiceError {
@@ -2926,7 +3006,13 @@ mod tests {
             .mcp()
             .tool_error(wire::ErrorPhase::Read);
         assert_operator_refusal(&refusal);
-        for named in [BUILD_A, BUILD_B, "pid 4242", "rift server stop"] {
+        for named in [
+            BUILD_A,
+            BUILD_B,
+            "pid 4242",
+            "run `rift server stop`, which ends this project's server for every client",
+            "a client of another build can then be refused",
+        ] {
             assert!(refusal.message.contains(named), "{}", refusal.message);
         }
     }
@@ -4117,10 +4203,8 @@ mod tests {
         proxy.call_route(&mut own, &no_meta).await?;
         std::fs::rename(&parked, &project)?;
         proxy.call_route(&mut call("symbols"), &no_meta).await?;
-        assert_eq!(
-            proxy.project_start("web")?.as_ref(),
-            project.canonicalize()?
-        );
+        let restored = project.canonicalize()?;
+        assert_eq!(proxy.project_start("web")?.as_ref(), restored);
         let source = SourceAddress::parse("rift://source?namespace=local&project=web&path=lib.rs")?;
         assert!(std::ptr::eq(
             proxy.source_backend(&source)?,
@@ -5615,6 +5699,103 @@ mod tests {
         Ok(())
     }
 
+    /// Only the place permanently held by main ends admission (#2072).
+    #[tokio::test]
+    async fn a_single_workspace_limit_ends_adoption_after_one_request() -> TestResult {
+        workspace_limit_adoption(crate::http::WorkspaceRefusal::MainOnly, true).await
+    }
+
+    #[tokio::test]
+    async fn a_busy_single_workspace_keeps_adoption_retryable() -> TestResult {
+        workspace_limit_adoption(
+            crate::http::WorkspaceRefusal::Limit { limit: 1, held: 1 },
+            false,
+        )
+        .await
+    }
+
+    async fn workspace_limit_adoption(
+        refusal: crate::http::WorkspaceRefusal,
+        final_refusal: bool,
+    ) -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let received = Arc::clone(&requests);
+        let router = axum::Router::new().route(
+            crate::http::MCP_PATH,
+            axum::routing::post(move || {
+                received.fetch_add(1, AtomicOrdering::SeqCst);
+                async move { refusal.response() }
+            }),
+        );
+        let served = tokio::spawn(async move { axum::serve(listener, router).await });
+        let lock = recorded_lock(port);
+        let answer = super::adopt_presence(
+            directory.path(),
+            ServerPresence::Serving(Box::new(lock)),
+            &test_identity(),
+            &mut Replacement::default(),
+        )
+        .await;
+        if final_refusal {
+            let refused = answer.expect_err("the client receives the admission refusal");
+            assert_eq!(refused.slug(), errors::server::read_invalid::SLUG);
+            assert_eq!(
+                refused.to_string(),
+                super::http_client::workspace_limit_error(refusal).to_string()
+            );
+        } else {
+            assert!(
+                answer?.is_none(),
+                "a busy worktree leaves discovery retryable"
+            );
+        }
+        assert_eq!(requests.load(AtomicOrdering::SeqCst), 1);
+        served.abort();
+        Ok(())
+    }
+
+    /// A retained worktree lease cannot turn a broken Git entry into a starting server (#2025).
+    #[tokio::test]
+    async fn a_broken_worktree_refuses_before_reading_its_held_election() -> TestResult {
+        let parent = tempfile::tempdir()?;
+        let main = parent.path().join("main");
+        let linked = parent.path().join("linked");
+        std::fs::create_dir(&main)?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add source");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().ok_or("worktree path")?,
+                "HEAD",
+            ],
+        );
+        let _held = claim(&linked)?;
+        std::fs::rename(&main, parent.path().join("moved"))?;
+        let refusal = super::observed(&linked)
+            .await
+            .expect_err("broken repository");
+        assert_eq!(refusal.slug(), errors::server::read_invalid::SLUG);
+        assert!(refusal.to_string().contains("git worktree repair"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_present_git_target_keeps_observation_retryable() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        std::fs::create_dir(directory.path().join("git-state"))?;
+        std::fs::write(directory.path().join(".git"), "gitdir: git-state\n")?;
+        super::observed(directory.path()).await?;
+        Ok(())
+    }
+
     /// Another starter holds the election without a document: the connect spawns nothing
     /// and waits for that holder's document, refusing once the start window closes.
     #[tokio::test(start_paused = true)]
@@ -5685,22 +5866,26 @@ mod tests {
         Ok(())
     }
 
-    /// A spawn that cannot launch is reported, and the poll still gives a concurrently
-    /// started server its window before refusing.
+    /// A launch failure reaches the client before the start poll.
     #[tokio::test(start_paused = true)]
     async fn connect_reports_a_spawn_that_cannot_launch_and_still_polls() -> TestResult {
         let directory = tempfile::tempdir()?;
         let missing = directory.path().join("missing");
-        let refusal = connect_upstream(&missing, &test_identity())
+        let started = tokio::time::Instant::now();
+        let error = connect_upstream(&missing, &test_identity())
             .await
-            .expect_err("a workspace nobody serves must exhaust the start window")
-            .mcp()
-            .tool_error(wire::ErrorPhase::Read);
-        assert_operator_refusal(&refusal);
+            .expect_err("the child cannot enter a missing folder");
+        assert!(started.elapsed() < super::START_WAIT_MAX);
+        assert_eq!(error.slug(), errors::cli::server_spawn_failed::SLUG);
+        let refusal = error.mcp().tool_error(wire::ErrorPhase::Read);
+        assert_eq!(refusal.code, crate::failure::RIFT_ERROR_CODE);
+        let data: wire::ErrorData = serde_json::from_value(refusal.data.ok_or("wire data")?)?;
+        assert_eq!(data.code, wire::ErrorCode::InternalError);
+        assert_eq!(data.retry, wire::RetryDirective::SameRequest);
         assert!(
             refusal
                 .message
-                .contains("no rift server answered for this workspace within 30s"),
+                .contains("the rift server process could not be started"),
             "{}",
             refusal.message
         );
@@ -6086,6 +6271,7 @@ mod tests {
 
     fn upstream_candidates(root: &str) -> CallToolResponse {
         let response = crate::server::candidates::SearchCandidateResponse {
+            text_revision: None,
             root: root.to_owned(),
             namespace: rift_protocol::identity::SymbolNamespace::Local,
             view: rift_protocol::symbol_read::CapturedView {
@@ -6212,11 +6398,11 @@ mod tests {
                         .arguments
                         .as_ref()
                         .and_then(|arguments| arguments.get("pattern"))
-                        .and_then(serde_json::Value::as_str)
-                        == Some("plain") =>
+                        .is_some_and(|pattern| pattern.as_str() == Some("plain")) =>
                 {
                     Ok(
                         CallToolResult::success(vec![rmcp::model::ContentBlock::text("plain")])
+                            .with_meta(Some(search_retrieval_meta(&[])))
                             .into(),
                     )
                 }
@@ -6260,7 +6446,7 @@ mod tests {
                         }}, "path":"lib.rs", "source":"fn beacon() {}", "range":{"start":0,"end":14}, "line":1}],
                         "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
                     })).expect("typed latest search result");
-                    let meta = search_retrieval_meta();
+                    let meta = search_retrieval_meta(&[None]);
                     Ok(CallToolResult::structured(
                         serde_json::to_value(answer).expect("search result"),
                     )
@@ -6330,13 +6516,17 @@ mod tests {
         })
     }
 
-    fn search_retrieval_meta() -> rmcp::model::MetaObject {
-        let mut meta = rmcp::model::MetaObject::new();
-        meta.insert("traceparent".to_owned(), json!("selected-search"));
-        meta.insert(
-            crate::server::candidates::RETRIEVAL_PUBLICATION_KEY.to_owned(),
-            json!({"state":"unread"}),
+    fn search_retrieval_meta(
+        revisions: &[Option<rift_protocol::revision::Revision>],
+    ) -> rmcp::model::MetaObject {
+        let mut result = CallToolResult::structured(json!({}));
+        crate::server::candidates::set_retrieval_publication(
+            &mut result,
+            &rift_protocol::context::PublicationAgreement::Unread,
+            revisions,
         );
+        let mut meta = result.meta.expect("retrieval publication");
+        meta.insert("traceparent".to_owned(), json!("selected-search"));
         meta
     }
 

@@ -195,6 +195,7 @@ impl Repository {
     /// Returns `revision_unknown` when the spelling resolves to nothing, and
     /// `revision_not_commit` when it names an object that is not a commit.
     pub fn resolve_named(&self, rev: &str) -> Result<NamedRevision, RiftError> {
+        self.require_history()?;
         let full_commit =
             rev.len() == FULL_COMMIT_HEX && rev.bytes().all(|b| b.is_ascii_hexdigit());
         let reference = if full_commit {
@@ -306,6 +307,12 @@ fn checkout<Failure: std::fmt::Display>(
             return worktree;
         }
     };
+    if crate::reference_format::ReferenceFormat::of(&repository)
+        .require_history()
+        .is_err()
+    {
+        return worktree;
+    }
     let mut head = match repository.head() {
         Ok(head) => head,
         Err(error) => {

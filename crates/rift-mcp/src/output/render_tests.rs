@@ -197,6 +197,7 @@ fn search_result(
     warnings: Vec<ReadWarning>,
 ) -> SearchResult {
     SearchResult {
+        text_revisions: Vec::new(),
         view: None,
         revision: None,
         results,
@@ -4493,6 +4494,46 @@ fn a_changed_submodule_is_named_by_its_folder_and_both_commits() {
         "modified | submodule vendored/lib | edited files\n",
         "  before vendored/lib | commit 1111111111111111111111111111111111111111\n",
         "  after  vendored/lib | commit 2222222222222222222222222222222222222222\n",
+    );
+    assert!(text.ends_with(rows), "{text}");
+}
+
+#[test]
+fn a_changed_file_is_named_by_its_path() {
+    use rift_protocol::change::{ChangeIdentity, ChangeKind, ContributionChange};
+    let side = |revision: &str| ChangeIdentity {
+        fqdn: None,
+        source: serde_json::from_value(json!(format!(
+            "rift://source?namespace=local{revision}&path=go.mod"
+        )))
+        .expect("source address"),
+        line: None,
+        binding: None,
+    };
+    let answer = change_answer(
+        vec![ContributionChange {
+            submodule: None,
+            unreadable_file: None,
+            unreadable_folder: None,
+            kind: ChangeKind::Modified,
+            before: Some(side("&revision=main")),
+            after: Some(side("")),
+        }],
+        rift_protocol::read::Pagination {
+            page: 1,
+            pages: 1,
+            max_results: 10,
+            total: 1,
+        },
+    );
+
+    let text = super::text_of(&rift_protocol::change::ChangeToolResult::from(answer))
+        .expect("change text");
+
+    let rows = concat!(
+        "modified | file go.mod\n",
+        "  before go.mod | rift://source?namespace=local&revision=main&path=go.mod\n",
+        "  after  go.mod | rift://source?namespace=local&path=go.mod\n",
     );
     assert!(text.ends_with(rows), "{text}");
 }

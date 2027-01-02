@@ -92,6 +92,8 @@ pub enum WorkspaceRefusal {
     Held,
     /// The workspace's common Git directory is not the one the server serves.
     Outside,
+    /// The worktree supplying server settings holds the sole place allowed by `server.workspaces = 1`.
+    MainOnly,
     /// Every place of the server is taken and every worktree it holds has a read in
     /// progress, so none can leave for the worktree asked.
     Limit {
@@ -110,6 +112,7 @@ impl WorkspaceRefusal {
             Self::Preparing => "preparing",
             Self::Held => "held",
             Self::Outside => "outside",
+            Self::MainOnly => "main_only",
             Self::Limit { .. } => "limit",
         }
     }
@@ -122,6 +125,7 @@ impl WorkspaceRefusal {
             b"preparing" => Some(Self::Preparing),
             b"held" => Some(Self::Held),
             b"outside" => Some(Self::Outside),
+            b"main_only" => Some(Self::MainOnly),
             b"limit" => Some(Self::Limit {
                 limit: count(WORKSPACE_LIMIT_HEADER)?,
                 held: count(WORKSPACE_HELD_HEADER)?,
@@ -152,6 +156,11 @@ impl WorkspaceRefusal {
             Self::Outside => {
                 "this folder is outside the repository the server serves; run the command \
                  inside a worktree of that repository"
+                    .to_owned()
+            }
+            Self::MainOnly => {
+                "the worktree supplying the server settings takes the only place allowed by server.workspaces = 1; \
+                 set server.workspaces to at least 2 to read another worktree"
                     .to_owned()
             }
             Self::Limit { limit, held } => format!(

@@ -959,3 +959,59 @@ async fn a_package_in_two_releases_keeps_the_written_and_the_found_target() -> T
     }
     Ok(())
 }
+
+/// The engine's declaring module must not hide the endpoint written by the project (#2026).
+#[tokio::test]
+async fn flows_to_a_reexport_follow_the_engine_declaration() -> TestResult {
+    use rift_protocol::mcp_flows::FlowsToolResult;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    installed_python_workspace(&root)?;
+    let site = if cfg!(windows) {
+        ".venv/Lib/site-packages"
+    } else {
+        ".venv/lib/python3.12/site-packages"
+    };
+    let core = root.join(site).join("greeting/core.py");
+    let exports = root.join(site).join("greeting/__init__.py");
+    std::fs::write(
+        core,
+        "def greet(value):\n    return value\n\ndef direct(value):\n    return value\n",
+    )?;
+    std::fs::write(exports, "from greeting.core import greet\n")?;
+    std::fs::write(
+        root.join("app.py"),
+        "from greeting import greet\nfrom greeting.core import direct\n\ndef hello():\n    return direct(greet('rift'))\n",
+    )?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    for target in [
+        "greeting#greet",
+        "greeting/core#greet",
+        "greeting/core#direct",
+    ] {
+        let address = format!("rift://symbol/python/{target}");
+        let params = serde_json::from_value(serde_json::json!({
+            "from": "rift://symbol/python/app#hello",
+            "to": address,
+        }))?;
+        let answer = server.read_flows(params).await?.0;
+        let FlowsToolResult::Flows { flows, .. } = &answer else {
+            return Err(format!("expected a flow: {answer:?}").into());
+        };
+        assert!(
+            flows.iter().any(|flow| {
+                flow.steps
+                    .first()
+                    .is_some_and(|step| step.symbol.as_str() == "rift://symbol/python/app#hello")
+                    && flow
+                        .steps
+                        .last()
+                        .is_some_and(|step| step.symbol.as_str() == address)
+            }),
+            "{target}: {answer:?}"
+        );
+    }
+    server.engine_pool().await.shutdown().await;
+    Ok(())
+}

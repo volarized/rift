@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use rift_error::{RiftError, errors};
 use rift_protocol::context::PublicationAgreement;
-use rift_protocol::read::SearchParams;
+use rift_protocol::read::{SearchParams, SearchScope};
 use rift_protocol::symbol_read::CapturedView;
 use rift_server::{RetainedViewLimits, SearchCandidateInputs, SearchCandidateMatches, SearchRows};
 use rmcp::handler::server::tool::IntoCallToolResult as _;
@@ -30,13 +30,36 @@ pub(crate) const RETRIEVAL_PUBLICATION_KEY: &str = "rift/retrieval-publication";
 pub(crate) fn set_retrieval_publication(
     result: &mut CallToolResult,
     publication: &PublicationAgreement,
+    text_revisions: &[Option<rift_protocol::revision::Revision>],
 ) {
     let value = serde_json::to_value(publication)
         .unwrap_or_else(|error| unreachable!("publication agreement serializes: {error}"));
-    result
+    let meta = result.meta.get_or_insert_with(MetaObject::new);
+    meta.insert(RETRIEVAL_PUBLICATION_KEY.to_owned(), value);
+    meta.insert(
+        "rift/retrieval-text-revisions".to_owned(),
+        serde_json::to_value(text_revisions)
+            .unwrap_or_else(|error| unreachable!("text revision serializes: {error}")),
+    );
+}
+
+pub(crate) fn retrieval_text_revisions(
+    result: &CallToolResult,
+) -> Result<Vec<Option<rift_protocol::revision::Revision>>, RiftError> {
+    let value = result
         .meta
-        .get_or_insert_with(MetaObject::new)
-        .insert(RETRIEVAL_PUBLICATION_KEY.to_owned(), value);
+        .as_ref()
+        .and_then(|meta| meta.0.get("rift/retrieval-text-revisions"))
+        .ok_or_else(|| {
+            crate::global::publication_failure(
+                rift_protocol::context::SelectionUnavailable::NoResultsFound,
+            )
+        })?;
+    serde_json::from_value(value.clone()).map_err(|_| {
+        crate::global::publication_failure(
+            rift_protocol::context::SelectionUnavailable::NoResultsFound,
+        )
+    })
 }
 
 pub(crate) fn retrieval_publication(
@@ -77,6 +100,7 @@ pub(crate) struct SearchCandidateRequest {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchCandidateResponse {
+    pub(crate) text_revision: Option<rift_protocol::revision::Revision>,
     pub(crate) root: String,
     pub(crate) namespace: rift_protocol::identity::SymbolNamespace,
     pub(crate) view: CapturedView,
@@ -406,6 +430,7 @@ impl RiftMcp {
             namespace: Some(captured.namespace),
             view: captured.view.clone(),
             revision: captured.revision,
+            text_revision: captured.text_revision,
             publication: None,
             inputs: captured.inputs,
         }];
@@ -486,6 +511,11 @@ impl RiftMcp {
             ranking.history_weight,
         )?;
         let mut result = merge_candidate_rows(params, rows, pools, weights, proceed)?;
+        result.text_revisions = pools
+            .iter()
+            .filter(|pool| params.scope != SearchScope::Global && pool.backend == "local")
+            .map(|pool| pool.text_revision.clone())
+            .collect();
         result.view = Some(view);
         Ok(rift_protocol::search_read::SearchReadResult::Results(
             Box::new(result),
@@ -686,6 +716,11 @@ impl RiftMcp {
             .reads
             .served_revision()
             .map_err(read_failure)?;
+        let text_revision = resolved
+            .published
+            .reads
+            .text_revision()
+            .map_err(read_failure)?;
         let limits = rift_server::RetainedViewLimits::for_server(
             &configuration.query,
             self.lanes.memory.limit(),
@@ -715,6 +750,7 @@ impl RiftMcp {
                 .expect("local views were checked before capture");
             views.capture_with(material, limits, |view| {
                 let answer = SearchCandidateResponse {
+                    text_revision: Some(text_revision.clone()),
                     root,
                     namespace,
                     view: view.clone(),
@@ -2092,6 +2128,42 @@ mod tests {
     }
 
     #[test]
+    fn all_scope_keeps_captured_local_text_revisions() {
+        use rift_protocol::symbol_read::{CapturedView, CapturedViewId};
+        let revision =
+            rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("revision");
+        let view = CapturedView {
+            id: CapturedViewId::parse("claims.primary").expect("view"),
+            expires_at: "2030-01-01T00:00:00Z".to_owned(),
+        };
+        let pool = crate::global::candidates::SearchCandidatePool {
+            text_revision: Some(revision.clone()),
+            namespace: None,
+            backend: "local".to_owned(),
+            root: String::new(),
+            view: view.clone(),
+            revision: None,
+            publication: None,
+            inputs: rift_server::SearchCandidateInputs::default(),
+        };
+        let params = serde_json::from_value(serde_json::json!({"query": "beacon", "scope": "all"}))
+            .expect("params");
+        let result = RiftMcp::merge_captured_query(
+            &params,
+            rift_server::SearchRows::Page,
+            &rift_protocol::configuration::RankingConfiguration::default(),
+            view,
+            &[pool],
+            &|| Ok(()),
+        )
+        .expect("merged search");
+        let rift_protocol::search_read::SearchReadResult::Results(result) = result else {
+            panic!("results");
+        };
+        assert_eq!(result.text_revisions, [Some(revision)]);
+    }
+
+    #[test]
     fn retrieval_publication_requires_explicit_valid_metadata() {
         use rift_protocol::context::{PublicationAgreement, PublicationEvidence};
         let mut result = rmcp::model::CallToolResult::structured(serde_json::json!({}));
@@ -2102,7 +2174,14 @@ mod tests {
                 PublicationEvidence::new("analyzer-v1", "corpus-v1").expect("evidence"),
             ),
         ] {
-            super::set_retrieval_publication(&mut result, &publication);
+            super::set_retrieval_publication(&mut result, &publication, &[]);
+            let revision = rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1")
+                .expect("text revision");
+            super::set_retrieval_publication(&mut result, &publication, &[Some(revision.clone())]);
+            assert_eq!(
+                super::retrieval_text_revisions(&result).expect("text metadata"),
+                vec![Some(revision)]
+            );
             let decoded = super::retrieval_publication(&result).expect("explicit publication");
             assert_eq!(
                 serde_json::to_value(decoded).expect("decoded"),

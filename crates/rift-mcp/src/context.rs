@@ -560,7 +560,7 @@ impl Checkouts {
     fn of(start: &Path) -> Result<Self, RiftError> {
         let repository = match Repository::open(start) {
             Ok(repository) => repository,
-            Err(error) if error.slug() == errors::history::unversioned::SLUG => {
+            Err(error) if rift_history::is_live_only(&error) => {
                 return Ok(Self {
                     project: None,
                     worktrees: vec![ContextWorktree::unversioned(canonical(start)?)],

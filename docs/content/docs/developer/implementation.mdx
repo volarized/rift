@@ -99,8 +99,15 @@ which leaves build metadata aside, so two builds of `0.0.45` stand level whateve
   `rift server stop` sends. The proxy waits for that server to release its election and then
   starts one from its own binary. A request the server already holds finishes first.
 - A server whose version equals the proxy's from another build, or follows it, is refused: the
-  caller receives a JSON-RPC internal error naming both identities and asking for
-  `rift server stop`.
+  caller receives a JSON-RPC internal error naming both identities. It asks to reconnect the MCP
+  client, and to run `rift server stop` if the new client is refused too. That ends the server for
+  every client. The next client to ask starts a server of its own build, which can then refuse a
+  client of another build in the same way.
+
+An update puts another program behind the path the proxy would start a server from. The proxy
+therefore compares the file's length, times and file id with those of its own start before it
+replaces or starts a server, and refuses with the advice to reconnect when they differ or the
+file is gone.
 
 The stop request carries the token the lock records, and every server mints its own, so it stops
 the one server the proxy read and never a server another proxy started after it. A proxy stops at

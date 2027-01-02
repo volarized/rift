@@ -137,7 +137,7 @@ pub fn accept_project(
 pub fn submodule_paths(root: &Path) -> Result<Vec<std::path::PathBuf>, RiftError> {
     match rift_history::Repository::open(root) {
         Ok(repository) => repository.submodule_paths(),
-        Err(error) if error.slug() == errors::history::unversioned::SLUG => Ok(Vec::new()),
+        Err(error) if rift_history::is_live_only(&error) => Ok(Vec::new()),
         Err(error) => Err(error),
     }
 }
@@ -456,6 +456,9 @@ pub struct Pruned {
     /// Bytes the repository keeps on its freelist after the prune: space a
     /// compaction returns to the file system.
     pub free_bytes: u64,
+    /// Whether the history stores were left whole because the repository's reference format
+    /// does not let Rift read which commits are in use.
+    pub history_kept: bool,
 }
 
 /// Writes each skipped checkout to the project's log without sending the
@@ -561,6 +564,7 @@ pub(crate) async fn prune_served(
 /// configuration selects. Reports `progress` as each worktree's history store is visited,
 /// counted out of the worktrees. A project outside Git prunes nothing. A linked checkout
 /// with unreadable history settings protects the entire shared history from trimming.
+/// A repository with reftable references keeps its history stores whole.
 ///
 /// # Errors
 /// Reports a refused repository or a refused configuration at `root`, a worktree whose

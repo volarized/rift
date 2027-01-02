@@ -62,6 +62,7 @@ impl ProjectCandidates {
             .pools
             .into_iter()
             .map(|pool| SavedCandidateBackend {
+                text_revision: pool.text_revision,
                 namespace: pool.namespace,
                 backend: pool.backend,
                 root: pool.root,
@@ -456,6 +457,12 @@ impl RiftProxy {
             crate::global::page_window(merged.results, params.page, limit);
         merged.view = Some(view);
         merged.revision = revision;
+        merged.text_revisions = captured
+            .pools
+            .iter()
+            .filter(|pool| params.scope != SearchScope::Global && pool.backend != "global")
+            .map(|pool| pool.text_revision.clone())
+            .collect();
         Ok((
             SearchReadResult::Results(Box::new(merged)),
             captured.publication,
@@ -536,6 +543,7 @@ impl RiftProxy {
                 return Err(invalid("scope", "named project returned global candidates").into());
             }
             pools.push(SearchCandidatePool {
+                text_revision: response.text_revision,
                 backend: name.to_owned(),
                 namespace: Some(response.namespace),
                 root: root.to_owned(),
@@ -928,6 +936,7 @@ mod tests {
 
     fn pool(backend: &str, root: &str, key: &str, expiry: &str) -> SavedCandidateBackend {
         SavedCandidateBackend {
+            text_revision: None,
             backend: backend.to_owned(),
             namespace: Some(SymbolNamespace::Local),
             root: root.to_owned(),
@@ -1045,6 +1054,7 @@ mod tests {
             }],
         });
         let mut response = SearchCandidateResponse {
+            text_revision: None,
             root: pool.root.clone(),
             namespace: SymbolNamespace::Local,
             view: pool.view.clone(),

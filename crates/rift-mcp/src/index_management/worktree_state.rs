@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rift_core::constants::RIFT_STATE_DIRECTORY;
-use rift_error::{RiftError, errors};
+use rift_error::RiftError;
 use rift_history::{Repository, WorkingTreeRows};
 
 use super::state::{disk, ensure_directory, replace_file};
@@ -148,7 +148,7 @@ fn record_file(name: Option<&str>) -> String {
 fn open_repository(root: &Path) -> Result<Option<Repository>, RiftError> {
     match Repository::open(root) {
         Ok(repository) => Ok(Some(repository)),
-        Err(error) if error.slug() == errors::history::unversioned::SLUG => Ok(None),
+        Err(error) if rift_history::is_live_only(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }
