@@ -757,11 +757,7 @@ impl RiftMcp {
     /// Replace the startup map with a ranking too large for one frame.
     pub(crate) async fn install_test_map(&self, map: resource::CachedMap) {
         let mut published = self.published.write().await;
-        let current = &published.current;
-        let mut replacement = current.at_reads(Arc::clone(&current.reads));
-        replacement.map = Arc::new(std::sync::OnceLock::from(map));
-        replacement.map_structure = Arc::clone(&current.map_structure);
-        published.current = Arc::new(replacement);
+        published.current = Arc::new(published.current.with_test_map(map));
     }
 
     /// The reads of the current publication.
@@ -17604,6 +17600,53 @@ done
         let body: serde_json::Value =
             serde_json::from_str(&resource_json_text(&answer, "rift://map")?)?;
         assert!(body["languages"].is_array(), "{body}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_folder_check_keeps_the_next_page_of_the_proxy_map() -> TestResult {
+        use rift_protocol::map::{MAP_HUBS_MAX, MapHub};
+        use rift_protocol::read::{ExactKind, SymbolAddress};
+
+        let (_directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        let mut map = server
+            .known_dependency_context()
+            .await
+            .workspace_map()
+            .clone();
+        map.hubs.clear();
+        for index in 0..=MAP_HUBS_MAX {
+            map.hubs.push(MapHub {
+                symbol: SymbolAddress::parse(&format!("rift://symbol/rust/app#item{index}"))?,
+                kind: ExactKind("function".to_owned()),
+                references: MAP_HUBS_MAX + 1 - index,
+            });
+        }
+        map.referenced_symbols = map.hubs.len();
+        let last = map.hubs.last().ok_or("missing last hub")?.clone();
+        server.install_test_map(map.into()).await;
+        let first = server.read_map("rift://map", OutputPolicy::All).await?;
+        let body: serde_json::Value =
+            serde_json::from_str(&resource_json_text(&first, "rift://map")?)?;
+        let next = body["pagination"]["next"]
+            .as_str()
+            .ok_or("missing next page")?;
+
+        // Run the whole-folder observation between pages, without waiting for the timer.
+        let validation = &assembled.context.validation;
+        validation.observe_whole_workspace()?;
+        let outcome = rebuild_workspace(
+            &assembled.context,
+            validation.take_pending(),
+            workspace_capture(),
+        )
+        .await?;
+        let second = server.read_map(next, OutputPolicy::All).await?;
+        let page: serde_json::Value = serde_json::from_str(&resource_json_text(&second, next)?)?;
+        assert_eq!(outcome, RebuildOutcome::Unchanged);
+        assert_eq!(page["revision"], body["revision"]);
+        assert_eq!(page["hubs"], json!([last]));
         Ok(())
     }
 
