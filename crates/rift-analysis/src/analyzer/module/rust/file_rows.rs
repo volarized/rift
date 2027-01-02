@@ -775,15 +775,16 @@ impl<'held> FileRows<'held> {
         let held = self.held.and_then(find);
         let declarations = held.unwrap_or_else(|| {
             WalkSteps::time(&mut self.times.declarations, || {
+                let configuration = configurations.file(path);
                 let (declared, replaced, generated, expansions) = super::file_declarations(
                     (input, file, namespace, (&rows.admitted, prelude)),
                     rows.statics.clone(),
-                    &configurations.file(path),
+                    &configuration,
                 );
                 Arc::new(Declarations {
                     rows: Arc::clone(rows),
                     prelude,
-                    imports: reexports::imports(file, namespace, &declared),
+                    imports: reexports::imports(file, namespace, &declared, &configuration),
                     declared: Arc::new(declared),
                     replaced,
                     generated,

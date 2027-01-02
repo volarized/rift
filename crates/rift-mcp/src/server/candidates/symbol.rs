@@ -696,6 +696,7 @@ impl RiftMcp {
                 .load(std::sync::atomic::Ordering::SeqCst),
             configuration: resolved.published.configuration.file_state.clone(),
             documentation: SNAPSHOT_DOCUMENTATION,
+            store: std::sync::Weak::new(),
             memory_probe: None,
             reads: std::sync::OnceLock::new(),
             changed: tokio::sync::Notify::new(),

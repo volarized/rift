@@ -33,7 +33,8 @@ use crate::static_resolution::replay::lookups::{
 pub(super) const STATED: Stage = Stage(2);
 
 /// Every table with stated rows.
-const TABLES: [TableName; 12] = [
+const TABLES: [TableName; 13] = [
+    TableName::Guarded,
     TableName::Bases,
     TableName::ConditionalModules,
     TableName::ConstantsAndStatics,
@@ -275,6 +276,7 @@ fn other_placement(table: TableName, place: u32) -> Option<usize> {
     let of_items = matches!(
         table,
         TableName::Bases
+            | TableName::Guarded
             | TableName::ConstantsAndStatics
             | TableName::Fields
             | TableName::Members
@@ -348,6 +350,7 @@ struct Structural {
 /// What one file states.
 #[derive(Debug)]
 pub(super) struct FileRows {
+    selected: bool,
     own: FileModulePaths,
     /// Its module paths in each other crate that declares it, in the order of its crate
     /// keys after the first.
@@ -367,7 +370,8 @@ pub(super) struct FileRows {
 impl PartialEq for FileRows {
     /// Equal rows, whichever allocation they were read from.
     fn eq(&self, other: &Self) -> bool {
-        self.own == other.own
+        self.selected == other.selected
+            && self.own == other.own
             && self.others == other.others
             && self.unavailable == other.unavailable
             && self.statements == other.statements
@@ -453,16 +457,18 @@ impl PlacedRows {
             for (ordinal, symbol) in (0_u32..).zip(file.facts.symbols()) {
                 used += 1;
                 let tables = Self::tables(physical, symbol);
-                let admission = conditions.at(symbol.item_range.start);
-                if tables.is_empty()
-                    || admission.admitted() != Some(true)
-                    || (test && admission.test != Some(true))
-                {
+                let admission = conditions.at(symbol.item_range.start).selected;
+                if tables.is_empty() {
                     continue;
                 }
                 let target = Target { file, symbol };
                 if let Some(mut path) = target.admitted_path().filter(|_| admitted(target)) {
                     apply_key(&mut path, key.as_ref());
+                    if admission.admitted() != Some(true) || (test && admission.test != Some(true))
+                    {
+                        state(TableName::Guarded, &path, ordinal);
+                        continue;
+                    }
                     if admission.test_only() && !test {
                         if tables.contains(&TableName::Modules) {
                             state(TableName::InactiveModules, &path, ordinal);
@@ -536,8 +542,8 @@ pub(super) struct Restated {
 }
 
 impl Restated {
-    /// What `file` states with the crate keys `keys`, unless no crate selects it as a
-    /// module file, and what it states at each placement of `placed`.
+    /// Only the guarded rows of an unselected module file can be read, by
+    /// sites that also require the module's predicates.
     pub(super) fn of<'source>(
         file: &File<'source>,
         placed: &[&'source StaticSource<'source>],
@@ -547,7 +553,7 @@ impl Restated {
         configurations: &super::RustConfigurations<'_>,
     ) -> Self {
         Self {
-            own: selected.then(|| FileRows::of(file, keys, admitted)),
+            own: Some(FileRows::of(file, keys, selected, admitted)),
             placed: PlacedRows::of(file, placed, selection, admitted, configurations),
         }
     }
@@ -605,6 +611,7 @@ impl FileRows {
     pub(super) fn of<'source>(
         file: &File<'source>,
         keys: Option<&[String]>,
+        selected: bool,
         admitted: &impl Fn(Target<'source>) -> bool,
     ) -> Self {
         let document = file.document;
@@ -640,8 +647,12 @@ impl FileRows {
             let Some(path) = target.admitted_path() else {
                 continue;
             };
-            if let Some(emission) = Self::select(file, target) {
-                let admission = file.admission_at(symbol.item_range.start);
+            let admission = file.admission_at(symbol.item_range.start);
+            let active = admission.admitted();
+            if (!selected || active != Some(true)) && !file.skip_site(symbol.item_range) {
+                stating.guarded(symbol, ordinal, &path, !selected || active == Some(false));
+            }
+            if selected && let Some(emission) = Self::select(file, target, active) {
                 if own_key.is_some_and(|key| super::test_build::is_test(key))
                     && admission.test != Some(true)
                 {
@@ -666,11 +677,14 @@ impl FileRows {
                 stating.state(symbol, ordinal, &path, emission, test_only);
             }
         }
-        stating.state_bases();
+        if selected {
+            stating.state_bases();
+        }
         used += stating.structural.len();
         stating.unavailable.sort_unstable();
         stating.unavailable.dedup();
         Self {
+            selected,
             own: stating.own.finish(),
             others: stating
                 .others
@@ -693,9 +707,13 @@ impl FileRows {
         }
     }
 
-    fn select<'source>(file: &File<'source>, target: Target<'source>) -> Option<Emission> {
+    fn select<'source>(
+        file: &File<'source>,
+        target: Target<'source>,
+        active: Option<bool>,
+    ) -> Option<Emission> {
         let symbol = target.symbol;
-        if file.inactive(symbol.item_range) {
+        if active == Some(false) {
             return RustSymbolKind::Module
                 .matches(symbol.kind)
                 .then_some(Emission {
@@ -703,7 +721,7 @@ impl FileRows {
                     conditional: false,
                 });
         }
-        let conditional = file.conditional(symbol.item_range);
+        let conditional = active != Some(true);
         let action = match symbol.kind {
             text if RustSymbolKind::Impl.matches(text) && structural_owner(target) => {
                 Action::Structural
@@ -830,6 +848,28 @@ struct Stating<'keys> {
 }
 
 impl Stating<'_> {
+    /// Keep a physical definition for a site under the same guard, without
+    /// installing it as an ordinary name, export or method.
+    fn guarded(&mut self, symbol: &SyntaxSymbol, ordinal: u32, path: &[String], add_scope: bool) {
+        if RustSymbolKind::Impl.matches(symbol.kind) {
+            return;
+        }
+        let mut path = path.to_vec();
+        apply_key(&mut path, self.own_key);
+        self.statements.push(Statement {
+            table: TableName::Guarded,
+            key: PathKey::new(&path),
+            ordinal,
+            place: 0,
+        });
+        if add_scope
+            && RustSymbolKind::Module.matches(symbol.kind)
+            && let Some(body) = symbol.body_range
+        {
+            self.own.inline.push(InlineModule::new(path, body));
+        }
+    }
+
     /// States the declaration at `path` under each crate key of its file: in the module
     /// paths of each other crate that declares the file, then under the own key.
     fn state(
@@ -1353,7 +1393,7 @@ impl StatedRows {
         let contributors = self.contributors_at(table, key)?;
         let cells: Option<Vec<Cell>> = match table {
             TableName::Bases | TableName::ConditionalModules | TableName::InactiveModules => None,
-            TableName::Methods => {
+            TableName::Methods | TableName::Guarded => {
                 let methods = contributors.as_slice();
                 std::iter::once(Some(Cell::Count(methods.len())))
                     .chain(methods.iter().map(declared))
@@ -1388,7 +1428,8 @@ impl StatedRows {
         };
         let base = |rows: &Self, path: &ProjectPath| {
             let rows = rows.files.get(path)?;
-            Some(bases(std::slice::from_ref(&rows.own)))
+            rows.selected
+                .then(|| bases(std::slice::from_ref(&rows.own)))
         };
         let contexts = |rows: &Self, path: &ProjectPath| {
             let rows = rows.files.get(path)?;
@@ -1630,6 +1671,97 @@ impl<'source> Namespaces<'source> {
         self.sources().bind(table, by)
     }
 
+    fn guarded_candidates(&self, path: &[String]) -> impl Iterator<Item = Target<'source>> + '_ {
+        let row = self.stated.row(TableName::Guarded, path);
+        record_row(TableName::Guarded.into(), path, row.map(address), |_| {});
+        row.into_iter()
+            .flat_map(|(_, by)| by.as_slice())
+            .filter_map(|contributor| self.bind(TableName::Guarded, contributor))
+    }
+
+    /// The enabled definition cannot stand for a caller outside the build
+    /// if a different definition of the same item could apply there.
+    pub(in crate::static_resolution) fn has_alternative(
+        &self,
+        target: Target<'source>,
+        possible: impl Fn(&crate::static_resolution::conditional_rust::Gate) -> bool,
+    ) -> bool {
+        let Some(path) = self.key_path(target) else {
+            return false;
+        };
+        self.guarded_candidates(&path).any(|other| {
+            other.symbol.kind == target.symbol.kind
+                && !super::same_declaration(target, other)
+                && self
+                    .source_files
+                    .get(other.file.path.as_str())
+                    .and_then(|owner| owner.guard(other.symbol.item_range.start))
+                    .is_some_and(&possible)
+        })
+    }
+
+    /// Ask for the whole row even when none of today's declarations
+    /// matches. A new alternative, or an edit of an existing predicate,
+    /// can change the answer.
+    pub(super) fn guarded(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        path: &[String],
+        table: TableName,
+    ) -> Stated<'source> {
+        let Some(source) = file.guard(position) else {
+            return Stated::Missing;
+        };
+        let mut result = Stated::Missing;
+        for target in self.guarded_candidates(path) {
+            let declared = if std::ptr::eq(file.document, target.file) {
+                file
+            } else {
+                let Some(other) = self.source_files.get(target.file.path.as_str()) else {
+                    continue;
+                };
+                other
+            };
+            let symbol = target.symbol;
+            if !declared
+                .guard(symbol.item_range.start)
+                .is_some_and(|required| source.permits(required))
+            {
+                continue;
+            }
+            let matches = match table {
+                TableName::Modules => RustSymbolKind::Module.matches(symbol.kind),
+                TableName::Types => {
+                    (symbol.kinds.contains(&SymbolKind::Type)
+                        || RustSymbolKind::Module.matches(symbol.kind))
+                        && declared.is_module_item(symbol)
+                }
+                TableName::Values => {
+                    RustSymbolKind::Variant.matches(symbol.kind)
+                        || symbol.kinds.contains(&SymbolKind::Callable)
+                            && declared.is_module_item(symbol)
+                }
+                TableName::ConstantsAndStatics => {
+                    (RustSymbolKind::Constant.matches(symbol.kind)
+                        || RustSymbolKind::Static.matches(symbol.kind))
+                        && declared.is_module_item(symbol)
+                }
+                TableName::Fields => RustSymbolKind::Field.matches(symbol.kind),
+                TableName::Members => symbol.container.is_some(),
+                TableName::Methods => inherent_member(declared, symbol).is_some(),
+                _ => false,
+            };
+            if matches {
+                if !matches!(result, Stated::Missing) {
+                    return Stated::Ambiguous;
+                }
+                result = Stated::Declared(target);
+            }
+        }
+        result
+    }
+
     /// The declaration `table` names at `path`.
     pub(super) fn stated(&self, table: TableName, path: &[String]) -> Stated<'source> {
         let stated = self.stated_at(table, path, path);
@@ -1697,7 +1829,15 @@ impl<'source> Namespaces<'source> {
     pub(super) fn own_modules(&self, path: &str) -> Option<&FileModulePaths> {
         let found = self.stated.files.find(|held| held.as_str().cmp(path));
         record_row(TableName::Files.into(), path, found.map(address), |_| {});
-        found.map(|(_, rows)| &rows.own)
+        found
+            .filter(|(_, rows)| rows.selected)
+            .map(|(_, rows)| &rows.own)
+    }
+
+    /// Unlike ordinary names, scopes inside a guarded body are physical.
+    pub(super) fn physical_modules(&self, path: &str) -> Option<&FileModulePaths> {
+        super::record_declarations(path);
+        self.stated.files.get(path).map(|rows| &rows.own)
     }
 
     /// The module paths of the file at `path` in each other crate that declares it.
@@ -1754,6 +1894,7 @@ mod tests {
             place,
         });
         let own = FileRows {
+            selected: true,
             own: FileModulePaths::new(vec!["app".to_owned()], Vec::new()),
             others: Vec::new(),
             unavailable: Box::default(),

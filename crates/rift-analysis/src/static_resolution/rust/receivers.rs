@@ -874,7 +874,7 @@ impl<'source> Namespaces<'source> {
                 continue;
             }
             path.push(member.to_owned());
-            for visible in self.visible_methods(at, self.candidate_methods(&path)?, work)? {
+            for visible in self.visible_methods(at, self.candidate_methods(at, &path)?, work)? {
                 let method = visible.method;
                 let mut references = match self_kind(method.target)? {
                     SelfKind::Value => Vec::new(),

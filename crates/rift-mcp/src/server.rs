@@ -4792,6 +4792,7 @@ impl RiftMcp {
             policy,
             configuration: resolved.published.configuration.file_state.clone(),
             documentation,
+            store: std::sync::Weak::new(),
             memory_probe: None,
             reads: std::sync::OnceLock::new(),
             changed: tokio::sync::Notify::new(),

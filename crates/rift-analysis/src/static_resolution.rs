@@ -39,6 +39,8 @@ mod typescript_inline_imports;
 mod typescript_property_selectors;
 
 pub(crate) use rust::sorted_map::SortedMap;
+#[cfg(test)]
+pub(crate) use tests::PRIMARY_VISITED;
 
 use declarations::Declarations;
 use javascript_parameters::{ParameterReads, ScopedParameterReads};
@@ -134,6 +136,10 @@ pub(crate) struct StaticOccurrence {
 pub(crate) struct StaticResolution {
     /// A stopped pass must never become part of a publication.
     pub(crate) cancelled: bool,
+    /// Publish this pass, but ask its unanswered questions again at the next build.
+    pub(crate) limited: bool,
+    /// An overlay may take all Rust rows from the base only if those lookups finished.
+    pub(crate) rust_limited: bool,
     pub(crate) occurrences: OccurrenceRows,
     /// Syntactic local candidates proved to be imported constant patterns.
     pub(crate) rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
@@ -551,19 +557,29 @@ fn resolve_by_prepared<'source>(
     let Some((index, succession)) = rift_tracing::traced!(
         component = "analysis",
         operation = "analysis.static_prepare",
-        { Index::new_prepared(graph, documents, namespace, &mut work, previous, None) }
+        { Index::new_prepared(graph, documents, namespace, &mut work, previous) }
     ) else {
+        let cancelled = namespace.cancelled();
+        if !cancelled && !edge_calls.is_empty() {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.static_prepare",
+                files = edge_calls.len(),
+                "Could not prepare static analysis. No static edges are available for these files"
+            );
+        }
         for coverage in edge_calls.values_mut() {
             coverage.unavailable = true;
         }
         let unavailable = StaticResolution {
-            cancelled: namespace.cancelled(),
+            cancelled,
             edge_calls,
             ..StaticResolution::default()
         };
         return unavailable;
     };
     let mut resolution = StaticResolution {
+        limited: index.python.limited,
         unavailable_sources: index.unavailable_sources,
         edge_calls,
         ..StaticResolution::default()
@@ -596,8 +612,9 @@ fn resolve_late<'source>(
     mut resolution: StaticResolution,
 ) -> StaticResolution {
     append_deferred_ecmascript(&mut resolution);
-    resolve_rust_late(index, shared, namespace, &mut work, &mut resolution);
-    index.resolve_conditional_rust(&mut work, &mut resolution);
+    if !index.leaves_rust_to_base() {
+        resolve_rust_late(index, shared, namespace, &mut work, &mut resolution);
+    }
     external::admit_declared(&index.owners, &mut resolution.external);
     resolution.python_comprehension_start =
         resolution.append_python_rows(PythonStage::Comprehensions);
@@ -896,6 +913,16 @@ struct Work {
     jvm: jvm::Guard,
 }
 
+impl crate::resolution_budget::Scratch {
+    fn at(&mut self, bytes: usize, file: &File<'_>, range: ByteRange) -> Option<()> {
+        self.reserve(
+            bytes,
+            file.document.path.as_str(),
+            file.text(range).unwrap_or_default(),
+        )
+    }
+}
+
 impl Work {
     fn new() -> Self {
         Self {
@@ -935,7 +962,9 @@ impl Work {
                 file.document.path.as_str().as_ptr() as usize,
                 range,
             );
-            if scratch.take(5 * std::mem::size_of_val(&key)).is_none()
+            if scratch
+                .at(5 * std::mem::size_of_val(&key), file, range)
+                .is_none()
                 || !self.javascript_active.insert(key)
             {
                 break None;
@@ -970,7 +999,7 @@ impl Work {
             file.document.path.as_str().as_ptr() as usize,
             range,
         );
-        self.scratch.take(0)?;
+        self.scratch.ready()?;
         if !self.javascript_active.insert(key) {
             return None;
         }
@@ -979,17 +1008,46 @@ impl Work {
         result
     }
 
-    fn python_lookup<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+    /// Only start a retry at an outer question, where no suspended caller
+    /// depends on a cached answer to make progress.
+    fn with_cached_answers<T>(&mut self, mut read: impl FnMut(&mut Self) -> T) -> T {
+        if !self.scratch.is_empty() {
+            if let Some(result) = crate::resolution_budget::Lookup::try_cached(|| read(self)) {
+                return result;
+            }
+            self.discard_answers();
+        }
+        read(self)
+    }
+
+    fn discard_answers(&mut self) {
+        self.javascript_reads = javascript_lookups::Reads::default();
+        self.python_reads.discard();
+        self.scratch = crate::resolution_budget::Scratch::new();
+    }
+
+    fn python_lookup<T>(&mut self, mut lookup: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
         if self.python_reads.waits() {
             return None;
         }
-        self.scratch.take(0)?;
+        self.scratch.ready()?;
+        let attempt = crate::resolution_budget::Lookup::start();
         self.python_depth += 1;
-        let result = lookup(self);
+        let result = if self.python_depth == 1 {
+            self.with_cached_answers(lookup)
+        } else {
+            lookup(self)
+        };
         self.python_depth -= 1;
+        if attempt.refused() {
+            if self.python_depth == 0 {
+                self.discard_answers();
+            }
+            return None;
+        }
         if self.python_depth == 0 {
             let incomplete = self.python_reads.refusals.cuts != 0;
-            self.python_reads.end();
+            self.python_reads.end(&mut self.scratch);
             if incomplete {
                 return None;
             }
@@ -1001,18 +1059,22 @@ impl Work {
     /// on it states none.
     fn python_expression<T>(
         &mut self,
-        file: &str,
-        mut range: ByteRange,
+        file: &File<'_>,
+        range: ByteRange,
         mut lookup: impl FnMut(&mut Self, ByteRange, &mut Option<ByteRange>) -> Option<T>,
     ) -> Option<T> {
         // Keep aliases active until the last expression answers. A long chain
         // spends scratch space, without a stack frame per assignment.
         self.python_lookup(|work| {
+            let mut range = range;
             let mut active = Vec::new();
             let mut scratch = crate::resolution_budget::Scratch::new();
             let result = loop {
-                let key = (file.as_ptr() as usize, range);
-                if scratch.take(5 * std::mem::size_of_val(&key)).is_none() {
+                let key = (file.document.path.as_str().as_ptr() as usize, range);
+                if scratch
+                    .at(5 * std::mem::size_of_val(&key), file, range)
+                    .is_none()
+                {
                     break None;
                 }
                 if !work.python_expressions.insert(key) {
@@ -1153,6 +1215,13 @@ type ScopedBindings<'source> = EnclosingDefinitions<Vec<&'source StaticBinding>>
 /// through its scopes, so a lookup costs the scopes around the position.
 const SCANNED_BINDINGS_MAX: usize = 16;
 
+/// Keep the selected configuration separate from the builds in which the item can occur.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ItemCondition {
+    selected: crate::analyzer::module::RustAdmission,
+    builds: crate::analyzer::module::RustAdmission,
+}
+
 /// The contribution that stands for a member declared several times (D38): one declaration
 /// beside members assigned to its class (`on: Handler` and `this.on = ...`), or members
 /// assigned only. Any other repetition, such as overloads, stays ambiguous.
@@ -1194,6 +1263,9 @@ struct File<'source> {
     /// The shipped language of `document`, read once for every lookup in the file.
     language: Option<ShippedLanguage>,
     facts: &'source StaticFacts,
+    /// The nearest package directory, borrowed from the importing path. A fresh
+    /// selection starts empty even when it carries the previous file's facts.
+    javascript_package: OnceLock<Option<&'source str>>,
     /// The other crate, by its position among the file's crate keys after the first, whose
     /// module tree this reading of a Rust file follows; `None` reads it in its own crate.
     rust_crate_context: Option<usize>,
@@ -1201,6 +1273,8 @@ struct File<'source> {
     rust_placement: OnceLock<crate::analyzer::module::RustAdmission>,
     /// Effective conditions by boundary, also for carried files without lookup tables.
     rust_admissions: OnceLock<rust::Admissions>,
+    /// The conditions around written sites, including the module declaring this file.
+    rust_guards: OnceLock<Box<conditional_rust::Scopes>>,
     /// Rust modules this file's conditional item chains declare, with their admission.
     chain_modules: BTreeMap<&'source str, crate::analyzer::module::RustAdmission>,
     /// Ordered textual macro definitions, scope changes and opaque arguments.
@@ -1221,7 +1295,7 @@ struct File<'source> {
     carried: Option<Carried>,
     // Most carried files need no lookups. Keep the table storage out of
     // both the parallel preparation results and the ordered file map.
-    tables: OnceLock<Arc<FileTables<'source>>>,
+    tables: OnceLock<Box<FileTables<'source>>>,
 }
 
 /// What an unchanged file takes over instead of its tables.
@@ -1243,8 +1317,7 @@ impl std::ops::DerefMut for File<'_> {
         if self.tables.get().is_none() {
             self.tables = OnceLock::from(self.carried_tables());
         }
-        Arc::get_mut(self.tables.get_mut().expect("file tables just built"))
-            .expect("only finished tables are shared")
+        self.tables.get_mut().expect("file tables just built")
     }
 }
 
@@ -1392,7 +1465,7 @@ struct FileTables<'source> {
     exports: Option<javascript_exports::ExportBindings<'source>>,
     member_writes: MemberWrites<'source>,
     unknown_member_writes: BTreeSet<Option<&'source str>>,
-    conditions: Vec<(ByteRange, crate::analyzer::module::RustAdmission)>,
+    conditions: Vec<(ByteRange, ItemCondition)>,
     /// The places of the heritage edges in the file, in the order of the declarations the
     /// edges start at. Built by the first lookup, like `implementations`.
     heritage: OnceLock<Vec<usize>>,
@@ -1402,29 +1475,45 @@ struct FileTables<'source> {
 type MemberWrites<'source> =
     BTreeMap<(ByteRange, Option<std::borrow::Cow<'source, str>>), Option<u64>>;
 
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct WriteTarget<'source> {
+    /// A constructor or prototype write can replace any property.
+    property: Option<&'source str>,
+    /// Start of the only possible declaration, or a receiver that needs resolution.
+    owner: Option<u64>,
+}
+
 #[derive(Default)]
 struct AssignmentTargets<'source> {
     names: BTreeSet<&'source str>,
     /// Start offsets of the writes to each plain name.
     name_writes: BTreeMap<&'source str, Vec<u64>>,
     members: BTreeSet<(&'source str, std::borrow::Cow<'source, str>)>,
-    /// Named writes by property and then assignment ordinal. A write to
-    /// the constructor or prototype matters to every property and sorts first.
-    member_writes: Vec<(Option<&'source str>, usize)>,
+    /// Assignment ordinals in source order within each target.
+    member_writes: Vec<(WriteTarget<'source>, usize)>,
     unknown: bool,
 }
 
 impl<'source> AssignmentTargets<'source> {
-    fn add(&mut self, target: &'source str, start: u64, ordinal: usize) {
+    fn add(
+        &mut self,
+        target: &'source str,
+        start: u64,
+        ordinal: usize,
+        owner: impl FnOnce(&str) -> Option<u64>,
+    ) {
         let target = target.trim();
         if target.starts_with('(') || target.contains(['[', ']', '\\', '/']) {
             self.unknown = true;
         }
-        if let Some((_, Some(property))) = written_member(target) {
+        if let Some((receiver, Some(property))) = written_member(target) {
             use rift_syntax::EcmaScriptWellKnownName::{Constructor, Prototype};
             let specific = property != Constructor.as_str() && property != Prototype.as_str();
-            self.member_writes
-                .push((specific.then_some(property), ordinal));
+            let key = WriteTarget {
+                property: specific.then_some(property),
+                owner: owner(receiver),
+            };
+            self.member_writes.push((key, ordinal));
         }
         let Some((receiver, path)) = target.split_once('.') else {
             self.names.insert(target);
@@ -1437,23 +1526,32 @@ impl<'source> AssignmentTargets<'source> {
         }
     }
 
-    /// Merge the writes specific to this member with the ones that can
-    /// replace any member. Preserve the order of the original lookups.
-    fn writes_to(&self, member: &str) -> impl Iterator<Item = usize> + '_ {
+    /// A write can apply to one property or all of them, and to one receiver
+    /// or several. Merge the four runs by ordinal so resolution asks the same
+    /// questions in the same order up to the first replacement.
+    fn writes_to(&self, member: &str, owner: u64) -> impl Iterator<Item = usize> + '_ {
         let rows = &self.member_writes;
-        let (shared, named) = rows.split_at(rows.partition_point(|(key, _)| key.is_none()));
-        let start = named.partition_point(|(key, _)| *key < Some(member));
-        let rest = &named[start..];
-        let count = rest.partition_point(|(key, _)| *key == Some(member));
-        let mut specific = rest[..count].iter().peekable();
-        let mut common = shared.iter().peekable();
+        let mut runs = [
+            (None, None),
+            (None, Some(owner)),
+            (Some(member), None),
+            (Some(member), Some(owner)),
+        ]
+        .map(|(property, owner)| {
+            let target = WriteTarget { property, owner };
+            let start = rows.partition_point(|(key, _)| *key < target);
+            let rest = &rows[start..];
+            let count = rest.partition_point(|(key, _)| *key == target);
+            &rest[..count]
+        });
         std::iter::from_fn(move || {
-            match (specific.peek(), common.peek()) {
-                (Some(a), Some(b)) if a.1 < b.1 => specific.next(),
-                (_, Some(_)) => common.next(),
-                _ => specific.next(),
-            }
-            .map(|&(_, ordinal)| ordinal)
+            let run = runs
+                .iter_mut()
+                .filter(|run| !run.is_empty())
+                .min_by_key(|run| run[0].1)?;
+            let (&(_, ordinal), rest) = run.split_first()?;
+            *run = rest;
+            Some(ordinal)
         })
     }
 }
@@ -1673,14 +1771,17 @@ impl<'source> File<'source> {
     fn read_conditions(
         &self,
         configuration: Option<&crate::analyzer::module::RustConfiguration<'_>>,
-    ) -> Vec<(ByteRange, crate::analyzer::module::RustAdmission)> {
+    ) -> Vec<(ByteRange, ItemCondition)> {
         let mut conditions = Vec::new();
         for item in self.facts.conditional_items() {
             conditions.push((
                 item.range,
                 self.text(item.attribute)
                     .zip(configuration)
-                    .map(|(text, configuration)| configuration.readings(text))
+                    .map(|(text, configuration)| ItemCondition {
+                        selected: configuration.readings(text),
+                        builds: configuration.possible_builds(text),
+                    })
                     .unwrap_or_default(),
             ));
         }
@@ -1698,9 +1799,11 @@ impl<'source> File<'source> {
             document,
             language: document.language(),
             facts,
+            javascript_package: OnceLock::new(),
             rust_crate_context: None,
             rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
+            rust_guards: OnceLock::new(),
             chain_modules: BTreeMap::new(),
             rust_macro_scopes: OnceLock::new(),
             implementations: OnceLock::new(),
@@ -1728,9 +1831,11 @@ impl<'source> File<'source> {
             document,
             language,
             facts,
+            javascript_package: OnceLock::new(),
             rust_crate_context: None,
             rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
+            rust_guards: OnceLock::new(),
             chain_modules: BTreeMap::new(),
             rust_macro_scopes: OnceLock::new(),
             implementations: OnceLock::new(),
@@ -1738,13 +1843,13 @@ impl<'source> File<'source> {
             rust_headers: OnceLock::new(),
             prepared: 0,
             carried: None,
-            tables: OnceLock::from(Arc::new(FileTables::empty(primary_reference_count, python))),
+            tables: OnceLock::from(Box::new(FileTables::empty(primary_reference_count, python))),
         }
     }
 
     /// The tables of a carried file. They are those the previous publication built, because
     /// the text, the facts and everything admitted of the file are the same.
-    fn carried_tables(&self) -> Arc<FileTables<'source>> {
+    fn carried_tables(&self) -> Box<FileTables<'source>> {
         let carried = self.carried.as_ref();
         let carried = carried.expect("the tables of any other file are built with it");
         // The declarations are admitted one by one in source order, as they were before.
@@ -1771,6 +1876,7 @@ impl<'source> File<'source> {
         self.index_python_deletions(work)?;
         self.index_bindings(work)?;
         self.index_symbols(admitted_binding, work, previous)?;
+        self.index_written_types(work)?;
         self.index_javascript_members(work)?;
         self.callbacks = javascript_callbacks::Callbacks::index(self.facts, work);
         Some(())
@@ -1872,7 +1978,7 @@ impl<'source> File<'source> {
                 continue;
             }
             work.charge();
-            if self.inactive(binding.name) {
+            if self.skip_site(binding.name) {
                 continue;
             }
             let name = self.text(binding.name)?;
@@ -1950,7 +2056,7 @@ impl<'source> File<'source> {
             }
             self.index_python_operations(work);
         }
-        self.index_written_types(work)
+        Some(())
     }
 
     fn index_python_operations(&mut self, work: &mut Work) {
@@ -2019,12 +2125,16 @@ impl<'source> File<'source> {
             work.charge();
             self.type_signatures.insert(signature);
         }
+        let mut assignments = AssignmentTargets::default();
         for (ordinal, range) in self.facts.assignments().iter().enumerate() {
             work.charge();
             let target = self.text(*range)?;
-            self.assignments.add(target, range.start, ordinal);
+            assignments.add(target, range.start, ordinal, |receiver| {
+                self.javascript_write_owner(receiver)
+            });
         }
-        self.assignments.member_writes.sort_unstable();
+        assignments.member_writes.sort_unstable();
+        self.assignments = assignments;
         Some(())
     }
 
@@ -2231,7 +2341,7 @@ impl<'source> File<'source> {
                 package_bindings.push(ordinal);
                 continue;
             }
-            if self.inactive(symbol.item_range) {
+            if self.skip_site(symbol.item_range) {
                 continue;
             }
             work.charge();
@@ -2851,9 +2961,7 @@ struct Index<'source> {
     graph: &'source NormalizedGraph,
     provider: ProviderId,
     files: replay::Files<'source>,
-    /// Conditional sites, grouped by the predicates that admit them.
-    rust_conditions: OnceLock<conditional_rust::Selection>,
-    /// All selected crate roots, found on first use.
+    /// The root of the selected library, found on first use.
     rust_library_root: OnceLock<rust::RustLibraryRoot<'source>>,
     /// Built in preparation, or on first use when an earlier publication carries the
     /// Rust results.
@@ -2862,7 +2970,7 @@ struct Index<'source> {
     rust_input: ModulePlacementInput<'source>,
     /// The files whose rows the caller reads from the earlier publication, set before
     /// the first file is resolved. Unset, every file is resolved.
-    left_to_base: OnceLock<BTreeSet<&'source str>>,
+    left_to_base: OnceLock<LeftToBase<'source>>,
     /// The earlier tables a namespace build on first use reuses.
     rust_prior: replay::RustTables,
     /// The work charged while preparing Rust namespaces.
@@ -2893,6 +3001,13 @@ struct Index<'source> {
     performed: std::sync::atomic::AtomicUsize,
 }
 
+#[derive(Default)]
+struct LeftToBase<'source> {
+    paths: BTreeSet<&'source str>,
+    /// Leave shared Rust sources to the base as well.
+    all_rust: bool,
+}
+
 /// The Rust namespaces of one preparation, built now or deferred to first use.
 struct RustPreparation<'source> {
     namespaces: OnceLock<rust::Namespaces<'source>>,
@@ -2916,7 +3031,6 @@ impl<'source> RustPreparation<'source> {
         admitted_binding: &(impl Fn(Target<'source>) -> bool + Sync),
         work: &mut Work,
         previous: Option<&StaticReplay>,
-        assumption: Option<(&Index<'source>, &crate::analyzer::module::RustRequirements)>,
     ) -> Option<Self> {
         let carried = previous
             .and_then(|previous| previous.rust_carry_for(graph, files, (namespace, shared)));
@@ -2941,24 +3055,11 @@ impl<'source> RustPreparation<'source> {
                     component = "analysis",
                     operation = "analysis.static_rust_changes",
                     {
-                        if let Some((parent, required)) = assumption {
-                            let changed = files
-                                .iter()
-                                .filter_map(|(&path, file)| {
-                                    let original = parent.files.0.get(path)?;
-                                    (file.states() != original.states()
-                                        || parent.changes_shared_conditions(original, required))
-                                    .then(|| file.document.path.clone())
-                                })
-                                .collect();
-                            parent.rust().before_assumption(changed)
-                        } else {
-                            previous
-                                .and_then(|previous| {
-                                    previous.rust_tables_for(graph, files, (namespace, shared))
-                                })
-                                .unwrap_or_default()
-                        }
+                        previous
+                            .and_then(|previous| {
+                                previous.rust_tables_for(graph, files, (namespace, shared))
+                            })
+                            .unwrap_or_default()
                     }
                 );
                 rift_tracing::traced!(
@@ -2966,15 +3067,7 @@ impl<'source> RustPreparation<'source> {
                     operation = "analysis.static_rust_file_tables",
                     { Self::read_headers(files, previous.keeps_files()) }
                 );
-                rust::Namespaces::new(
-                    files,
-                    shared,
-                    namespace,
-                    admitted_binding,
-                    work,
-                    previous,
-                    assumption.map(|(_, required)| Arc::new(required.clone())),
-                )
+                rust::Namespaces::new(files, shared, namespace, admitted_binding, work, previous)
             }
         )?;
         Some(Self {
@@ -3029,7 +3122,7 @@ impl<'source> Index<'source> {
         namespace: &ModulePlacementInput<'source>,
         work: &mut Work,
     ) -> Option<Self> {
-        let (index, _) = Self::new_prepared(graph, documents, namespace, work, None, None)?;
+        let (index, _) = Self::new_prepared(graph, documents, namespace, work, None)?;
         Some(index)
     }
 
@@ -3043,7 +3136,6 @@ impl<'source> Index<'source> {
         namespace: &ModulePlacementInput<'source>,
         work: &mut Work,
         previous: Option<&StaticReplay>,
-        assumption: Option<(&Self, &crate::analyzer::module::RustRequirements)>,
     ) -> Option<(Self, replay::Succession)> {
         let provider = ProviderId::new(SYNTAX_PROVIDER_ID).ok();
         let syntax_publication = provider
@@ -3063,17 +3155,13 @@ impl<'source> Index<'source> {
             component = "analysis",
             operation = "analysis.static_files",
             {
-                if let Some((parent, required)) = assumption {
-                    parent.assumed_files(required, &admitted_binding, work)
-                } else {
-                    preparation::PreparedFiles::new(
-                        documents.0,
-                        &configurations,
-                        &admitted_binding,
-                        work,
-                        (previous, carrier.as_ref()),
-                    )
-                }
+                preparation::PreparedFiles::new(
+                    documents.0,
+                    &configurations,
+                    &admitted_binding,
+                    work,
+                    (previous, carrier.as_ref()),
+                )
             }
         )?;
         let files = Arc::new(files);
@@ -3084,7 +3172,6 @@ impl<'source> Index<'source> {
             &admitted_binding,
             work,
             previous,
-            assumption,
         )?;
         let held = previous.and_then(StaticReplay::manifest_files);
         let manifest_files = manifest_files::ManifestFiles::captured(namespace, held);
@@ -3103,17 +3190,12 @@ impl<'source> Index<'source> {
         );
         let held = previous.zip(manifest_files.as_ref());
         let held = held.and_then(|(previous, files)| previous.package_owners(files));
-        let owners = external::Owners::new(
-            namespace,
-            work,
-            held.or_else(|| assumption.map(|(parent, _)| &parent.owners.packages)),
-        )?;
+        let owners = external::Owners::new(namespace, work, held)?;
         let mut index = Self {
             graph,
             jvm: replay::jvm::Names::default(),
             provider: provider?,
             files: replay::Files(files),
-            rust_conditions: OnceLock::new(),
             rust_library_root: OnceLock::new(),
             rust_namespaces: rust.namespaces,
             rust_input: *namespace,
@@ -3133,18 +3215,24 @@ impl<'source> Index<'source> {
             #[cfg(test)]
             performed: std::sync::atomic::AtomicUsize::new(0),
         };
+        let succession = index.prepare_replay(previous, work)?;
+        Some((index, succession))
+    }
+
+    fn prepare_replay(
+        &mut self,
+        previous: Option<&StaticReplay>,
+        work: &mut Work,
+    ) -> Option<replay::Succession> {
         let mut succession = previous
-            .map(|previous| previous.succession(&index, documents.1))
+            .map(|previous| previous.succession(self, self.rust_shared))
             .unwrap_or_default();
-        let jvm = replay::jvm::Names::prepare(&index, previous);
-        index.jvm = jvm;
-        replay::python::prepare(&mut index, previous, &mut succession, work, &|| {
+        self.jvm = replay::jvm::Names::prepare(self, previous);
+        let namespace = self.rust_input;
+        replay::python::prepare(self, previous, &mut succession, work, &|| {
             namespace.cancelled()
         });
-        if namespace.cancelled() {
-            return None;
-        }
-        Some((index, succession))
+        (!namespace.cancelled()).then_some(succession)
     }
 
     fn admitted_binding(
@@ -3195,7 +3283,6 @@ impl<'source> Index<'source> {
                             &admitted,
                             &mut work,
                             self.rust_prior.prepared(),
-                            None,
                         )
                     })
                 }
@@ -3242,7 +3329,11 @@ impl<'source> Index<'source> {
     fn leaves_to_base(&self, path: &ProjectPath) -> bool {
         self.left_to_base
             .get()
-            .is_some_and(|left| left.contains(path.as_str()))
+            .is_some_and(|left| left.paths.contains(path.as_str()))
+    }
+
+    fn leaves_rust_to_base(&self) -> bool {
+        self.left_to_base.get().is_some_and(|left| left.all_rust)
     }
 
     /// Settles which files stay with the base, and which of them take the present places of
@@ -3261,7 +3352,7 @@ impl<'source> Index<'source> {
             .files
             .values()
             .map(|file| file.document.path)
-            .filter(|path| left.contains(path.as_str()))
+            .filter(|path| left.paths.contains(path.as_str()))
             .cloned()
             .collect();
         let placed_again = settled.intersection(&resolution.left_to_base);
@@ -3280,10 +3371,12 @@ impl<'source> Index<'source> {
         let budget = crate::ResolutionBudget::current();
         let resolve = |file: &&File<'source>| {
             budget.ready()?;
-            Some(budget.enter(|| match replay {
-                Some(replay) => replay.file(file, edge_calls),
-                None => {
-                    replay::FileOutput::Computed(self.resolve_file_apart(file, edge_calls), None, 0)
+            Some(budget.enter(|| {
+                if let Some(replay) = replay {
+                    replay.file(file, edge_calls)
+                } else {
+                    let apart = self.resolve_file_apart(file, edge_calls);
+                    replay::FileOutput::Computed(apart, None, 0)
                 }
             }))
         };
@@ -3641,7 +3734,9 @@ impl<'source> Index<'source> {
                 },
             );
         }
+        let attempt = crate::resolution_budget::Lookup::start();
         let deferred_references = self.resolve_file(file, &mut work, &mut resolution);
+        resolution.limited |= attempt.out_of_memory();
         let used = work.used;
         #[cfg(test)]
         self.performed
@@ -3663,15 +3758,16 @@ impl<'source> Index<'source> {
         let calls = file.facts.calls();
         let found = each_site(file, calls.len(), work, |at, work| {
             let call = &calls[at];
-            if file.inactive(call.range) {
+            if file.skip_site(call.range) {
                 return None;
             }
             work.charge();
             if replay::jvm::is_jvm(file.language)
                 && let Some((occurrence, further)) = self.jvm_call_occurrences(file, call, work)
             {
-                return Some((Some(occurrence), further, None));
+                return Some(Ok((Some(occurrence), further, None)));
             }
+            let attempt = crate::resolution_budget::Lookup::start();
             let mut occurrence = self.call_occurrence(file, call, work);
             if file
                 .document
@@ -3681,8 +3777,11 @@ impl<'source> Index<'source> {
             {
                 occurrence.edge_from = self.javascript_call_from(file, call.range, work);
             }
+            if attempt.refused() {
+                return Some(Err(attempt.out_of_memory()));
+            }
             if occurrence.is_some() {
-                return Some((occurrence, Vec::new(), None));
+                return Some(Ok((occurrence, Vec::new(), None)));
             }
             let external = self.external_call(file, call, work).and_then(|target| {
                 self.external_occurrence(
@@ -3694,46 +3793,39 @@ impl<'source> Index<'source> {
                     work,
                 )
             });
-            Some((None, Vec::new(), external))
+            Some(if attempt.refused() {
+                Err(attempt.out_of_memory())
+            } else {
+                Ok((None, Vec::new(), external))
+            })
         });
         if file.language == Some(ShippedLanguage::Rust) {
             file.rust_call_owners.finish();
         }
         let mut test = None;
         for (call, found) in calls.iter().zip(found) {
-            let Some((occurrence, further, external)) = found else {
+            let Some(found) = found else {
                 continue;
+            };
+            let (occurrence, further, external) = match found {
+                Ok(found) => found,
+                Err(retry) => {
+                    // A parallel piece has its own refusal counters.
+                    result.limited |= retry;
+                    let unit = file.document.placement.unit();
+                    if let Some(coverage) = result.edge_calls.get_mut(unit) {
+                        coverage.unresolved.push(call.range);
+                    }
+                    result.record_unit_kind(unit, None, EdgeKind::Calls);
+                    continue;
+                }
             };
             if let Some(external) = external {
                 result.external.push(external);
                 continue;
             }
-            if occurrence.is_none()
-                && call.callee == rift_syntax::StaticCallee::Direct
-                && file
-                    .document
-                    .language()
-                    .is_some_and(ShippedLanguage::is_ecmascript)
-            {
-                result.javascript_lexical_alias_candidates.push(*call);
-            }
-            if occurrence.is_none()
-                && !file.facts.assigned_calls().is_empty()
-                && matches!(call.callee, rift_syntax::StaticCallee::Member { .. })
-            {
-                result
-                    .javascript_assigned_members
-                    .push(javascript::AssignedMemberSite::Call(*call));
-            }
-            if occurrence.is_none()
-                && !file.rust_extern_aliases.is_empty()
-                && call.callee == rift_syntax::StaticCallee::Qualified
-            {
-                result
-                    .rust_extern_candidates
-                    .entry(file.document.placement.unit().clone())
-                    .or_default()
-                    .push(*call);
+            if occurrence.is_none() {
+                result.defer_call(file, call);
             }
             if !occurrence
                 .iter()
@@ -3766,7 +3858,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) -> Option<DeferredReferences> {
         for range in file.unsupported() {
-            if file.inactive(*range) {
+            if file.skip_site(*range) {
                 continue;
             }
             work.charge();
@@ -3776,11 +3868,17 @@ impl<'source> Index<'source> {
         }
         self.resolve_file_calls(file, work, result);
         for edge in file.facts.heritage_edges() {
-            if file.inactive(edge.from) {
+            if file.skip_site(edge.from) {
                 continue;
             }
             work.charge();
-            let occurrence = self.edge_heritage_occurrence(file, edge, work);
+            let attempt = crate::resolution_budget::Lookup::start();
+            let occurrence =
+                work.with_cached_answers(|work| self.edge_heritage_occurrence(file, edge, work));
+            if attempt.refused() {
+                result.record_kind(None, edge.kind);
+                continue;
+            }
             if occurrence.is_none()
                 && let Some(external) = self.external_heritage(file, edge, work)
             {
@@ -3846,11 +3944,17 @@ impl<'source> Index<'source> {
             if matches!(binding.kind, StaticBindingKind::RustExternCrate { .. }) {
                 continue;
             }
-            if file.inactive(binding.name) {
+            if file.skip_site(binding.name) {
                 continue;
             }
             work.charge();
-            if let Some((range, target)) = self.import_target(file, binding, work) {
+            let attempt = crate::resolution_budget::Lookup::start();
+            let imported = self.import_target(file, binding, work);
+            if attempt.refused() {
+                result.record_unit_kind(file.document.placement.unit(), None, EdgeKind::Imports);
+                continue;
+            }
+            if let Some((range, target)) = imported {
                 let mut written = None;
                 let occurrence = target.and_then(|target| {
                     if file.language == Some(ShippedLanguage::Rust) {
@@ -4151,7 +4255,14 @@ impl<'source> Index<'source> {
         }
         match file.language {
             Some(language) if language.is_ecmascript() => self.javascript_call(file, call, work),
-            Some(ShippedLanguage::Rust) => self.rust().call(file, call, work),
+            Some(ShippedLanguage::Rust) => {
+                #[cfg(test)]
+                work.scratch.charge_call(
+                    file.document.path.as_str(),
+                    file.text(call.callee_range).unwrap_or_default(),
+                )?;
+                self.rust().call(file, call, work)
+            }
             Some(ShippedLanguage::Python) => self.edge_python_call(file, call, work),
             _ => None,
         }
@@ -4174,7 +4285,9 @@ impl<'source> Index<'source> {
             StaticBindingKind::PythonImport { .. } | StaticBindingKind::PythonModule { .. } => {
                 Some((
                     binding.name,
-                    self.edge_python_binding_target(file, binding, work),
+                    work.with_cached_answers(|work| {
+                        self.edge_python_binding_target(file, binding, work)
+                    }),
                 ))
             }
             _ => None,
@@ -4189,7 +4302,10 @@ impl<'source> Index<'source> {
         role: ReferenceRole,
         target: Target<'source>,
     ) -> Option<StaticOccurrence> {
-        if file.unidentified_rust_caller(role, range) {
+        if file.unidentified_rust_caller(role, range)
+            || (role != ReferenceRole::Unknown
+                && !self.permits_reference(file, range.start, target))
+        {
             return None;
         }
         file.text(range)?;
@@ -4248,6 +4364,32 @@ impl<'source> Index<'source> {
 }
 
 impl StaticResolution {
+    /// Keep candidates that a later pass can answer once it has seen the other files.
+    fn defer_call(&mut self, file: &File<'_>, call: &StaticCall) {
+        if call.callee == rift_syntax::StaticCallee::Direct
+            && file
+                .document
+                .language()
+                .is_some_and(ShippedLanguage::is_ecmascript)
+        {
+            self.javascript_lexical_alias_candidates.push(*call);
+        }
+        if !file.facts.assigned_calls().is_empty()
+            && matches!(call.callee, rift_syntax::StaticCallee::Member { .. })
+        {
+            self.javascript_assigned_members
+                .push(javascript::AssignedMemberSite::Call(*call));
+        }
+        if !file.rust_extern_aliases.is_empty()
+            && call.callee == rift_syntax::StaticCallee::Qualified
+        {
+            self.rust_extern_candidates
+                .entry(file.document.placement.unit().clone())
+                .or_default()
+                .push(*call);
+        }
+    }
+
     /// Adds the Python stages between the deferred references and the module specifiers.
     fn append_python_tail(&mut self) {
         self.python_initializer_start = self.append_python_rows(PythonStage::AttrsKeywords);
@@ -4295,8 +4437,15 @@ impl StaticResolution {
         }
     }
 
+    pub(crate) fn note_limited_rust(&mut self) {
+        self.limited = true;
+        self.rust_limited = true;
+    }
+
     /// Adds one file's full result after the results of the files before it.
     fn join(&mut self, file: &File<'_>, mut apart: Self) {
+        self.limited |= apart.limited;
+        self.rust_limited |= apart.limited && file.language == Some(ShippedLanguage::Rust);
         self.occurrences.append_unsealed(&mut apart.occurrences);
         self.rust_pattern_locals
             .append(&mut apart.rust_pattern_locals);

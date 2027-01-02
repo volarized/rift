@@ -592,6 +592,20 @@ impl StaticResolution {
 }
 
 impl WorkspaceSemantics {
+    /// Whether a lookup ran out of memory and needs another pass.
+    #[must_use]
+    pub const fn has_limited_lookups(&self) -> bool {
+        self.static_resolution.limited
+    }
+
+    pub(crate) const fn has_limited_rust_lookups(&self) -> bool {
+        self.static_resolution.rust_limited
+    }
+
+    pub(crate) fn note_limited_exports(&mut self) {
+        self.static_resolution.note_limited_rust();
+    }
+
     /// Returns the shared resolver context and this path's encoded static replay facts.
     #[must_use]
     pub fn static_replay_artifact(

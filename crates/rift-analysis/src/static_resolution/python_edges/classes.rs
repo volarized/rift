@@ -384,6 +384,14 @@ impl<'source> Index<'source> {
         let start = work.python_reads.order_steps;
         let before = work.python_reads.refusals;
         let order = self.build_order(class, work);
+        if work.python_reads.refusals.cuts != before.cuts {
+            work.scratch.refuse(
+                class.file.path.as_str(),
+                &class.symbol.name,
+                ORDER_STEPS_MAX,
+                "steps",
+            );
+        }
         if work.python_depth == 0 {
             work.python_reads.order_steps = start;
             work.python_reads.refusals = before;
@@ -453,7 +461,9 @@ impl<'source> Index<'source> {
                 .map(|(path, name)| (path.into(), name.into()))
                 .collect(),
         });
-        self.python_orders.insert(address, &held);
+        if !self.python.limited || held.complete {
+            self.python_orders.insert(address, &held);
+        }
         Some(held)
     }
 
@@ -514,6 +524,7 @@ impl<'source> Index<'source> {
         let mut bases = Vec::new();
         for &range in written.into_iter().flatten() {
             work.charge();
+            let attempt = crate::resolution_budget::Lookup::start();
             let library = self.python_library_name(file, range, work);
             let base = if library
                 .as_deref()
@@ -525,7 +536,7 @@ impl<'source> Index<'source> {
             } else {
                 self.python_external_base(file, range, library.as_deref(), work)
             };
-            bases.push(base);
+            bases.push(if attempt.refused() { None } else { base });
         }
         bases
     }
@@ -1622,7 +1633,7 @@ type Bases<'source> = BTreeMap<ClassKey<'source>, Vec<Option<ClassKey<'source>>>
 const ORDER_STEPS_MAX: usize = 1 << 18;
 
 fn order_steps(work: &mut Work, steps: usize) -> Option<()> {
-    work.scratch.take(0)?;
+    work.scratch.ready()?;
     let reads = &mut work.python_reads;
     let remaining = ORDER_STEPS_MAX.saturating_sub(reads.order_steps);
     let charged = steps.min(remaining);

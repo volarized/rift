@@ -842,3 +842,31 @@ fn test_python_names_no_package_star_import_binds_keep_their_own_target() {
         );
     }
 }
+
+#[test]
+fn refused_lookup_of_a_python_export_does_not_bind_the_module() {
+    let path = "pkg/__init__.py";
+    let source = "from .child import helper\n";
+    let read = || {
+        resolution(
+            "python",
+            &[(path, source), ("pkg/child.py", "def helper(): pass\n")],
+            &[],
+        )
+    };
+    let limited = crate::ResolutionBudget::new(1, || false)
+        .checked(read)
+        .expect("still publish the package");
+    assert!(imports(&limited, path, source).is_empty());
+    assert_eq!(
+        limited.omitted.get(&rift_protocol::read::EdgeKind::Imports),
+        Some(&1)
+    );
+    assert_eq!(
+        imports(&read(), path, source),
+        [
+            ("helper", "rift://symbol/python/pkg/child#helper"),
+            (".child", "rift://symbol/python/pkg/child"),
+        ]
+    );
+}

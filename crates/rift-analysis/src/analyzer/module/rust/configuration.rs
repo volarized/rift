@@ -12,6 +12,11 @@ use super::macros::{Condition, configured_with_flags, tokens};
 use super::manifests::{CargoManifest, CargoManifests};
 use crate::{ModulePlacementInput, RustTarget};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CONDITION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn valid_flags(flags: &[&str]) -> bool {
     flags.iter().all(|flag| {
         let Some(tokens) = tokens(flag) else {
@@ -89,7 +94,6 @@ enum Build {
 
 #[derive(Clone)]
 pub(crate) struct Configurations<'input> {
-    pub(crate) assumed: Option<Arc<Requirements>>,
     package: Option<String>,
     walks: Arc<BTreeMap<usize, String>>,
     pub(super) primary: Arc<BTreeMap<String, String>>,
@@ -102,7 +106,6 @@ pub(crate) struct Configurations<'input> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Configuration<'input> {
-    assumed: Option<&'input Requirements>,
     build: Build,
     features: Option<&'input Features>,
     registry_cfg_if: bool,
@@ -392,7 +395,6 @@ impl<'input> Configurations<'input> {
             (parent, Arc::new(flags.iter().copied().collect()))
         });
         Self {
-            assumed: None,
             package: None,
             walks: Arc::default(),
             primary: Arc::default(),
@@ -452,7 +454,6 @@ impl<'input> Configurations<'input> {
             if let Some(configuration) = self.manifests.configurations().get(directory) {
                 let configuration = configuration.as_deref();
                 return Configuration {
-                    assumed: self.assumed.as_deref(),
                     build: self.build,
                     features: configuration.map(|configuration| &configuration.features),
                     registry_cfg_if: configuration
@@ -472,7 +473,6 @@ impl<'input> Configurations<'input> {
             }
             if directory.is_empty() {
                 return Configuration {
-                    assumed: self.assumed.as_deref(),
                     build: self.build,
                     features: None,
                     registry_cfg_if: false,
@@ -656,42 +656,46 @@ impl Configuration<'_> {
             return Admission::both(Some(true));
         };
         let mut admitted = Admission::both(Some(true));
-        for item in facts.conditional_items() {
-            if item.range.start < range.end && range.start < item.range.end {
-                let attribute = usize::try_from(item.attribute.start)
-                    .ok()
-                    .zip(usize::try_from(item.attribute.end).ok())
-                    .and_then(|(start, end)| source.get(start..end));
-                let item = attribute
-                    .map(|text| self.readings(text))
-                    .unwrap_or_default();
-                admitted = item.inside(admitted);
-            }
+        for item in facts.conditions_overlapping(range) {
+            #[cfg(test)]
+            CONDITION_VISITS.set(CONDITION_VISITS.get() + 1);
+            let item = super::macros::text_range(source, item.attribute)
+                .map(|text| self.readings(text))
+                .unwrap_or_default();
+            admitted = item.inside(admitted);
         }
         admitted
     }
 
     pub(crate) fn readings(&self, source: &str) -> Admission {
         let normal = self.attribute(source);
-        let mut state =
-            if matches!(self.build, Build::Project) && source.contains(RustAttribute::TEST) {
-                let build = Self {
-                    build: Build::Test,
-                    ..*self
-                };
-                Admission {
-                    normal,
-                    test: build.attribute(source),
-                }
-            } else {
-                Admission::both(normal)
+        if matches!(self.build, Build::Project) && source.contains(RustAttribute::TEST) {
+            let build = Self {
+                build: Build::Test,
+                ..*self
             };
-        if let Some(assumed) = self.assumed {
-            let mut gate = Requirements::default();
-            gate.add(source);
-            assumed.apply(&gate, &mut state);
+            Admission {
+                normal,
+                test: build.attribute(source),
+            }
+        } else {
+            Admission::both(normal)
         }
-        state
+    }
+
+    /// Which builds the attribute rules out independently of features and flags.
+    /// For example, `any(test, feature = "extra")` can hold in either build.
+    pub(crate) fn possible_builds(&self, source: &str) -> Admission {
+        if !source.contains(RustAttribute::TEST) {
+            return Admission::both(Some(true));
+        }
+        Self {
+            features: None,
+            flags: None,
+            target: None,
+            ..*self
+        }
+        .readings(source)
     }
 
     pub(super) fn conditions(&self, predicate: &[&str]) -> Admission {
@@ -873,21 +877,6 @@ impl Predicate {
         }
     }
 
-    fn opposite(&self) -> Self {
-        match self {
-            Self::Atom(name, inverted) => Self::Atom(Arc::clone(name), !inverted),
-            Self::All(parts) | Self::Any(parts) => {
-                let mut terms = parts.iter().map(Self::opposite).collect::<Vec<_>>();
-                terms.sort_unstable();
-                if matches!(self, Self::All(_)) {
-                    Self::Any(terms.into())
-                } else {
-                    Self::All(terms.into())
-                }
-            }
-        }
-    }
-
     fn excludes(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Atom(a, x), Self::Atom(b, y)) => a == b && x != y,
@@ -952,37 +941,14 @@ impl Requirements {
         }
     }
 
-    /// Apply the same predicate to every placement while preserving build-specific exclusions.
-    pub(crate) fn apply(&self, target: &Self, state: &mut Admission) {
-        if self.incompatible(target) {
-            *state = Admission::both(Some(false));
-        } else if state.admitted() != Some(true) && self.implies(target) {
-            if state.normal == state.test {
-                *state = Admission::both(Some(true));
-            } else {
-                state.normal.get_or_insert(true);
-                state.test.get_or_insert(true);
-            }
-        }
-    }
-
     pub(crate) fn implies(&self, target: &Self) -> bool {
         target.0.iter().all(|part| self.requires(part))
     }
 
-    pub(crate) fn incompatible(&self, target: &Self) -> bool {
-        target.0.iter().any(|part| {
-            if let Predicate::Atom(name, inverted) = part {
-                return self
-                    .0
-                    .contains(&Predicate::Atom(Arc::clone(name), !*inverted))
-                    || self
-                        .0
-                        .range(Predicate::Any(Arc::from([]))..)
-                        .any(|p| p.excludes(part));
-            }
-            self.0.iter().any(|p| p.excludes(part)) || self.0.contains(&part.opposite())
-        })
+    pub(crate) fn incompatible(&self, other: &Self) -> bool {
+        self.0
+            .iter()
+            .any(|left| other.0.iter().any(|right| left.excludes(right)))
     }
 
     pub(crate) fn extend(&mut self, other: &Self) {
@@ -1067,7 +1033,6 @@ mod tests {
         ]);
         let features = Features::new(declared);
         let configuration = Configuration {
-            assumed: None,
             build: super::Build::Project,
             features: Some(&features),
             registry_cfg_if: false,
@@ -1081,18 +1046,6 @@ mod tests {
             build: super::Build::Package,
             ..configuration
         };
-        let mut required = super::Requirements::default();
-        required.add("#[cfg(loom)]");
-        let projected = Configuration {
-            assumed: Some(&required),
-            ..configuration
-        };
-        assert_eq!(projected.readings("#[cfg(loom)]").admitted(), Some(true));
-        assert_eq!(
-            projected.readings("#[cfg(not(loom))]").admitted(),
-            Some(false)
-        );
-        assert!(projected.readings("#[cfg(test)]").test_only());
         let test = configuration.readings("#[cfg(test)]");
         assert!(test.test_only());
         assert_eq!(package.readings("#[cfg(test)]").admitted(), Some(false));

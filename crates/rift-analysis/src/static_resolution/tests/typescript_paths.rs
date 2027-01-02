@@ -537,3 +537,42 @@ fn configuration_witness_bytes_are_counted_for_eleven_thousand_files() {
     }
     assert_eq!(bytes, 1_826_000);
 }
+
+#[test]
+fn typescript_mappings_are_probed_once_per_reader_and_recorded_again_on_the_next_pass() {
+    use crate::static_resolution::javascript_exports::{MAPPING_READS, mapped_file};
+    use crate::static_resolution::replay::{askers::Question, record_placeless_step};
+    use crate::static_resolution::{Index, Work};
+
+    super::resolution_by(
+        "typescript",
+        &[("main.ts", "export const entry = 1"), ("src/part.ts", PART)],
+        &[("tsconfig.json", r#"{"compilerOptions":{"baseUrl":"src"}}"#)],
+        &|graph, documents, input| {
+            let index =
+                Index::new(graph, (documents, &[]), input, &mut Work::new()).expect("index");
+            let from = index.files.get("main.ts").expect("importer");
+            MAPPING_READS.set(0);
+            for _ in 0..2 {
+                let ((), questions) =
+                    record_placeless_step("main.ts", &std::sync::Arc::default(), || {
+                        let mapped = |name| {
+                            mapped_file(&index.files, &index.javascript, from, name)
+                                .map(|file| file.document.path.as_str())
+                        };
+                        for _ in 0..16 {
+                            assert_eq!(mapped("absent"), None);
+                            assert_eq!(mapped("part"), Some("src/part.ts"));
+                        }
+                    });
+                let questions = questions.expect("recorded");
+                assert!(questions.as_slice().iter().any(|q| matches!(q.as_ref(), Question::File(path) if path.as_ref() == "src/absent.ts")));
+                assert!(questions.as_slice().iter().any(
+                    |q| matches!(q.as_ref(), Question::Part(path) if path.as_ref() == "src/part.ts")
+                ));
+            }
+            assert_eq!(MAPPING_READS.get(), 4);
+            super::resolve_unshared(graph, documents, input)
+        },
+    );
+}

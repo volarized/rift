@@ -1721,7 +1721,11 @@ impl<'source> Index<'source> {
         let mut visited = std::collections::BTreeSet::new();
         let mut scratch = crate::resolution_budget::Scratch::new();
         let binding = loop {
-            scratch.take(3 * size_of::<(&str, u64)>())?;
+            scratch.reserve(
+                3 * size_of::<(&str, u64)>(),
+                file.document.path.as_str(),
+                head,
+            )?;
             if file.javascript_reassigned(head, None)
                 || !visited.insert((file.document.path.as_str(), position))
             {

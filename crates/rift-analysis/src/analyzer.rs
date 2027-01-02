@@ -501,6 +501,9 @@ impl PackageAnalyzer {
         }
         join::join_modules(&mut analyzed);
         let mut semantics = assemble_package_graph(&input, &analyzed, &namespace, revision)?;
+        if namespace.limited_exports {
+            semantics.note_limited_exports();
+        }
         let (mut publication, notebook_cells) = publish(
             &input,
             &mut analyzed,

@@ -281,6 +281,9 @@ fn prepare_rust(
         format!("{:?}", rust::prepare(input, selected)),
         "an update prepares what a whole preparation does"
     );
+    if prepared.limited_exports {
+        return (prepared, None, "memory");
+    }
     let rows = Arc::new(rows.into_held(documents, &inventory.manifests));
     let held = Arc::new(RustModuleCache {
         sources: source_witnesses(documents, &rows),

@@ -61,6 +61,7 @@ impl ModuleRows {
 }
 
 pub(super) struct Kinds {
+    syntax: &'static crate::ecmascript::EcmaScriptKinds,
     identifier: u16,
     property_identifier: u16,
     shorthand: u16,
@@ -243,7 +244,12 @@ impl TypeShapeKinds {
 
 pub(super) fn kinds() -> &'static Kinds {
     static KINDS: OnceLock<Kinds> = OnceLock::new();
-    KINDS.get_or_init(|| Kinds::resolve_edge(&crate::javascript::javascript_grammar()))
+    KINDS.get_or_init(|| {
+        Kinds::resolve_edge(
+            &crate::javascript::javascript_grammar(),
+            crate::javascript::javascript_kinds(),
+        )
+    })
 }
 
 pub(super) fn checked_argument_require_ranges(
@@ -304,7 +310,7 @@ pub(super) fn edge_typescript_kinds(
         crate::typescript::TypeScriptDialect::TypeScript => &TYPESCRIPT,
         crate::typescript::TypeScriptDialect::Tsx => &TSX,
     };
-    cache.get_or_init(|| Kinds::resolve_edge(&dialect.grammar()))
+    cache.get_or_init(|| Kinds::resolve_edge(&dialect.grammar(), dialect.kinds()))
 }
 
 fn edge_type_kinds(grammar: &tree_sitter::Language) -> Vec<u16> {
@@ -432,16 +438,19 @@ fn loop_kinds(grammar: &tree_sitter::Language) -> [u16; 4] {
 }
 
 impl Kinds {
-    fn resolve_edge(grammar: &tree_sitter::Language) -> Self {
+    fn resolve_edge(
+        grammar: &tree_sitter::Language,
+        syntax: &'static crate::ecmascript::EcmaScriptKinds,
+    ) -> Self {
         use EcmaScriptNodeKind as Kind;
         let id = |name: Kind| kind(grammar, name.as_str());
         let field = |name| field(grammar, name);
         let program = id(Kind::Program);
         let function = function_declaration_kinds(grammar);
         let named_expression = named_expression_kinds(grammar);
-        let arrow = id(Kind::ArrowFunction);
         let typescript = grammar.id_for_node_kind(Kind::TypeIdentifier.as_str(), true) != 0;
         Kinds {
+            syntax,
             identifier: id(Kind::Identifier),
             property_identifier: id(Kind::PropertyIdentifier),
             shorthand: id(Kind::ShorthandPropertyIdentifier),
@@ -505,7 +514,7 @@ impl Kinds {
             parameters: id(Kind::FormalParameters),
             argument_list: id(Kind::Arguments),
             return_statement: id(Kind::ReturnStatement),
-            arrow,
+            arrow: id(Kind::ArrowFunction),
             import: id(Kind::ImportStatement),
             import_clause: id(Kind::ImportClause),
             import_specifier: id(Kind::ImportSpecifier),
@@ -630,7 +639,7 @@ impl Kinds {
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let syntax_element = visited.syntax_element();
-        let (name, value) = match EcmaScriptNodeKind::parse(syntax_element.kind()) {
+        let (name, value) = match self.syntax.node_kind(syntax_element) {
             Some(
                 EcmaScriptNodeKind::FieldDefinition | EcmaScriptNodeKind::PublicFieldDefinition,
             ) => (
@@ -1548,7 +1557,7 @@ impl Kinds {
         if element.has_error() {
             return Ok(());
         }
-        let kind = match EcmaScriptNodeKind::parse(element.kind()) {
+        let kind = match self.syntax.node_kind(element) {
             Some(EcmaScriptNodeKind::ParenthesizedExpression) => Form::Parenthesized,
             Some(EcmaScriptNodeKind::NonNullExpression) => Form::NonNull,
             Some(EcmaScriptNodeKind::AwaitExpression) => Form::Await,

@@ -78,6 +78,9 @@ impl KeptAnalyses {
     /// analyzed. One over a bound is logged and not kept, so the next question analyzes the
     /// files again.
     fn keep(&self, set: &SourceSet, captured: &Arc<CapturedAnalysis>) {
+        if captured.limited {
+            return;
+        }
         let is_over = captured.sources.is_over();
         if captured.stats.is_none() && !is_over {
             return;
@@ -213,6 +216,8 @@ impl SourceSet {
 /// says about the document the engine answered.
 #[derive(Debug)]
 struct CapturedAnalysis {
+    /// This walk can use the completed answers, but another walk must retry the rest.
+    limited: bool,
     sources: Arc<Sources>,
     /// The stat records of `sources`, absent when a file changed while it was analyzed.
     stats: Option<Arc<InstalledRecords>>,
@@ -245,7 +250,9 @@ impl CapturedAnalysis {
         analysis: PackageAnalysis,
         path: &rift_core::ProjectPath,
     ) -> Result<Self, RiftError> {
-        let (publication, files, ..) = analysis.into_parts();
+        let (publication, files, semantics, _) = analysis.into_parts();
+        let limited = semantics.has_limited_lookups();
+        drop(semantics);
         let file = files
             .into_iter()
             .find(|file| file.file().path() == path)
@@ -302,6 +309,7 @@ impl CapturedAnalysis {
             .filter(|symbol| named.contains(&symbol.id))
             .collect();
         Ok(Self {
+            limited,
             stats,
             sources: Arc::new(sources),
             file,

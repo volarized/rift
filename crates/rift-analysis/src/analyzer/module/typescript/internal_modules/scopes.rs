@@ -33,6 +33,11 @@ mod private_return_functions;
 mod restored_arguments;
 mod scoped_initializer_children;
 
+#[cfg(test)]
+thread_local! {
+    static GROUP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where a declaration binds its name. Two declarations of one qualified name are one entity
 /// only when they bind it in the same place: overloads, merged interfaces and namespaces,
 /// an accessor pair and a redeclared `var` do.
@@ -131,16 +136,11 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         let Some(identity_for) = local_group_identities(first) else {
             continue;
         };
+        let is_exported = exported.contains(name);
         let identities = groups
             .into_iter()
-            .filter(|ordinals| {
-                !exported.contains(name)
-                    || !declarations.iter().any(|symbol| {
-                        ordinals.contains(&symbol.declaration_ordinal)
-                            && scopes.lexical(symbol, file.source) == scopes.source
-                    })
-            })
-            .map(|ordinals| {
+            .filter(|(scope, _)| !is_exported || *scope != scopes.source)
+            .map(|(_, ordinals)| {
                 let identity = identity_for(ordinals.first().copied()?)?;
                 (!occupied.contains(&identity)).then_some((ordinals, identity))
             })
@@ -1125,7 +1125,7 @@ impl<'source> FileScopes<'source> {
                     return None;
                 }
                 let mut exact = BTreeMap::new();
-                for ordinals in groups {
+                for (_, ordinals) in groups {
                     let ordinal = ordinals.first().copied()?;
                     let identity = local_group_identity(original, ordinal)?;
                     exact.extend(
@@ -1472,9 +1472,11 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'_>,
         declarations: &[&SyntaxSymbol],
-    ) -> Option<Vec<Vec<usize>>> {
+    ) -> Option<Vec<(ByteRange, Vec<usize>)>> {
         let mut groups = BTreeMap::<ByteRange, Vec<usize>>::new();
         for &symbol in declarations {
+            #[cfg(test)]
+            GROUP_VISITS.set(GROUP_VISITS.get() + 1);
             self.bound.get(&symbol.name_range?)?;
             let scope = self.lexical(symbol, file.source);
             groups
@@ -1482,8 +1484,8 @@ impl<'source> FileScopes<'source> {
                 .or_default()
                 .push(symbol.declaration_ordinal);
         }
-        let mut groups = groups.into_values().collect::<Vec<_>>();
-        groups.sort_by_key(|ordinals| ordinals.first().copied());
+        let mut groups = groups.into_iter().collect::<Vec<_>>();
+        groups.sort_by_key(|(_, ordinals)| ordinals.first().copied());
         Some(groups)
     }
 
@@ -2144,4 +2146,50 @@ fn writes_instance(symbol: &SyntaxSymbol, source: &str) -> bool {
                 .strip_suffix(EcmaScriptWellKnownName::Prototype.as_str())
                 .is_some_and(|head| head.ends_with('.'))
     })
+}
+
+#[test]
+fn private_groups_visit_each_declaration_once_beside_an_export() {
+    use rift_core::ProjectPath;
+    use rift_syntax::{
+        SyntaxLimits, SyntaxProvider, SyntaxSource, TypeScriptDialect, TypeScriptSyntaxProvider,
+    };
+
+    let visits = |count: usize| {
+        let mut source = String::from("const x = 0; export { x };\n");
+        source.push_str(&"{ const x = 1; }\n".repeat(count));
+        let path = ProjectPath::new("index.ts").expect("path");
+        let identity = crate::test_capture::captured_key(&source);
+        let syntax = TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript)
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: &source,
+                    identity: Some(&identity),
+                },
+                SyntaxLimits::default(),
+            )
+            .expect("syntax")
+            .into_facts();
+        let file = SelectedFile {
+            path: &path,
+            source: &source,
+            syntax: &syntax,
+            identity,
+        };
+        let export = SymbolAddress::parse("rift://symbol/typescript/index.ts#x").expect("export");
+        let anchors = BTreeMap::from([("x".to_owned(), export.clone())]);
+        GROUP_VISITS.set(0);
+        let locals = private_local_identities(&file, &anchors, false);
+        assert_eq!(locals["x"].len(), count);
+        assert!(!locals["x"].contains_key(&0));
+        for ordinal in 1..=count {
+            assert_eq!(
+                locals["x"][&ordinal],
+                local_group_identity(&export, ordinal).expect("local")
+            );
+        }
+        GROUP_VISITS.get()
+    };
+    assert_eq!((visits(64), visits(128)), (65, 129));
 }

@@ -9163,3 +9163,32 @@ fn a_local_crate_calls_a_method_written_inside_a_macro() {
         }
     }
 }
+
+#[test]
+fn a_rust_export_shortage_is_retried_after_a_body_edit() {
+    let path = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let text = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n";
+    let key = crate::test_capture::static_key(text);
+    let metadata = [PackageSource::new(&path, text).with_identity(&key)];
+    for export in [
+        "pub use crate::inner::Thing as Public;",
+        "pub use crate::inner::*;",
+    ] {
+        let source = format!(
+            "pub mod inner {{ pub struct Thing; }}\n{export}\npub fn run() -> u8 {{ 1 }}\n"
+        );
+        let before = source_file("src/lib.rs", &source);
+        let first = crate::ResolutionBudget::new(1, || false)
+            .enter(|| project_with_metadata(&[&before], &metadata, 1, None));
+        assert!(first.has_limited_lookups(), "{export}");
+        assert!(first.rust_module_cache.is_none());
+        let after = source_file("src/lib.rs", &source.replace("{ 1 }", "{ 2 }"));
+        let warm = project_with_metadata(&[&after], &metadata, 2, Some(&first));
+        let cold = project_with_metadata(&[&after], &metadata, 2, None);
+        assert!(!warm.has_limited_lookups());
+        let recovered = rust_preparation(&warm).prepared();
+        assert!(!recovered.exports.is_empty(), "{export}");
+        assert_same_preparation(recovered, rust_preparation(&cold).prepared());
+        assert_same_uses(&warm, &cold);
+    }
+}

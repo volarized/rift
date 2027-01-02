@@ -63,7 +63,7 @@ impl<'source> Index<'source> {
         for read in reads {
             work.charge();
             let position = read.range.start;
-            if file.conditional(read.range)
+            if file.skip_site(read.range)
                 || file.blocked(position)
                 || replaced_item_use(file, read.range)
             {
@@ -229,8 +229,7 @@ impl<'source> Index<'source> {
                 }
                 let Some(value) = file.target_at(binding.name).filter(|target| {
                     (read.pattern || file.is_module_item(target.symbol))
-                        && self.rust().available(*target)
-                        && !file.conditional(target.symbol.item_range)
+                        && file.admits(target.symbol.item_range, read.range.start)
                 }) else {
                     return ControlFlow::Break(());
                 };

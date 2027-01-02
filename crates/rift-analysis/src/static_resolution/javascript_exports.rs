@@ -143,6 +143,8 @@ type ByPath<'source, Held> = RefCell<BTreeMap<&'source str, Option<Rc<Held>>>>;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static MAPPING_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
     /// The stars that lookups with a [`NameIndex`] asked for a name.
     pub(crate) static STARS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1340,6 +1342,19 @@ pub(super) fn mapped_file<'index, 'source>(
     {
         return None;
     }
+    super::replay::mapped_file(files, from.document.path.as_str(), specifier, || {
+        probe_mapping(files, modes, from, specifier)
+    })
+}
+
+fn probe_mapping<'index, 'source>(
+    files: &'index dyn ExportFiles<'source>,
+    modes: &PackageModes<'source>,
+    from: &File<'source>,
+    specifier: &str,
+) -> Option<&'index File<'source>> {
+    #[cfg(test)]
+    MAPPING_READS.set(MAPPING_READS.get() + 1);
     let mapped = modes.mapped(from.document.path.as_str(), specifier);
     if !mapped.javascript
         && !ShippedLanguage::of(from.document.facts.language())
@@ -1515,7 +1530,7 @@ pub(super) fn package_module_file<'index, 'source>(
         || ShippedLanguage::of(from.document.facts.language())
             .is_some_and(ShippedLanguage::is_typescript);
     let reader = kind.reader(modes, current, typescript)?;
-    let place = modes.package_place(current, specifier, reader, work)?;
+    let place = modes.package_place(from, specifier, reader, work)?;
     if !typescript && kind.is_refused(modes, current, work) {
         return None;
     }

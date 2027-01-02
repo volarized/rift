@@ -1440,17 +1440,56 @@ crate::extract::row_lists! {
     }
 }
 
+/// One condition in order of item start. When its item ends too early for a
+/// lookup, skip to the last earlier item extending past its end.
+#[derive(Debug)]
+struct ConditionPosition {
+    item: usize,
+    /// Length of the prefix to keep, zero when no earlier item extends past this one.
+    earlier: usize,
+}
+
+impl ConditionPosition {
+    fn index(items: &[StaticConditionalItem]) -> Box<[Self]> {
+        let mut positions = (0..items.len())
+            .map(|item| Self { item, earlier: 0 })
+            .collect::<Vec<_>>();
+        positions.sort_unstable_by_key(|row| {
+            let range = items[row.item].range;
+            (range.start, std::cmp::Reverse(range.end))
+        });
+        for index in 0..positions.len() {
+            let end = items[positions[index].item].range.end;
+            let mut earlier = index;
+            while earlier > 0 {
+                let previous = &positions[earlier - 1];
+                if items[previous.item].range.end > end {
+                    break;
+                }
+                earlier = previous.earlier;
+            }
+            positions[index].earlier = earlier;
+        }
+        positions.into_boxed_slice()
+    }
+}
+
 /// Calls and binding evidence retained after the syntax tree is released.
 #[derive(Debug, Default, serde::Serialize)]
 #[serde(transparent)]
 pub struct StaticFacts(
     StaticFactsParts,
     #[serde(skip)] std::sync::OnceLock<Box<call_positions::Positions>>,
+    #[serde(skip)] std::sync::OnceLock<Box<[ConditionPosition]>>,
 );
 
 impl Clone for StaticFacts {
     fn clone(&self) -> Self {
-        Self(self.0.clone(), std::sync::OnceLock::new())
+        Self(
+            self.0.clone(),
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+        )
     }
 }
 
@@ -1885,7 +1924,11 @@ impl StaticFacts {
         limits: SyntaxLimits,
         parts: StaticFactsParts,
     ) -> Result<Self, RiftError> {
-        let mut facts = Self(parts, std::sync::OnceLock::new());
+        let mut facts = Self(
+            parts,
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+        );
         facts.validate(source, limits)?;
         facts.fit_rows();
         Ok(facts)
@@ -2426,6 +2469,29 @@ impl StaticFacts {
         &self.0.conditional_items
     }
 
+    /// Conditions on items intersecting `range`, latest start first. All builds of
+    /// the file share the positions, each evaluating the attributes in its own crate.
+    pub fn conditions_overlapping(
+        &self,
+        range: ByteRange,
+    ) -> impl Iterator<Item = &StaticConditionalItem> {
+        let items = self.conditional_items();
+        let positions = self.2.get_or_init(|| ConditionPosition::index(items));
+        let mut before = positions.partition_point(|row| items[row.item].range.start < range.end);
+        std::iter::from_fn(move || {
+            while before > 0 {
+                let row = &positions[before - 1];
+                let item = &items[row.item];
+                if range.start < item.range.end {
+                    before -= 1;
+                    return Some(item);
+                }
+                before = row.earlier;
+            }
+            None
+        })
+    }
+
     /// Python, JavaScript and TypeScript loop statements.
     #[must_use]
     pub fn loops(&self) -> &[ByteRange] {
@@ -2542,6 +2608,14 @@ impl StaticFacts {
             self.1
                 .get()
                 .map_or(0, |positions| positions.retained_bytes()),
+        )
+    }
+
+    fn retained_condition_bytes(&self) -> usize {
+        vector_capacity(&self.0.conditional_items).saturating_add(
+            self.2
+                .get()
+                .map_or(0, |rows| std::mem::size_of_val(rows.as_ref())),
         )
     }
 
@@ -2670,7 +2744,7 @@ impl StaticFacts {
             vector_capacity(&self.0.rust_macro_definitions),
             vector_capacity(&self.0.rust_macro_barriers),
             vector_capacity(&self.0.rust_mutable_locals),
-            vector_capacity(&self.0.conditional_items),
+            self.retained_condition_bytes(),
             vector_capacity(&self.0.receiver_arguments),
             vector_capacity(&self.0.loops),
             vector_capacity(&self.0.expression_scopes),
@@ -4092,6 +4166,37 @@ mod rust_local_read_tests {
     use super::StaticFacts;
     use crate::rust::RustSyntaxProvider;
     use crate::{SyntaxLimits, SyntaxProvider, SyntaxSource};
+
+    #[test]
+    fn condition_lookup_keeps_all_overlaps_and_stops_at_adjacent_items() {
+        use super::{ByteRange, StaticConditionalItem};
+
+        let mut facts = StaticFacts::default();
+        for (start, end) in [(3, 5), (1, 10), (6, 8), (3, 5), (8, 12)] {
+            let range = ByteRange { start, end };
+            facts.0.conditional_items.push(StaticConditionalItem {
+                range,
+                attribute: range,
+            });
+        }
+        for start in 0..13 {
+            for end in start + 1..=13 {
+                let mut expected = facts
+                    .conditional_items()
+                    .iter()
+                    .map(|item| item.range)
+                    .filter(|item| item.start < end && start < item.end)
+                    .collect::<Vec<_>>();
+                let mut actual = facts
+                    .conditions_overlapping(ByteRange { start, end })
+                    .map(|item| item.range)
+                    .collect::<Vec<_>>();
+                expected.sort_unstable();
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "{start}..{end}");
+            }
+        }
+    }
 
     #[test]
     fn test_rust_local_reads_restore_after_existing_field_references() {

@@ -1,7 +1,8 @@
+mod conditional;
 mod python_errors;
 
 std::thread_local! {
-    pub(super) static PRIMARY_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static PRIMARY_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PRIMARY_BATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -2466,6 +2467,47 @@ fn javascript_js_modules_follow_the_nearest_explicit_package_mode() {
             ["rift://symbol/javascript/jobs#start"]
         );
     }
+}
+
+#[test]
+fn javascript_package_lookups_share_the_importing_files_scope() {
+    use super::javascript::{ImportKind, SCOPE_READS};
+
+    resolution_by(
+        "javascript",
+        &[
+            ("src/lib/main.js", "export function main() {}"),
+            ("run.js", "export function run() {}"),
+        ],
+        &[(
+            "package.json",
+            r#"{"type":"module","name":"tasks","exports":"./run.js"}"#,
+        )],
+        &|graph, documents, namespace| {
+            let mut work = super::Work::new();
+            let index =
+                super::Index::new(graph, (documents, &[]), namespace, &mut work).expect("index");
+            let from = index.files.get("src/lib/main.js").expect("importer");
+            SCOPE_READS.set(0);
+            let lookup = |name| {
+                super::javascript_exports::package_module_file(
+                    &index.files,
+                    &index.javascript,
+                    from,
+                    name,
+                    ImportKind::Static,
+                    &mut super::Work::new(),
+                )
+                .map(|file| file.document.path.as_str())
+            };
+            for _ in 0..32 {
+                assert_eq!(lookup("tasks"), Some("run.js"));
+                assert_eq!(lookup("unrelated"), None);
+            }
+            assert_eq!(SCOPE_READS.get(), 1);
+            resolve_unshared(graph, documents, namespace)
+        },
+    );
 }
 
 #[test]
@@ -6855,8 +6897,7 @@ fn test_rust_default_feature_conditions_preserve_exact_call_source_and_target() 
         &[("src/lib.rs", source)],
         &[("Cargo.toml", manifest)],
     );
-    let mut found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
-    found.sort_by_key(|row| row.binding.range().start());
+    let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
     assert_eq!(found.len(), 2);
     let sites = source.match_indices("leaf();").map(|(at, _)| at as u64);
     assert!(

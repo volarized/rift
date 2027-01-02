@@ -1,6 +1,7 @@
 //! Defaults joined to the retained implementations of one owner.
 
-use super::stated_rows::{PathKey, address};
+use super::receivers::CallPlace;
+use super::stated_rows::{PathKey, Stated, address};
 use super::{Method, Namespace, Namespaces, record_declaration};
 use crate::static_resolution::File;
 use crate::static_resolution::replay::askers::Stage;
@@ -14,7 +15,11 @@ fn remaining_methods(left: usize, mut counts: impl Iterator<Item = usize>) -> Op
 
 impl<'source> Namespaces<'source> {
     /// Do not probe a prefix when the remaining implementations could win.
-    pub(super) fn candidate_methods(&self, path: &[String]) -> Option<Vec<Method<'source>>> {
+    pub(super) fn candidate_methods(
+        &self,
+        at: CallPlace<'_, 'source>,
+        path: &[String],
+    ) -> Option<Vec<Method<'source>>> {
         let plain = super::test_build::normal(path);
         let mut left = super::METHODS_MAX;
         for path in std::iter::once(path).chain(plain.as_deref()) {
@@ -24,7 +29,38 @@ impl<'source> Namespaces<'source> {
                 left = remaining_methods(left, rows.iter().map(|row| row.1.len()))?;
             }
         }
-        Some(self.methods_at(path))
+        let mut methods = self.methods_at(path);
+        let (file, position, _) = at;
+        if let Some(source) = file.guard(position) {
+            methods.retain(|method| {
+                self.source_files
+                    .naming(method.target)
+                    .and_then(|owner| owner.conditions_at(method.target.symbol.item_range.start))
+                    .is_none_or(|target| source.permits(target))
+            });
+            // Keep the normal checks for visibility, receiver and type
+            // arguments even when only this body can use the method.
+            match self.guarded(file, position, path, TableName::Methods) {
+                Stated::Missing => {}
+                Stated::Ambiguous => return None,
+                Stated::Declared(target) => {
+                    if !methods
+                        .iter()
+                        .any(|method| super::same_declaration(method.target, target))
+                    {
+                        let owner = self.source_files.naming(target)?;
+                        methods.push(Method {
+                            target,
+                            implementation: super::inherent_member(owner, target.symbol)?,
+                            implementation_file: target.file.path.as_str(),
+                            provided: None,
+                            conditional: false,
+                        });
+                    }
+                }
+            }
+        }
+        Some(methods)
     }
 
     pub(super) fn add_default_methods(&self, path: &[String], methods: &mut Vec<Method<'source>>) {

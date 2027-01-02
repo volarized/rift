@@ -5,8 +5,7 @@
 //! kept until the pass ends, so a link asks for the answer of the one before it, and a chain
 //! takes work in proportion to its length.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rift_syntax::ByteRange;
@@ -91,8 +90,8 @@ pub(in crate::static_resolution) struct ReceiverOwners {
     references: NestedReferences,
     /// How many owners were read and not taken from `answers`.
     pub(in crate::static_resolution) read: usize,
-    /// Whether the pass has told of a walk that ended at its limit.
-    is_cut: Arc<AtomicBool>,
+    /// Avoid taking the publication lock again for a known cause.
+    reported: BTreeSet<&'static str>,
 }
 
 /// The reads of references in front of values that run inside one another. In
@@ -137,7 +136,6 @@ impl ReceiverOwners {
             iterator_methods: Arc::clone(&self.iterator_methods),
             import_scopes: Arc::clone(&self.import_scopes),
             prelude_names: Arc::clone(&self.prelude_names),
-            is_cut: Arc::clone(&self.is_cut),
             ..Self::default()
         }
     }
@@ -171,10 +169,12 @@ impl ReceiverOwners {
         self.references.nested == 0 && std::mem::take(&mut self.references.is_cut)
     }
 
-    /// Tells the operator, once for a pass, that a walk over `followed` ended at its limit in
+    /// Tells the operator, once for the publication, that a walk over `followed` ended at its limit in
     /// `file`, so what it was for has no edge.
-    pub(super) fn end_walk(&self, file: &File<'_>, followed: &'static str) {
-        if !self.is_cut.swap(true, Ordering::Relaxed) {
+    pub(super) fn end_walk(&mut self, file: &File<'_>, followed: &'static str) {
+        if self.reported.insert(followed)
+            && crate::ResolutionBudget::current().first_rust_warning(followed)
+        {
             rift_tracing::warn!(
                 component = "analysis",
                 operation = "analysis.static_rust_values",

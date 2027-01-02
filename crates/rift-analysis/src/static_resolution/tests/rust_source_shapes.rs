@@ -863,6 +863,37 @@ fn rust_receiver_references_strip_to_their_operand() {
 }
 
 #[test]
+fn rust_conditional_imports_and_macro_names_survive_inactive_items() {
+    let root = r#"
+        #[macro_export] macro_rules! fire { () => {} }
+        mod selected { pub fn direct() {} pub fn via_glob() {} }
+        mod outer { mod inner {
+            #[cfg(feature="off")] fn direct() {}
+            #[cfg(feature="off")] fn via_glob() {}
+            #[cfg(feature="off")] fn absent() {}
+            #[cfg(feature="off")] macro_rules! signal { () => {} }
+            use crate::selected::direct;
+            use crate::selected::*;
+            use crate::fire as signal;
+            fn run() { direct(); via_glob(); signal!(); absent(); }
+        } }
+    "#;
+    let result = rust(root);
+    for (site, member) in [
+        ("direct()", "/selected#direct"),
+        ("via_glob()", "/selected#via_glob"),
+        ("signal!()", "#fire"),
+    ] {
+        assert_eq!(
+            call(&result, root, site),
+            [format!("{ROOT}{member}")],
+            "{site}"
+        );
+    }
+    assert!(call(&result, root, "absent()").is_empty());
+}
+
+#[test]
 fn rust_conditional_sources_use_unconditional_macros_and_fields() {
     let source = "#[macro_export] macro_rules! exported { () => { 0 } }\n\
                   macro_rules! local { () => { 0 } }\n\

@@ -3428,6 +3428,34 @@ fn public_reexports_remain_when_an_external_crate_is_declared() {
 }
 
 #[test]
+fn rust_module_name_keeps_an_absolute_dependency_reexport() {
+    use rift_protocol::read::EdgeKind;
+
+    let target = local_alias_analysis(
+        &[("src/lib.rs", "pub trait Serialize {}")],
+        "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\nname='serde'\npath='src/lib.rs'\n",
+    );
+    let analysis = external_alias_analysis(
+        target.publication(),
+        &[(
+            "src/lib.rs",
+            "mod serde { pub fn helper() {} } pub use ::serde::Serialize;",
+        )],
+        "[package]\nname='serde'\nversion='1.0.228'\nedition='2021'\n[lib]\nname='base'\npath='src/lib.rs'\n[dependencies]\nserde_core='=1.0.228'\n",
+        true,
+    );
+    assert!(
+        analysis.publication().edges.iter().any(|edge| {
+            edge.kinds.contains(&EdgeKind::Aliases)
+                && edge.from.as_str() == "rift://symbol/rust/base#Serialize"
+                && edge.to.as_str() == "rift://symbol/rust/serde#Serialize"
+        }),
+        "{:?}",
+        analysis.publication().edges
+    );
+}
+
+#[test]
 fn dependency_library_names_and_explicit_renames_choose_the_same_export() {
     use rift_protocol::read::{EdgeDerivation, EdgeKind};
 
@@ -5611,6 +5639,7 @@ fn export_at(identity: &str) -> super::super::ExportBinding {
         identity: identity.clone(),
         target: identity,
         target_path: "src/lib.rs".to_owned(),
+        target_ordinal: 0,
         target_qualified_name: "Item".to_owned(),
         name: "Item".to_owned(),
         qualified_name: "Item".to_owned(),
@@ -7659,6 +7688,77 @@ fn a_file_module_inside_nested_inline_modules_keeps_every_enclosing_name() {
 }
 
 #[test]
+fn inactive_declarations_leave_each_reexported_name_available() {
+    let mut exports = library_exports(
+        r"
+        mod source {
+            pub struct Task { #[cfg(any())] platform: usize }
+            pub fn start() { #[cfg(any())] let unused = 0; }
+            pub const LIMIT: usize = 1;
+            pub static COUNT: usize = 2;
+            pub fn notify() {}
+        }
+        #[cfg(any())] pub struct Task;
+        pub use crate::source::Task;
+        pub mod outer {
+            pub mod inner {
+                #[cfg(any())] pub fn start() {}
+                #[cfg(any())] pub const LIMIT: usize = 0;
+                #[cfg(any())] pub static COUNT: usize = 0;
+                #[cfg(any())] macro_rules! notify { () => {} }
+                pub use crate::source::{start, LIMIT, COUNT, notify};
+            }
+        }
+        ",
+    );
+    exports.sort();
+    let expected = [
+        ("app#Task", "Task"),
+        ("app/outer/inner#COUNT", "COUNT"),
+        ("app/outer/inner#LIMIT", "LIMIT"),
+        ("app/outer/inner#notify", "notify"),
+        ("app/outer/inner#start", "start"),
+    ]
+    .map(|(alias, name)| (alias.to_owned(), format!("app/source#{name}")));
+    assert_eq!(exports, expected);
+}
+
+#[test]
+fn inactive_named_imports_do_not_reserve_glob_members() {
+    for visibility in ["", "pub "] {
+        let exports = library_exports(&format!(
+            "mod selected {{ pub struct Task; }}
+             mod other {{ pub struct Task; }}
+             pub mod outer {{ pub mod inner {{
+                 #[cfg(any())] {visibility}use crate::other::Task;
+                 pub use crate::selected::*;
+             }} }}"
+        ));
+        assert_eq!(
+            exports,
+            [(
+                "app/outer/inner#Task".to_owned(),
+                "app/selected#Task".to_owned()
+            )],
+            "visibility {visibility:?}"
+        );
+    }
+}
+
+#[test]
+fn an_active_or_unknown_declaration_still_shadows_a_glob() {
+    for condition in ["", "#[cfg(unknown)]"] {
+        let exports = library_exports(&format!(
+            "mod other {{ pub fn start() {{}} }}
+             #[cfg(any())] pub fn start() {{}}
+             {condition} pub fn start() {{ #[cfg(any())] let unused = 0; }}
+             pub use crate::other::*;"
+        ));
+        assert!(exports.is_empty(), "{condition}: {exports:?}");
+    }
+}
+
+#[test]
 fn reexports_under_inactive_and_unknown_conditions_publish_no_alias() {
     let prepared = prepared_package(&[(
         "src/lib.rs",
@@ -8346,7 +8446,7 @@ fn nested_initializer_impl_uses_the_nearest_type_or_import() {
 }
 
 #[test]
-fn glob_fanout_is_complete_or_the_publication_is_refused() {
+fn a_refused_glob_never_publishes_a_partial_set_of_names() {
     let source = "pub mod base { pub struct A; pub struct B; }
         pub mod one { pub use crate::base::*; }
         pub mod two { pub use crate::base::*; }";
@@ -8354,12 +8454,19 @@ fn glob_fanout_is_complete_or_the_publication_is_refused() {
     let enough = crate::ResolutionBudget::new(1 << 20, || false);
     assert_eq!(enough.checked(resolve).expect("all exports").len(), 4);
     let small = crate::ResolutionBudget::new(1, || false);
-    assert_eq!(
-        small.checked(resolve).expect_err("reservation").slug(),
-        rift_error::errors::core::server_memory_limit()
-            .error()
-            .slug()
+    assert!(
+        small
+            .checked(resolve)
+            .expect("other declarations remain available")
+            .is_empty()
     );
+    let source = format!("pub use crate::base::A as Kept; {source}");
+    let narrow = crate::ResolutionBudget::new(4096, || false);
+    let exports = narrow
+        .checked(|| library_exports(&source))
+        .expect("publish explicit exports");
+    assert!(exports.iter().any(|(name, _)| name.ends_with("#Kept")));
+    assert!(exports.len() < 5);
     let checks = std::sync::atomic::AtomicUsize::new(0);
     let ended = crate::ResolutionBudget::new(1 << 20, move || {
         checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 2
@@ -8369,5 +8476,244 @@ fn glob_fanout_is_complete_or_the_publication_is_refused() {
         rift_error::errors::index::workspace_cancelled()
             .error()
             .slug()
+    );
+}
+
+#[test]
+fn rust_export_private_glob_member_cannot_hide_a_visible_one() {
+    let source = "mod a { pub fn f() {} } mod b { fn f() { #[cfg(any())] let n = 0; } }";
+    for imports in ["pub use a::*; pub use b::*;", "pub use b::*; pub use a::*;"] {
+        assert_eq!(
+            library_exports(&format!("{source} {imports}")),
+            [("app#f".to_owned(), "app/a#f".to_owned())]
+        );
+        let both = source.replace("mod b { fn", "mod b { pub fn");
+        assert!(library_exports(&format!("{both} {imports}")).is_empty());
+    }
+}
+
+#[test]
+fn rust_export_inner_condition_controls_the_function() {
+    assert!(library_exports("mod b { pub fn f() { #![cfg(any())] } } pub use b::*;").is_empty());
+    assert_eq!(
+        library_exports(
+            "mod b { pub fn f() { #![cfg(all())] #[cfg(any())] let n = 0; } } pub use b::*;"
+        ),
+        [("app#f".to_owned(), "app/b#f".to_owned())]
+    );
+}
+
+#[test]
+fn rust_export_type_and_imported_value_keep_separate_addresses() {
+    for local in ["pub type f = u8;", "pub struct f {}"] {
+        for import in ["pub use a::f;", "pub use a::*;"] {
+            let source = format!(
+                "mod a {{ pub fn f() {{}} }} #[cfg(any())] pub fn f() {{}} {local} {import}"
+            );
+            assert_eq!(
+                library_exports(&source),
+                [("app#f@value".to_owned(), "app/a#f".to_owned())],
+                "{source}"
+            );
+        }
+    }
+    for constructor in ["pub struct f;", "pub struct f(u8);"] {
+        assert!(
+            library_exports(&format!(
+                "mod a {{ pub fn f() {{}} }} {constructor} pub use a::*;"
+            ))
+            .is_empty()
+        );
+    }
+}
+
+#[test]
+fn rust_export_points_at_the_active_declaration_of_a_repeated_name() {
+    let source = "mod a { #[cfg(any())] pub type f = u8; pub fn f() {} }
+                  #[cfg(any())] pub fn f() {} pub use a::f;";
+    for tail in ["", "pub use crate::f as again;"] {
+        let text = format!("{source} {tail}");
+        let analysis = local_alias_analysis(&[("src/lib.rs", &text)], LOCAL_ALIAS_MANIFEST);
+        let publication = analysis.publication();
+        publication.validate_facts().expect("checked alias");
+        let alias = if tail.is_empty() { "f" } else { "again" };
+        let from = format!("rift://symbol/rust/serde_core#{alias}");
+        let targets = publication
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kinds == [rift_protocol::read::EdgeKind::Aliases] && edge.from.as_str() == from
+            })
+            .map(|edge| edge.to.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(targets, ["rift://symbol/rust/serde_core/a#f@value"]);
+    }
+}
+
+#[test]
+fn rust_export_visits_only_the_conditions_around_each_import() {
+    use std::fmt::Write as _;
+    let visits = |count| {
+        let mut source = String::from("mod a { pub fn f() {} } pub use a::*;\n");
+        for index in 0..count {
+            writeln!(source, "#[cfg(any())] use a::f as f{index};").expect("write fixture");
+        }
+        super::configuration::CONDITION_VISITS.set(0);
+        assert_eq!(
+            library_exports(&source),
+            [("app#f".to_owned(), "app/a#f".to_owned())]
+        );
+        super::configuration::CONDITION_VISITS.get()
+    };
+    let small = visits(128);
+    let large = visits(256);
+    assert!(
+        small >= 128 && large >= 256 && large <= 2 * small,
+        "{small} then {large}"
+    );
+}
+
+#[test]
+fn rust_export_carries_each_namespace_through_a_second_use() {
+    let source = "mod a { pub fn f() {} }
+                  pub mod b {
+                      #[cfg(any())] pub fn f() {}
+                      pub type f = u8;
+                      pub use crate::a::f;
+                  }";
+    for second in ["pub use crate::b::f as g;", "pub use crate::b::*;"] {
+        let name = if second.ends_with("*;") { "f" } else { "g" };
+        for text in [format!("{source} {second}"), format!("{second} {source}")] {
+            let mut found = library_exports(&text);
+            found.sort();
+            assert_eq!(
+                found,
+                [
+                    (format!("app#{name}@type"), "app/b#f".to_owned()),
+                    (format!("app#{name}@value"), "app/a#f".to_owned()),
+                    ("app/b#f@value".to_owned(), "app/a#f".to_owned())
+                ],
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rust_export_distinct_globs_bind_independent_namespaces() {
+    let items = "mod a { pub fn f() {} } mod b { pub type f = u8; }
+                 #[cfg(any())] pub struct f;";
+    for imports in [
+        "pub use a::*; pub use b::*;",
+        "pub use b::*; pub use a::*;",
+        "pub use a::f; pub use b::f;",
+    ] {
+        let mut found = library_exports(&format!("{items} {imports}"));
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("app#f@type".to_owned(), "app/b#f".to_owned()),
+                ("app#f@value".to_owned(), "app/a#f".to_owned())
+            ],
+            "{imports}"
+        );
+    }
+}
+
+#[test]
+fn rust_export_a_macro_does_not_shadow_an_imported_value() {
+    let text = "mod a { pub fn f() {} } macro_rules! f { () => {} }
+                #[cfg(any())] pub fn f() {} pub use a::*;";
+    assert_eq!(
+        library_exports(text),
+        [("app#f@value".to_owned(), "app/a#f".to_owned())]
+    );
+}
+
+#[test]
+fn rust_export_one_use_preserves_both_active_ordinals() {
+    let source = "mod a { #[cfg(any())] pub fn f() {} pub type f = u8; pub fn f() {} }
+                  pub use crate::a::f;";
+    let analysis = local_alias_analysis(&[("src/lib.rs", source)], LOCAL_ALIAS_MANIFEST);
+    let publication = analysis.publication();
+    publication.validate_facts().expect("checked aliases");
+    let mut aliases = publication
+        .edges
+        .iter()
+        .filter(|edge| edge.kinds == [rift_protocol::read::EdgeKind::Aliases])
+        .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+        .collect::<Vec<_>>();
+    aliases.sort_unstable();
+    assert_eq!(
+        aliases,
+        [
+            (
+                "rift://symbol/rust/serde_core#f@type",
+                "rift://symbol/rust/serde_core/a#f@type"
+            ),
+            (
+                "rift://symbol/rust/serde_core#f@value",
+                "rift://symbol/rust/serde_core/a#f@value"
+            )
+        ]
+    );
+}
+
+#[test]
+fn rust_export_a_restricted_value_does_not_replace_a_public_type() {
+    let source = "mod a { pub fn f() {} }
+                  pub mod b {
+                      #[cfg(any())] pub fn f() {}
+                      pub type f = u8;
+                      pub(crate) use crate::a::f;
+                  } pub use crate::b::*;";
+    let mut found = library_exports(source);
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            ("app#f".to_owned(), "app/b#f".to_owned()),
+            ("app/b#f@value".to_owned(), "app/a#f".to_owned())
+        ]
+    );
+}
+
+#[test]
+fn rust_export_a_local_value_only_hides_the_constructor_from_a_glob() {
+    for constructor in ["pub struct Item;", "pub struct Item(pub u8);"] {
+        let text = format!(
+            "mod a {{ {constructor} }}
+            #[cfg(any())] pub type Item = u8; pub fn Item() {{}} pub use a::*;"
+        );
+        assert_eq!(
+            library_exports(&text),
+            [("app#Item@type".to_owned(), "app/a#Item".to_owned())]
+        );
+    }
+}
+
+#[test]
+fn rust_export_only_a_matching_named_import_shadows_a_glob() {
+    let source = "mod a { pub fn f() {} } mod b { pub type f = u8; }
+                  #[cfg(any())] pub fn f() {} pub use a::*;";
+    let mut both = library_exports(&format!("{source} pub use b::f;"));
+    both.sort();
+    assert_eq!(
+        both,
+        [
+            ("app#f@type".to_owned(), "app/b#f".to_owned()),
+            ("app#f@value".to_owned(), "app/a#f".to_owned())
+        ]
+    );
+    assert_eq!(
+        library_exports(&format!("{source} use b::f;")),
+        [("app#f".to_owned(), "app/a#f".to_owned())]
+    );
+    let same = source.replace("pub type f = u8;", "pub fn f() {}");
+    assert!(library_exports(&format!("{same} use b::f;")).is_empty());
+    assert_eq!(
+        library_exports(&format!("{same} pub use b::f;")),
+        [("app#f".to_owned(), "app/b#f".to_owned())]
     );
 }

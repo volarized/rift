@@ -38,6 +38,7 @@ struct Alias {
     /// The identity path of the file and the qualified name there that the alias names.
     path: Arc<str>,
     name: Box<str>,
+    declaration_ordinal: usize,
     /// The table of the declaration and the declaration; `None` where none or several
     /// have the name.
     onto: Option<(TableName, Contributor)>,
@@ -47,11 +48,12 @@ impl Alias {
     /// The alias before its declaration is looked for; `None` for a target that is no
     /// Rust declaration of the workspace.
     fn unresolved(placed: &PlacedAlias) -> Option<Self> {
-        let (path, name) = first_declaration(&placed.target_identity)?;
+        let (path, name, declaration_ordinal) = rust_declaration(&placed.target_identity)?;
         Some(Self {
             key: PathKey::new(&placed.identity.qualified_path()),
             path: path.into(),
             name: name.into(),
+            declaration_ordinal,
             onto: None,
         })
     }
@@ -103,26 +105,27 @@ enum Found {
     Several,
 }
 
-/// The names the aliases give for their targets, by the identity path of the file.
-type Wanted = BTreeMap<Arc<str>, BTreeMap<Box<str>, Found>>;
+/// An address counts declarations with the same name, including implementations.
+/// Group by ordinal first so all first declarations share one name table per file.
+type Wanted = BTreeMap<Arc<str>, BTreeMap<usize, BTreeMap<Box<str>, Found>>>;
 
-/// The identity path and the qualified name in the address of the first declaration of a
-/// name in a Rust file, as `rift_core::declaration_address` forms it.
-fn first_declaration(address: &str) -> Option<(String, String)> {
+/// The path, name and ordinal written by `rift_core::declaration_address`.
+fn rust_declaration(address: &str) -> Option<(String, String, usize)> {
     let declared = address
         .strip_prefix(rift_core::constants::DECLARATION_ADDRESS_PREFIX)?
         .strip_prefix(ShippedLanguage::Rust.name())?
         .strip_prefix('/')?;
     let (path, name) = declared.rsplit_once('/')?;
     // Only the address of a later declaration holds an ordinal; a name escapes the mark.
-    if name.contains('#') {
-        return None;
-    }
+    let (name, ordinal) = match name.split_once('#') {
+        Some((base, suffix)) => (base, suffix.parse::<std::num::NonZeroUsize>().ok()?.get()),
+        None => (name, 0),
+    };
     let decoded = |text| {
         let text = percent_encoding::percent_decode_str(text).decode_utf8();
         text.ok().map(std::borrow::Cow::into_owned)
     };
-    Some((decoded(path)?, decoded(name)?))
+    Some((decoded(path)?, decoded(name)?, ordinal))
 }
 
 /// The table an alias of the declaration adds to.
@@ -142,13 +145,16 @@ fn find_declarations<'source>(
     wanted: &mut Wanted,
 ) {
     let document = file.document;
-    let Some(names) = wanted.get_mut(document.placement.identity_path()) else {
+    let Some(ordinals) = wanted.get_mut(document.placement.identity_path()) else {
         return;
     };
     // Counted by the aliases, so that an update counts what a build from every file does.
     let mut work = Work::new();
     for (ordinal, symbol) in (0_u32..).zip(document.facts.symbols()) {
-        let Some(found) = names.get_mut(symbol.qualified_name.as_str()) else {
+        let Some(found) = ordinals
+            .get_mut(&symbol.declaration_ordinal)
+            .and_then(|names| names.get_mut(symbol.qualified_name.as_str()))
+        else {
             continue;
         };
         // A declaration in a module only an inactive or unknown configuration admits is
@@ -203,8 +209,12 @@ impl AliasRows {
                 .filter_map(Alias::unresolved)
                 .collect::<Vec<_>>();
             for alias in &aliases {
-                let names = wanted.entry(Arc::clone(&alias.path)).or_default();
-                names.insert(alias.name.clone(), Found::Nothing);
+                wanted
+                    .entry(Arc::clone(&alias.path))
+                    .or_default()
+                    .entry(alias.declaration_ordinal)
+                    .or_default()
+                    .insert(alias.name.clone(), Found::Nothing);
             }
             current.push((path, aliases));
         }
@@ -215,7 +225,9 @@ impl AliasRows {
         }
         for (_, aliases) in &mut current {
             for alias in aliases {
-                let names = wanted.get(&alias.path);
+                let names = wanted
+                    .get(&alias.path)
+                    .and_then(|ordinals| ordinals.get(&alias.declaration_ordinal));
                 if let Some(Found::One(table, by)) = names.and_then(|names| names.get(&alias.name))
                 {
                     alias.onto = Some((*table, by.clone()));
@@ -584,6 +596,7 @@ mod tests {
             key: PathKey::new(key),
             path: file.into(),
             name: "Item".into(),
+            declaration_ordinal: 0,
             onto: Some((TableName::Types, Contributor::declared(path(file), ordinal))),
         }
     }
@@ -595,15 +608,15 @@ mod tests {
             ("src/a b/caf\u{e9}.rs", "Outer::<A/B>::r#type"),
             ("src/100%.rs", "a%2Fb#1"),
         ] {
-            let address = declaration_address("rust", path, name, 0);
-            let expected = Some((path.to_owned(), name.to_owned()));
-            assert_eq!(first_declaration(&address), expected, "{address}");
-            let second = declaration_address("rust", path, name, 1);
-            assert_eq!(first_declaration(&second), None, "{second}");
+            for ordinal in [0, 1, 12] {
+                let address = declaration_address("rust", path, name, ordinal);
+                let expected = Some((path.to_owned(), name.to_owned(), ordinal));
+                assert_eq!(rust_declaration(&address), expected, "{address}");
+            }
         }
         let python = declaration_address("python", "src/lib.py", "Item", 0);
-        assert_eq!(first_declaration(&python), None);
-        assert_eq!(first_declaration("rift://rust/Item"), None);
+        assert_eq!(rust_declaration(&python), None);
+        assert_eq!(rust_declaration("rift://rust/Item"), None);
     }
 
     #[test]

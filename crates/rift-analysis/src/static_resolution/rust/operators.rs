@@ -70,7 +70,7 @@ impl<'source> Index<'source> {
         let found = each_site(file, operators.len(), work, |at, work| {
             let site = &operators[at];
             work.charge();
-            if file.conditional(site.token) || file.blocked(site.token.start) {
+            if file.skip_site(site.token) || file.blocked(site.token.start) {
                 return None;
             }
             let mut selected = *site;

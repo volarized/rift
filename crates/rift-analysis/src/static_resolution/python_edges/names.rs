@@ -634,7 +634,7 @@ impl<'source> Index<'source> {
         let mut stack = vec![start];
         let mut answer = Name::Local;
         while let Some(step) = stack.pop() {
-            if scratch.take(0).is_none() {
+            if scratch.ready().is_none() {
                 return Name::Refused;
             }
             match step {
@@ -656,7 +656,11 @@ impl<'source> Index<'source> {
                         continue;
                     }
                     if scratch
-                        .take(5 * size_of::<Import<'_, '_>>() + 8 * size_of::<ModuleName<'_>>())
+                        .reserve(
+                            5 * size_of::<Import<'_, '_>>() + 8 * size_of::<ModuleName<'_>>(),
+                            path,
+                            name,
+                        )
                         .is_none()
                     {
                         return Name::Refused;
@@ -756,7 +760,7 @@ impl<'source> Index<'source> {
             return Name::Refused;
         }
         if scratch
-            .take(std::mem::size_of_val(bindings.as_slice()))
+            .reserve(std::mem::size_of_val(bindings.as_slice()), path, name)
             .is_none()
         {
             return Name::Refused;

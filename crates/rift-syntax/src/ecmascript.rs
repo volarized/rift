@@ -345,6 +345,8 @@ struct ModuleScopeKinds {
 /// once per pinned grammar so each walk decision compares integers.
 #[derive(Debug)]
 pub(crate) struct EcmaScriptKinds {
+    /// Public grammar ids include aliases. Several ids can have the same spelling.
+    nodes: Box<[Option<EcmaScriptNodeKind>]>,
     /// Declaration table: the grammar kind id beside the symbol kind it
     /// declares. The two TypeScript grammars extend the JavaScript core.
     declarations: Vec<(u16, EcmaScriptSymbolKind)>,
@@ -506,11 +508,23 @@ impl EcmaScriptKinds {
         ]
     }
 
+    fn node_kinds(language: &tree_sitter::Language) -> Box<[Option<EcmaScriptNodeKind>]> {
+        (0..language.node_kind_count())
+            .map(|index| {
+                let id = u16::try_from(index).expect("grammar ids fit in u16");
+                language
+                    .node_kind_for_id(id)
+                    .and_then(EcmaScriptNodeKind::parse)
+            })
+            .collect()
+    }
+
     /// Resolves the vocabulary every pinned ECMAScript grammar shares.
     fn resolve_core(language: &tree_sitter::Language) -> Self {
         use EcmaScriptNodeKind as Kind;
         let node_id = |kind: Kind| kind_id(language, kind.as_str());
         Self {
+            nodes: Self::node_kinds(language),
             declarations: Self::core_declarations(language),
             lexical_declaration: node_id(Kind::LexicalDeclaration),
             variable_declaration: node_id(Kind::VariableDeclaration),
@@ -751,6 +765,14 @@ impl EcmaScriptKinds {
         } else {
             parent
         }
+    }
+
+    pub(crate) fn node_kind(&self, node: Node<'_>) -> Option<EcmaScriptNodeKind> {
+        let id = node.kind_id();
+        if id == u16::MAX {
+            return Some(EcmaScriptNodeKind::Error);
+        }
+        self.nodes.get(usize::from(id)).copied().flatten()
     }
 
     /// The symbol kind `syntax element` declares; `None` for a kind outside the table.
@@ -1893,72 +1915,76 @@ impl EcmaScriptRules<'_> {
         &self,
         visited: Visited<'_, 'tree>,
     ) -> Option<(Node<'tree>, &'static str)> {
+        use EcmaScriptNodeKind as NodeKind;
         use EcmaScriptSyntheticKind as Kind;
 
-        type_parameters::declared_name(visited)
-            .map(|name| (name, Kind::TypeParameter.as_str()))
-            .or_else(|| {
-                type_signature_parameters::mapped_parameter_name(visited.syntax_element())
-                    .map(|name| (name, Kind::MappedTypeParameter.as_str()))
-            })
-            .or_else(|| {
-                type_parameters::named_owner(visited, type_parameters::function)
-                    .map(|name| (name, Kind::FunctionTypeParameter.as_str()))
-            })
-            .or_else(|| {
-                type_parameters::named_owner(visited, type_parameters::method)
-                    .map(|name| (name, Kind::MethodTypeParameter.as_str()))
-            })
-            .or_else(|| {
-                type_parameters::named_owner(visited, type_signature_parameters::callable_signature)
+        let node = visited.syntax_element();
+        let typed = !self.kinds.formal_parameter_kinds.is_empty();
+        match self.kinds.node_kind(node)? {
+            NodeKind::TypeParameter => type_parameters::declared_name(visited)
+                .map(|name| (name, Kind::TypeParameter.as_str()))
+                .or_else(|| {
+                    type_parameters::named_owner(visited, type_parameters::function)
+                        .map(|name| (name, Kind::FunctionTypeParameter.as_str()))
+                })
+                .or_else(|| {
+                    type_parameters::named_owner(visited, type_parameters::method)
+                        .map(|name| (name, Kind::MethodTypeParameter.as_str()))
+                })
+                .or_else(|| {
+                    type_parameters::named_owner(
+                        visited,
+                        type_signature_parameters::callable_signature,
+                    )
                     .map(|name| (name, Kind::SignatureTypeParameter.as_str()))
-            })
-            .or_else(|| {
-                type_parameters::named_owner(visited, type_parameters::declared_signature)
-                    .map(|name| (name, Kind::DeclaredSignatureTypeParameter.as_str()))
-            })
-            .or_else(|| {
-                type_parameters::inferred_name_and_branch(visited.syntax_element())
-                    .map(|(name, _)| (name, Kind::InferenceParameter.as_str()))
-            })
-            .or_else(|| {
+                })
+                .or_else(|| {
+                    type_parameters::named_owner(visited, type_parameters::declared_signature)
+                        .map(|name| (name, Kind::DeclaredSignatureTypeParameter.as_str()))
+                }),
+            NodeKind::MappedTypeClause => type_signature_parameters::mapped_parameter_name(node)
+                .map(|name| (name, Kind::MappedTypeParameter.as_str())),
+            NodeKind::InferType => type_parameters::inferred_name_and_branch(node)
+                .map(|(name, _)| (name, Kind::InferenceParameter.as_str())),
+            NodeKind::IndexSignature => type_signature_parameters::index_parameter_name(visited)
+                .map(|name| (name, Kind::IndexSignatureParameter.as_str())),
+            NodeKind::RequiredParameter | NodeKind::OptionalParameter => {
                 type_signature_parameters::callable_parameter_name(visited)
                     .map(|name| (name, Kind::CallableTypeParameter.as_str()))
-            })
-            .or_else(|| {
-                if self.kinds.formal_parameter_kinds.is_empty() {
-                    return None;
-                }
-                type_signature_parameters::callable_rest_parameter_name(visited)
-                    .map(|name| (name, Kind::CallableTypeRestParameter.as_str()))
+                    .or_else(|| self.kinds.ordinary_parameter(visited))
+            }
+            NodeKind::AssignmentPattern | NodeKind::RestPattern if !typed => {
+                wrapped_parameters::declared_name(node)
+                    .map(|name| (name, Kind::WrappedParameter.as_str()))
                     .or_else(|| {
-                        type_signature_parameters::callable_pattern_parameter_name(visited)
-                            .map(|name| (name, Kind::CallableTypePatternParameter.as_str()))
+                        wrapped_parameters::arrow_parameter_name(node)
+                            .map(|name| (name, Kind::ArrowWrappedParameter.as_str()))
                     })
-            })
-            .or_else(|| {
-                type_signature_parameters::index_parameter_name(visited)
-                    .map(|name| (name, Kind::IndexSignatureParameter.as_str()))
-            })
-            .or_else(|| {
-                if self.kinds.formal_parameter_kinds.is_empty() {
-                    let written = visited.syntax_element();
-                    wrapped_parameters::declared_name(written)
-                        .map(|name| (name, Kind::WrappedParameter.as_str()))
-                        .or_else(|| {
-                            wrapped_parameters::arrow_parameter_name(written)
-                                .map(|name| (name, Kind::ArrowWrappedParameter.as_str()))
-                        })
-                        .or_else(|| {
-                            wrapped_parameters::destructured_name(visited, false)
-                                .map(|name| (name, Kind::DestructuredParameter.as_str()))
-                        })
-                } else {
-                    wrapped_parameters::destructured_name(visited, true)
-                        .map(|name| (name, Kind::TypedDestructuredParameter.as_str()))
+            }
+            NodeKind::Identifier | NodeKind::ShorthandPropertyIdentifierPattern => {
+                if typed {
+                    if let Some(name) =
+                        type_signature_parameters::callable_rest_parameter_name(visited)
+                    {
+                        return Some((name, Kind::CallableTypeRestParameter.as_str()));
+                    }
+                    if let Some(name) =
+                        type_signature_parameters::callable_pattern_parameter_name(visited)
+                    {
+                        return Some((name, Kind::CallableTypePatternParameter.as_str()));
+                    }
                 }
-            })
-            .or_else(|| self.kinds.ordinary_parameter(visited))
+                let kind = if typed {
+                    Kind::TypedDestructuredParameter
+                } else {
+                    Kind::DestructuredParameter
+                };
+                wrapped_parameters::destructured_name(visited, typed)
+                    .map(|name| (name, kind.as_str()))
+                    .or_else(|| self.kinds.ordinary_parameter(visited))
+            }
+            _ => None,
+        }
     }
 
     fn parameter_declaration(&self, visited: Visited<'_, '_>, text: &str) -> Option<Declaration> {

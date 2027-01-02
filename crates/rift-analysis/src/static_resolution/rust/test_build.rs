@@ -3,6 +3,7 @@
 
 use rift_syntax::ByteRange;
 
+use super::super::ItemCondition;
 use super::stated_rows::Stated;
 use super::{File, Namespaces, Target, record_declaration, same_declaration};
 use crate::analyzer::module::RustAdmission;
@@ -47,14 +48,22 @@ pub(super) fn same_module(left: &[String], right: &[String]) -> bool {
 
 /// Effective conditions for one reading of the file, shared with the test build.
 #[derive(Clone)]
-pub(in crate::static_resolution) struct Admissions(std::sync::Arc<[(u64, RustAdmission)]>);
+pub(in crate::static_resolution) struct Admissions(std::sync::Arc<[(u64, ItemCondition)]>);
+
+impl ItemCondition {
+    const ALL: Self = Self {
+        selected: RustAdmission::both(Some(true)),
+        builds: RustAdmission::both(Some(true)),
+    };
+}
 
 impl Admissions {
     /// A condition changes the answer only at an item boundary. Count equal
     /// predicates separately so ending an inner item restores the outer one.
-    /// Even overlapping items in damaged source have at most nine distinct
-    /// (normal, test) readings. Parent module selection stays outside this table.
-    pub(super) fn new(items: &[(ByteRange, RustAdmission)]) -> Self {
+    /// Each reading has two three-valued predicates. Even overlapping
+    /// items have a bounded number of distinct pairs of readings. Parent
+    /// module selection stays outside this table.
+    pub(super) fn new(items: &[(ByteRange, ItemCondition)]) -> Self {
         #[cfg(test)]
         {
             use super::call_admission_tests::ADMISSIONS;
@@ -63,7 +72,10 @@ impl Admissions {
         let mut events = Vec::new();
         for &(range, item) in items {
             if range.start < range.end {
-                let key = (item.normal, item.test);
+                let key = (
+                    (item.selected.normal, item.selected.test),
+                    (item.builds.normal, item.builds.test),
+                );
                 events.push((range.start, true, key));
                 events.push((range.end, false, key));
             }
@@ -71,8 +83,8 @@ impl Admissions {
         events.sort_unstable();
         let mut active = std::collections::BTreeMap::new();
         let mut starts = Vec::new();
-        let all = RustAdmission::both(Some(true));
-        let mut previous = all;
+        let mut previous = ItemCondition::ALL;
+        let reading = |(normal, test)| RustAdmission { normal, test };
         for boundary in events.chunk_by(|a, b| a.0 == b.0) {
             for &(_, entering, key) in boundary {
                 let count = active.entry(key).or_insert(0_usize);
@@ -85,9 +97,14 @@ impl Admissions {
                     }
                 }
             }
-            let item = active.keys().fold(all, |outer, &(normal, test)| {
-                outer.inside(RustAdmission { normal, test })
-            });
+            let item = active
+                .keys()
+                .fold(ItemCondition::ALL, |outer, &(selected, builds)| {
+                    ItemCondition {
+                        selected: outer.selected.inside(reading(selected)),
+                        builds: outer.builds.inside(reading(builds)),
+                    }
+                });
             if item != previous {
                 starts.push((boundary[0].0, item));
                 previous = item;
@@ -96,16 +113,16 @@ impl Admissions {
         Self(starts.into())
     }
 
-    pub(super) fn at(&self, position: u64) -> RustAdmission {
+    pub(super) fn at(&self, position: u64) -> ItemCondition {
         let end = self.0.partition_point(|&(start, _)| start <= position);
         self.0[..end]
             .last()
-            .map_or(RustAdmission::both(Some(true)), |&(_, item)| item)
+            .map_or(ItemCondition::ALL, |&(_, item)| item)
     }
 }
 
 impl File<'_> {
-    pub(super) fn admission_at(&self, position: u64) -> RustAdmission {
+    pub(in crate::static_resolution) fn admission_at(&self, position: u64) -> RustAdmission {
         // The invocation is authored. The candidate expressions inside a
         // shadowed standard macro have no meaning in this placement.
         if self.rust_opaque_argument(position) {
@@ -119,9 +136,12 @@ impl File<'_> {
 
     /// The condition written in this file, independent of the parent module.
     pub(super) fn item_admission(&self, position: u64) -> RustAdmission {
-        let all = RustAdmission::both(Some(true));
+        self.item_condition(position).selected
+    }
+
+    pub(in crate::static_resolution) fn item_condition(&self, position: u64) -> ItemCondition {
         if self.facts.conditional_items().is_empty() {
-            return all;
+            return ItemCondition::ALL;
         }
         self.rust_admissions
             .get_or_init(|| Admissions::new(self.states()))
@@ -137,10 +157,13 @@ impl File<'_> {
             return true;
         }
         let item = self.admission_at(range.start);
+        if self.guard(position).is_some() {
+            return self.admits(range, position) && !item.test_only();
+        }
         if self.admission_at(position).test_only() {
             item.test != Some(false)
         } else {
-            !item.test_only()
+            !item.test_only() && item.admitted() != Some(false)
         }
     }
 }

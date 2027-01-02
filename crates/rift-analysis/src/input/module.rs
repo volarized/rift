@@ -272,10 +272,10 @@ impl<'input> ModulePlacementInput<'input> {
     /// Resolves the static uses of `paths` and leaves the other files to the publication this
     /// input is built after, retaining every source as lookup context.
     ///
-    /// A file outside `paths` is left out only when the rows of every pass over it are known
-    /// to be those of that publication: it holds the same record of the pass, or the record
-    /// had no room and nothing the pass asked has changed. When neither is known, or a pass
-    /// ran again since, the file is resolved here too.
+    /// A file outside `paths` can stay with that publication when every pass has
+    /// the same record or, if there was no room for one, still gets the same answers.
+    /// An overlay can also leave all Rust references, including those in conditional
+    /// declarations, with its base when every Rust input still agrees.
     #[must_use]
     pub const fn with_resolution_paths(
         mut self,

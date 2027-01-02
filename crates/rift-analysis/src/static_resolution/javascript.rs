@@ -136,6 +136,7 @@ pub(super) struct Folder {
 thread_local! {
     /// How often the manifests and the compiler configurations of a selection were read.
     pub(crate) static MANIFEST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SCOPE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Captured manifest decisions used by the static resolver.
@@ -379,11 +380,12 @@ impl ModuleContext {
     }
 
     /// The folder of the nearest manifest, which is the package scope of `directory`.
-    fn scope(&self, directory: &str, work: &mut Work) -> Option<&str> {
-        directories(directory).find_map(|directory| {
+    fn scope<'a>(&self, directory: &'a str, work: &mut Work) -> Option<&'a str> {
+        #[cfg(test)]
+        SCOPE_READS.set(SCOPE_READS.get() + 1);
+        directories(directory).find(|&directory| {
             work.charge();
-            let (scope, _) = self.folders.get_key_value(directory)?;
-            Some(scope.as_str())
+            self.folders.contains_key(directory)
         })
     }
 
@@ -396,6 +398,17 @@ impl ModuleContext {
         work: &mut Work,
     ) -> Option<PackagePlace<'_>> {
         let owner = self.scope(directory_of(from), work)?;
+        self.place_in(owner, from, specifier, reader, work)
+    }
+
+    fn place_in(
+        &self,
+        owner: &str,
+        from: &str,
+        specifier: &str,
+        reader: ModuleReader,
+        work: &mut Work,
+    ) -> Option<PackagePlace<'_>> {
         let added = self.added_conditions(from, reader);
         self.workspace.place(owner, specifier, reader, added, work)
     }
@@ -643,7 +656,7 @@ impl<'source> PackageModes<'source> {
     /// Where a package specifier leads by the manifests of the project itself.
     pub(super) fn package_place(
         &self,
-        from: &str,
+        file: &File<'source>,
         specifier: &str,
         reader: ModuleReader,
         work: &mut Work,
@@ -652,13 +665,17 @@ impl<'source> PackageModes<'source> {
         if specifier.starts_with(['.', '/', '#']) {
             return None;
         }
+        let from = file.document.path.as_str();
         record_configuration(from);
         record_package(|| PackageQuestion::PackagePlace {
             directory: from.into(),
             specifier: specifier.into(),
             reader,
         });
-        self.context.package_place(from, specifier, reader, work)
+        let owner = (*file
+            .javascript_package
+            .get_or_init(|| self.context.scope(directory_of(from), work)))?;
+        self.context.place_in(owner, from, specifier, reader, work)
     }
 
     /// The imports map of a manifest applies only to the files of its own scope.

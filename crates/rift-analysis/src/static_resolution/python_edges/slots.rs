@@ -203,10 +203,14 @@ impl<'source> Index<'source> {
                 return Vec::new();
             }
             let caller = file.python_function_body(range).unwrap_or("");
-            if let Some(target) = self
+            let attempt = crate::resolution_budget::Lookup::start();
+            let target = self
                 .edge_python_name(file, range, work)
-                .and_then(|target| self.python_callable_alias(target, work))
-            {
+                .and_then(|target| self.python_callable_alias(target, work));
+            if attempt.refused() {
+                continue;
+            }
+            if let Some(target) = target {
                 let path = target.file.path.as_str();
                 let name = target.symbol.qualified_name.as_str();
                 if target.symbol.kinds.contains(&SymbolKind::Constructible) {

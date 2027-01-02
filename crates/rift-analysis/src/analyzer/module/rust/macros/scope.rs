@@ -510,11 +510,7 @@ impl<'a> Tokens<'a> {
 
     pub(super) fn charge(&self, count: usize) -> Option<()> {
         crate::ResolutionBudget::current().ready()?;
-        let work = self
-            .work
-            .get()
-            .checked_add(count)
-            .or_else(|| crate::ResolutionBudget::current().overrun())?;
+        let work = self.work.get().checked_add(count)?;
         self.work.set(work);
         Some(())
     }

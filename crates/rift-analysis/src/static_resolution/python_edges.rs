@@ -990,7 +990,11 @@ impl<'source> Index<'source> {
         let mut open = names::OpenNames::default();
         let mut scratch = crate::resolution_budget::Scratch::new();
         loop {
-            scratch.take(6 * size_of::<ModuleName<'_>>())?;
+            scratch.reserve(
+                6 * size_of::<ModuleName<'_>>(),
+                file.document.path.as_str(),
+                name,
+            )?;
             if file.python_module_unread() {
                 return None;
             }

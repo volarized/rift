@@ -95,7 +95,7 @@ impl<'source> File<'source> {
                 .is_some_and(|item| scope.encloses(item.item_range))
     }
 
-    pub(super) fn rust_opaque_argument(&self, position: u64) -> bool {
+    pub(in crate::static_resolution) fn rust_opaque_argument(&self, position: u64) -> bool {
         if self.facts.rust_textual_macro_calls().is_empty() {
             return false;
         }
@@ -316,7 +316,7 @@ impl<'source> Index<'source> {
     ) {
         for call in file.facts.rust_root_macro_calls() {
             work.charge();
-            if file.conditional(call.range) {
+            if file.skip_site(call.range) {
                 result.record_unit_kind(file.document.placement.unit(), None, EdgeKind::Calls);
                 continue;
             }
@@ -338,7 +338,7 @@ impl<'source> Index<'source> {
     ) {
         for call in file.facts.rust_textual_macro_calls() {
             work.charge();
-            if file.conditional(call.range) {
+            if file.skip_site(call.range) {
                 result.record_unit_kind(file.document.placement.unit(), None, EdgeKind::Calls);
                 continue;
             }
@@ -510,7 +510,7 @@ impl<'source> Namespaces<'source> {
         written: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if file.conditional(written) || file.blocked(written.start) {
+        if file.skip_site(written) || file.blocked(written.start) {
             return None;
         }
         let parts = file.use_parts(written, work)?;
@@ -560,7 +560,7 @@ impl<'source> Namespaces<'source> {
     ) -> Option<Target<'source>> {
         if file.document.facts.has_errors()
             || file.text(written) != Some(name)
-            || file.conditional(written)
+            || file.skip_site(written)
             || file.blocked(written.start)
         {
             return None;

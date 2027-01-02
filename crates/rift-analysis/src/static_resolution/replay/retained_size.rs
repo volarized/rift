@@ -77,7 +77,6 @@ impl StaticReplay {
                 .saturating_add(javascript)
                 .saturating_add(rust)
                 .saturating_add(rust_tables)
-                .saturating_add(std::mem::size_of_val(self.conditional_paths.as_ref()))
                 .saturating_add(shared_uses)
                 .saturating_add(paths)
                 .saturating_add(graph_reads)

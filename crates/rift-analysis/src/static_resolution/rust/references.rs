@@ -27,10 +27,10 @@ use crate::static_resolution::{
 use crate::{EnclosingDefinitions, ModulePlacementInput};
 
 /// Whether no local binding can be proved to hold the value read at `read`: it lies in
-/// an inactive or unsupported region, or in a scope where a replaced prelude attribute
+/// an unsupported region, or in a scope where a replaced prelude attribute
 /// expands and an added item can take the name.
 fn unproved_read(file: &File<'_>, read: ByteRange) -> bool {
-    file.conditional(read)
+    file.skip_site(read)
         || file.blocked(read.start)
         || file.document.placement.rust_replaced_scope_encloses(read)
 }
@@ -106,10 +106,10 @@ impl<'source> Index<'source> {
         if shared.is_empty() {
             return;
         }
-        let uses = self
-            .rust_shared_uses
-            .clone()
-            .unwrap_or_else(|| self.rust_shared_uses_of(shared, namespace));
+        let (uses, limited) = self.rust_shared_uses.as_ref().map_or_else(
+            || self.rust_shared_uses_of(shared, namespace),
+            |held| (held.clone(), false),
+        );
         work.used = work.used.saturating_add(uses.used);
         if !uses.rows.is_empty() {
             // The rows of the files other crates declare come before these.
@@ -118,7 +118,9 @@ impl<'source> Index<'source> {
             resolution.occurrences.append_shared(&uses.rows);
         }
         resolution.external.append_shared(&uses.external);
-        if let Some(replay) = &resolution.replay {
+        if limited {
+            resolution.note_limited_rust();
+        } else if let Some(replay) = &resolution.replay {
             replay.hold_shared_uses(uses);
         }
     }
@@ -127,11 +129,10 @@ impl<'source> Index<'source> {
         &self,
         shared: &'source [StaticSource<'source>],
         namespace: &ModulePlacementInput<'_>,
-    ) -> SharedUses {
+    ) -> (SharedUses, bool) {
         let mut rows = StaticResolution::default();
         let mut work = Work::new();
-        let mut configurations = RustConfigurations::new(namespace);
-        configurations.assumed.clone_from(&self.rust().assumed);
+        let configurations = RustConfigurations::new(namespace);
         let admitted = |target| {
             Self::admitted_binding(
                 self.graph,
@@ -140,6 +141,9 @@ impl<'source> Index<'source> {
             )
         };
         for document in shared {
+            if self.leaves_to_base(document.path) {
+                continue;
+            }
             work.charge();
             let Some(facts) = admitted_facts(document) else {
                 continue;
@@ -152,11 +156,12 @@ impl<'source> Index<'source> {
             };
             self.rust_shared_references(&file, &mut work, &mut rows);
         }
-        SharedUses {
+        let uses = SharedUses {
             rows: Arc::new(rows.occurrences.take_unsealed()),
             external: Arc::new(rows.external.take_unsealed()),
             used: work.used,
-        }
+        };
+        (uses, rows.limited)
     }
 
     /// Resolves the calls of a module file several crates of one package declare in each
@@ -176,11 +181,7 @@ impl<'source> Index<'source> {
             return;
         }
         let configuration = configurations
-            .get_or_init(|| {
-                let mut configurations = RustConfigurations::new(&self.rust_input);
-                configurations.assumed.clone_from(&self.rust().assumed);
-                configurations
-            })
+            .get_or_init(|| RustConfigurations::new(&self.rust_input))
             .for_file(path, primary.document.placement.rust_package());
         let admitted = |target| {
             Self::admitted_binding(
@@ -211,6 +212,7 @@ impl<'source> Index<'source> {
         rows: &mut StaticResolution,
     ) {
         self.rust().select_build(file);
+        file.place_guards();
         let symbols = file.document.facts.symbols().iter();
         let declared = symbols.filter(|symbol| {
             !(symbol.is_rust_local_binding()
@@ -234,6 +236,7 @@ impl<'source> Index<'source> {
         self.rust_import_qualifier_reads(file, work, &mut references);
         self.rust_local_bindings(file, true, work, &mut references);
         self.rust_parent_modules(file, &inputs.call_parent_sites, work, &mut references);
+        rows.limited |= references.limited;
         let mut owner =
             |range, role| self.rust_shared_owner(file, &declarations, range, role, work);
         for mut occurrence in references.occurrences.into_unsealed() {
@@ -339,7 +342,7 @@ impl<'source> Index<'source> {
             {
                 continue;
             }
-            if file.conditional(symbol.item_range) {
+            if file.skip_site(symbol.item_range) {
                 continue;
             }
             let Some(range) = symbol.name_range else {
@@ -445,7 +448,7 @@ impl<'source> Index<'source> {
                 .symbol
                 .body_range
                 .is_some_and(|body| body.encloses(read))
-                || file.conditional(read)
+                || file.skip_site(read)
             {
                 continue;
             }
@@ -472,7 +475,7 @@ impl<'source> Index<'source> {
                 continue;
             };
             if file.text(reference.range) != Some(symbol.name.as_str())
-                || file.conditional(reference.range)
+                || file.skip_site(reference.range)
                 || replaced_item_use(file, reference.range)
             {
                 continue;
@@ -552,7 +555,7 @@ impl<'source> Index<'source> {
         for &range in sites {
             work.charge();
             if file.text(range) != Some(RustKeyword::Crate.as_str())
-                || file.conditional(range)
+                || file.skip_site(range)
                 || file.blocked(range.start)
                 || self
                     .rust()
@@ -588,7 +591,7 @@ impl<'source> Index<'source> {
             work.charge();
             if call_sites.contains(&range)
                 || file.text(range) != Some(RustKeyword::Super.as_str())
-                || file.conditional(range)
+                || file.skip_site(range)
                 || file.blocked(range.start)
             {
                 continue;
@@ -629,7 +632,7 @@ impl<'source> Index<'source> {
         let mut sites = ImportQualifierSites::default();
         for imported in file.facts.rust_uses() {
             work.charge();
-            if file.conditional(imported.range) || file.blocked(imported.range.start) {
+            if file.skip_site(imported.range) || file.blocked(imported.range.start) {
                 continue;
             }
             self.rust_import_qualifiers(file, imported, root, &mut sites, work, result);
@@ -710,7 +713,7 @@ impl<'source> Index<'source> {
         for call in file.facts.calls() {
             work.charge();
             if call.callee == StaticCallee::Qualified
-                && !file.conditional(call.range)
+                && !file.skip_site(call.range)
                 && !file.blocked(call.range.start)
                 && !replaced_item_use(file, call.callee_range)
             {
@@ -851,7 +854,7 @@ impl<'source> Index<'source> {
                     .rust_generic_references()
                     .binary_search_by_key(&reference.target, |generic| generic.range)
                     .is_ok())
-                || file.conditional(reference.target)
+                || file.skip_site(reference.target)
                 || replaced_item_use(file, reference.target)
                 || self
                     .rust()
@@ -915,7 +918,7 @@ impl<'source> Index<'source> {
         let header = file.target_at(written).filter(|target| {
             RustSymbolKind::Impl.matches(target.symbol.kind) && rust.available(*target)
         });
-        if file.conditional(written) || replaced_item_use(file, written) {
+        if file.skip_site(written) || replaced_item_use(file, written) {
             return None;
         }
         if let Binding::Found(binding) = file.binding(name, written.start, is_type_binding, work)
@@ -967,7 +970,7 @@ impl<'source> Index<'source> {
             if let Some(parent) = written {
                 edges.push(self.rust_edge(file, range, EdgeKind::Contains, parent, target));
             }
-            if file.conditional(symbol.item_range)
+            if file.skip_site(symbol.item_range)
                 || self
                     .rust()
                     .module(file, symbol.item_range.start, work)
@@ -1109,13 +1112,25 @@ impl<'source> Namespaces<'source> {
         };
         let mut path = self.key_path(self.field_owner(owner))?;
         path.push(member.trim().to_owned());
-        self.stated(TableName::Fields, &path)
-            .target()
-            .filter(|target| {
-                RustSymbolKind::Field.matches(target.symbol.kind)
-                    && self.available(*target)
-                    && self.declaration_visible_in_crate(file, range.start, *target, declared, work)
-            })
+        self.field_at(file, range.start, &path).filter(|target| {
+            RustSymbolKind::Field.matches(target.symbol.kind)
+                && self.declaration_visible_in_crate(file, range.start, *target, declared, work)
+        })
+    }
+
+    pub(super) fn field_at(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        path: &[String],
+    ) -> Option<Target<'source>> {
+        match self.guarded(file, position, path, TableName::Fields) {
+            super::Stated::Missing => self
+                .stated(TableName::Fields, path)
+                .target()
+                .filter(|field| self.available(*field)),
+            other => other.target(),
+        }
     }
 
     pub(super) fn receiver_method(
@@ -1648,9 +1663,13 @@ impl<'source> Namespaces<'source> {
             return self.edge_type_target(file, implementation.type_path, work);
         }
         let path = self.module(file, symbol.item_range.start, work)?;
-        self.item(TableName::Types, path).target().filter(|target| {
-            target.symbol.item_range != symbol.item_range || target.file.path != file.document.path
-        })
+        self.guarded(file, symbol.item_range.start, path, TableName::Types)
+            .target()
+            .or_else(|| self.item(TableName::Types, path).target())
+            .filter(|target| {
+                target.symbol.item_range != symbol.item_range
+                    || target.file.path != file.document.path
+            })
     }
 
     pub(super) fn trait_member(
@@ -1664,7 +1683,9 @@ impl<'source> Namespaces<'source> {
         let owner = self.edge_type_target(file, edge.target, work)?;
         let mut path = self.key_path(owner)?;
         path.push(symbol.name.clone());
-        self.member_at(&path)
+        self.guarded(file, symbol.item_range.start, &path, TableName::Members)
+            .target()
+            .or_else(|| self.member_at(&path))
     }
 }
 

@@ -750,4 +750,58 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn installed_rust_exports_are_kept_only_after_they_fit() {
+        use super::super::{KeptAnalyses, SourcePackage, SourceSet};
+        let set = SourceSet {
+            package: SourcePackage::Installed(package()),
+            path: ProjectPath::new("src/lib.rs").expect("root"),
+            document: None,
+        };
+        let capture = |bytes| {
+            let location = SourceLocation::Dependency { package: package() };
+            let mut sources = installed(
+                package().namespace().expect("owner"),
+                location,
+                RustTarget::host(),
+            );
+            sources.files.insert(
+                set.path.clone(),
+                Arc::new(
+                    "pub mod inner { pub struct Thing; } pub use crate::inner::Thing as Public;"
+                        .to_owned(),
+                ),
+            );
+            let analysis =
+                rift_analysis::ResolutionBudget::new(bytes, || false).enter(|| analyzed(&sources));
+            let stats = Arc::new(InstalledRecords {
+                embedded: None,
+                files: Vec::new(),
+                absent: Vec::new(),
+                roots: CalleeRoots::default(),
+            });
+            Arc::new(
+                CapturedAnalysis::of(sources, Some(stats), analysis, &set.path).expect("capture"),
+            )
+        };
+        let kept = KeptAnalyses::default();
+        let short = capture(1);
+        assert!(short.aliases.is_empty());
+        kept.keep(&set, &short);
+        assert!(kept.lock().get(&set).is_none());
+        let complete = capture(1 << 20);
+        assert!(
+            complete
+                .aliases
+                .values()
+                .flat_map(|names| names.iter())
+                .any(|name| name.as_str().ends_with("#Public"))
+        );
+        kept.keep(&set, &complete);
+        assert!(Arc::ptr_eq(
+            kept.lock().get(&set).expect("complete"),
+            &complete
+        ));
+    }
 }

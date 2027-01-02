@@ -1893,3 +1893,45 @@ fn crate_visibility_uses_the_physical_root_of_each_same_named_target() {
         );
     }
 }
+
+#[test]
+fn package_rust_inactive_items_leave_the_unix_reexports_and_their_readers() {
+    let root = "
+        mod task;
+        #[cfg(windows)] pub struct Task;
+        pub use crate::task::Task;
+        pub mod api {
+            #[cfg(windows)] pub fn start() {}
+            pub use crate::task::*;
+        }
+        mod reader;
+    ";
+    let analysis = analyze_rust_root(
+        vec![
+            ("src/lib.rs", root),
+            ("src/task.rs", "pub struct Task; pub fn start() {}"),
+            (
+                "src/reader.rs",
+                "use crate::Task; pub fn run(_: Task) { crate::api::start(); }",
+            ),
+        ],
+        MANIFEST,
+    );
+    let publication = analysis.publication();
+    publication.validate_facts().expect("selected reexports");
+    for (kind, from, to) in [
+        (EdgeKind::Aliases, "#Task", "/task#Task"),
+        (EdgeKind::Aliases, "/api#start", "/task#start"),
+        (EdgeKind::Imports, "/reader", "/task#Task"),
+        (EdgeKind::HasType, "/reader#run", "/task#Task"),
+        (EdgeKind::Calls, "/reader#run", "/task#start"),
+    ] {
+        let targets = publication
+            .edges
+            .iter()
+            .filter(|edge| edge.kinds == [kind] && edge.from.as_str() == format!("{ROOT}{from}"))
+            .map(|edge| edge.to.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(targets, [format!("{ROOT}{to}")], "{kind:?} from {from}");
+    }
+}

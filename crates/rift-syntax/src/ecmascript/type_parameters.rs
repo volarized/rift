@@ -5,6 +5,11 @@ use tree_sitter::Node;
 use crate::EcmaScriptNodeKind;
 use crate::extract::Visited;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static OWNER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn declared_name<'tree>(visited: Visited<'_, 'tree>) -> Option<Node<'tree>> {
     named_owner(visited, structured)
 }
@@ -13,6 +18,8 @@ pub(super) fn named_owner<'tree>(
     visited: Visited<'_, 'tree>,
     owns_parameter: impl Fn(&str) -> bool,
 ) -> Option<Node<'tree>> {
+    #[cfg(test)]
+    OWNER_CHECKS.set(OWNER_CHECKS.get() + 1);
     let parameter = visited.syntax_element();
     if parameter.kind() != EcmaScriptNodeKind::TypeParameter.as_str() || parameter.has_error() {
         return None;

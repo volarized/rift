@@ -79,7 +79,7 @@ fn computed_writes_do_not_walk_nested_subscripts() {
     for at in 0..256 {
         let start = at * "o.p.q[".len();
         let end = source.len() - at * "]=0".len() - 2;
-        targets.add(&source[start..end], 0, at);
+        targets.add(&source[start..end], 0, at, |_| None);
     }
     assert!(targets.member_writes.is_empty());
     let steps = SUBSCRIPT_STEPS.get();
@@ -88,9 +88,9 @@ fn computed_writes_do_not_walk_nested_subscripts() {
         .iter()
         .enumerate()
     {
-        targets.add(literal, 0, at);
+        targets.add(literal, 0, at, |_| None);
     }
-    assert_eq!(targets.writes_to("run").collect::<Vec<_>>(), [0, 1, 2]);
+    assert_eq!(targets.writes_to("run", 0).collect::<Vec<_>>(), [0, 1, 2]);
 }
 
 #[test]
@@ -110,7 +110,7 @@ fn member_calls_visit_only_writes_that_can_replace_the_member() {
         ("javascript", "src/index.js", &large),
         PACKAGE,
         &|index, file, call, work| {
-            let writes = file.assignments.writes_to("run").collect::<Vec<_>>();
+            let writes = file.assignments.writes_to("run", 0).collect::<Vec<_>>();
             assert_eq!(writes, [12_000, 12_001, 12_002]);
             index.javascript_call(file, call, work);
             work.used
@@ -119,6 +119,66 @@ fn member_calls_visit_only_writes_that_can_replace_the_member() {
     assert!(work <= small + 10, "{small} steps grew to {work}");
     let result = resolution("javascript", &[("src/index.js", &large)], &[PACKAGE]);
     assert!(calls(&result, "#Task/run"));
+
+    // Writes to this owner and writes that can concern any owner interleave.
+    let mut targets = crate::static_resolution::AssignmentTargets::default();
+    for (at, target) in [
+        "Task.run",
+        "this.prototype",
+        "other.run",
+        "Task.constructor",
+        "this.run",
+        "other.prototype",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        targets.add(target, 0, at, |name| match name {
+            "Task" => Some(1),
+            "other" => Some(2),
+            _ => None,
+        });
+    }
+    targets.member_writes.sort_unstable();
+    assert_eq!(
+        targets.writes_to("run", 1).collect::<Vec<_>>(),
+        [0, 1, 3, 4]
+    );
+    assert_eq!(
+        targets.writes_to("run", 2).collect::<Vec<_>>(),
+        [1, 2, 4, 5]
+    );
+}
+
+#[test]
+fn member_calls_visit_only_writes_to_possible_receivers() {
+    use crate::static_resolution::javascript_members::WRITE_VISITS;
+
+    let visits = |count: usize| {
+        let mut source = String::from("class Task { run() {} }\nconst other = {};\n");
+        source.push_str(&"other.run = 0;\n".repeat(count));
+        // This receiver needs a class lookup. It must still be checked for each call.
+        source.push_str("class Peer { clear() { this.run = 0; } }\nfunction go() {\n");
+        source.push_str(&"new Task().run();\n".repeat(count));
+        source.push_str("}\n");
+        let read = Cell::new(0);
+        most_work(
+            ("javascript", "src/index.js", &source),
+            PACKAGE,
+            &|index, file, call, work| {
+                WRITE_VISITS.set(0);
+                index.javascript_call(file, call, work);
+                read.set(read.get() + WRITE_VISITS.get());
+                work.used
+            },
+        );
+        let result = resolution("javascript", &[("src/index.js", &source)], &[PACKAGE]);
+        assert_eq!(call_count(&result, "#Task/run"), count);
+        read.get()
+    };
+    let small = visits(64);
+    let large = visits(128);
+    assert_eq!((small, large), (64, 128));
 }
 
 #[test]
@@ -1074,7 +1134,7 @@ fn import_walks_resolve_the_last_definition_and_stop_at_a_back_edge() {
 }
 
 #[test]
-fn lookup_passes_refuse_exhaustion_and_cancellation_before_publishing() {
+fn lookup_limits_keep_the_project_searchable_but_cancellation_stops_publication() {
     use rift_error::errors;
     let [js, _] = ecmascript_links("javascript", 24);
     let python = python_locals(24, |name| format!("{name}.a()"));
@@ -1108,10 +1168,10 @@ fn lookup_passes_refuse_exhaustion_and_cancellation_before_publishing() {
         assert_eq!(error, None);
         assert!(calls(&found, "#K/go"));
         let small = read(crate::ResolutionBudget::new(1, || false));
-        assert_eq!(
-            small.1,
-            Some(errors::core::server_memory_limit().error().slug())
-        );
+        assert_eq!(small.1, None);
+        assert!(!calls(&small.0, "#K/go"), "{language}");
+        assert_eq!(small.0.analyzed_sources, 1);
+        assert!(small.0.unresolved_sites > 0);
         let checks = std::sync::atomic::AtomicUsize::new(0);
         let stopped = read(crate::ResolutionBudget::new(8 << 20, move || {
             checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 4
@@ -1121,4 +1181,71 @@ fn lookup_passes_refuse_exhaustion_and_cancellation_before_publishing() {
             Some(errors::index::workspace_cancelled().error().slug())
         );
     }
+}
+
+#[test]
+fn an_edited_file_retries_a_lookup_that_did_not_fit() {
+    let source = "function leaf() {} export function run() { leaf(); }";
+    let before = [("src/index.ts", source)];
+    let parsed = super::parse_sources(&before);
+    let limited = crate::ResolutionBudget::new(1, || false);
+    let first = limited
+        .checked(|| super::resolve_replayed(&before, &parsed, None))
+        .expect("publish without the call");
+    assert!(!calls(&first, "#leaf"));
+    let previous = first.replay.as_deref().expect("published replay");
+    let edited = format!("// moved\n{source}");
+    let after = [("src/index.ts", edited.as_str())];
+    let (fresh, _) = super::compare_replayed(&after, &super::parse_sources(&after), Some(previous));
+    assert!(calls(&fresh, "#leaf"));
+}
+
+#[test]
+fn refused_lookup_is_retried_without_an_edit_and_after_restart() {
+    let source = [(
+        "src/index.ts",
+        "function leaf() {} export function run() { leaf(); }",
+    )];
+    let parsed = super::parse_sources(&source);
+    let first = crate::ResolutionBudget::new(1, || false)
+        .checked(|| super::resolve_replayed(&source, &parsed, None))
+        .expect("publish without the call");
+    assert!(!calls(&first, "#leaf"));
+    let previous = first.replay.as_deref().expect("published replay");
+    let saved = previous.encode_path(&parsed[0].0, None);
+    let warm = super::resolve_replayed(&source, &parsed, Some(previous));
+    assert!(calls(&warm, "#leaf"));
+    assert!(saved.is_none(), "a restart must not restore a refused call");
+}
+
+#[test]
+fn finished_python_lookups_make_room_for_repeated_method_calls() {
+    let source = python_joins(3, 2) + &"    x3.go()\n".repeat(127);
+    let result = crate::ResolutionBudget::new(32 << 10, || false)
+        .checked(|| resolution("python", &[("main.py", &source)], &[]))
+        .expect("publish the repeated calls");
+    assert_eq!(call_count(&result, "#K/go"), 128);
+}
+
+#[test]
+fn a_step_refusal_keeps_the_file_for_the_next_build() {
+    let source = [(
+        "src/index.ts",
+        "function leaf() {} export function run() { leaf(); }",
+    )];
+    let parsed = super::parse_sources(&source);
+    // Trigger a deterministic walk cut at the cancellation checkpoint inside
+    // the call. A real long type walk would need tens of thousands of names.
+    let budget = crate::ResolutionBudget::new(1 << 20, || {
+        crate::resolution_budget::Scratch::new().refuse("src/index.ts", "leaf", 1 << 16, "steps");
+        false
+    });
+    let first = budget.enter(|| super::resolve_replayed(&source, &parsed, None));
+    assert!(!calls(&first, "#leaf"));
+    assert!(first.unresolved_sites > 0);
+    assert!(!first.limited, "a step cut cannot change with more memory");
+    let previous = first.replay.as_deref().expect("file replay");
+    let warm = budget.enter(|| super::resolve_replayed(&source, &parsed, Some(previous)));
+    assert_eq!(warm.replay.as_deref().expect("retained").reused, 1);
+    assert!(!calls(&warm, "#leaf"));
 }

@@ -204,7 +204,7 @@ impl<'source> Index<'source> {
         let Some(&first) = values.first() else {
             return Lookup::Unknown;
         };
-        work.python_expression(file.document.path.as_str(), first, |work, _, _| {
+        work.python_expression(file, first, |work, _, _| {
             let mut agreed: Option<Target<'source>> = None;
             let mut is_refused = false;
             for &value in values {
@@ -503,7 +503,7 @@ impl<'source> Index<'source> {
         value: ByteRange,
         work: &mut Work,
     ) -> Option<Type<'index, 'source>> {
-        work.python_expression(file.document.path.as_str(), value, |work, value, next| {
+        work.python_expression(file, value, |work, value, next| {
             if let Some(call) = call_at(file, value) {
                 return self.python_call_type(file, call, work);
             }
@@ -841,9 +841,10 @@ impl<'source> Index<'source> {
         if let Some(known) = work.python_appends.get(&key) {
             return known.clone();
         }
+        let attempt = crate::resolution_budget::Lookup::start();
         let found = self.python_append_calls(file, list, work);
         // A read that waits for a name has found nothing yet.
-        if !work.python_reads.waits() {
+        if !work.python_reads.waits() && !attempt.refused() {
             work.python_appends.insert(key, found.clone());
         }
         found

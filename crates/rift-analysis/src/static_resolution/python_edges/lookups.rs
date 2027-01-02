@@ -139,6 +139,8 @@ struct Awaited {
     question: Question,
 }
 
+const ANSWER_BYTES: usize = 2 * size_of::<(Question, Option<KeptValue>)>();
+
 /// What the lookups of one file pass have found.
 #[derive(Debug, Default)]
 pub(in crate::static_resolution) struct Reads {
@@ -167,12 +169,28 @@ impl Reads {
     }
 
     /// Forgets what holds inside the outermost lookup only, which has ended.
-    pub(in crate::static_resolution) fn end(&mut self) {
+    pub(in crate::static_resolution) fn end(
+        &mut self,
+        scratch: &mut crate::resolution_budget::Scratch,
+    ) {
+        let temporary = self.answers.len();
         let steps = std::mem::take(&mut self.steps);
         let classes = std::mem::take(&mut self.classes);
         *self = Self {
             steps,
             classes,
+            ..Self::default()
+        };
+        scratch.release(temporary * ANSWER_BYTES);
+    }
+
+    /// Restart the outermost lookup with its receiver and cycle guard intact.
+    pub(in crate::static_resolution) fn discard(&mut self) {
+        let classes = std::mem::take(&mut self.classes);
+        let active = std::mem::take(&mut self.active);
+        *self = Self {
+            classes,
+            active,
             ..Self::default()
         };
     }
@@ -215,10 +233,7 @@ impl Reads {
     }
 
     /// Only answers independent of an active question hold elsewhere.
-    fn keep(&mut self, question: Question, before: Refusals, answer: Option<KeptValue>) {
-        if self.refusals != before {
-            return;
-        }
+    fn keep(&mut self, question: Question, answer: Option<KeptValue>) {
         if let Asked::Step(_) = question.asked {
             self.steps.insert(question, answer);
         } else {
@@ -299,7 +314,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         asked: Asked,
         work: &mut Work,
-        lookup: impl FnOnce(&mut Work) -> Option<Value<'source>>,
+        lookup: impl FnMut(&mut Work) -> Option<Value<'source>>,
     ) -> Option<Value<'source>> {
         if work.python_reads.waits() {
             return None;
@@ -314,14 +329,19 @@ impl<'source> Index<'source> {
             return None;
         }
         let before = work.python_reads.refusals;
-        if work.scratch.take(0).is_none() {
+        if work.scratch.ready().is_none() {
             work.python_reads.active.remove(&question);
             return None;
         }
+        let attempt = crate::resolution_budget::Lookup::start();
         let found = work.python_lookup(lookup);
         work.python_reads.active.remove(&question);
         // The outermost lookup has ended, and what it found with it.
-        if work.python_depth == 0 || work.python_reads.waits() {
+        if work.python_depth == 0
+            || work.python_reads.waits()
+            || work.python_reads.refusals != before
+            || attempt.refused()
+        {
             return found;
         }
         let answer = match &found {
@@ -329,9 +349,13 @@ impl<'source> Index<'source> {
             None => Some(None),
         };
         if let Some(answer) = answer {
+            let name = asked
+                .range()
+                .and_then(|at| file.text(at))
+                .unwrap_or("binding");
             work.scratch
-                .take(2 * size_of::<(Question, Option<KeptValue>)>())?;
-            work.python_reads.keep(question, before, answer);
+                .reserve(ANSWER_BYTES, file.document.path.as_str(), name)?;
+            work.python_reads.keep(question, answer);
         }
         found
     }
@@ -406,17 +430,26 @@ impl<'source> Index<'source> {
         step: Step,
         work: &mut Work,
     ) -> Option<Value<'source>> {
+        let attempt = crate::resolution_budget::Lookup::start();
         let outermost = question(file, Asked::Step(step), work);
         work.python_reads.open.insert(outermost);
         let mut found = self.python_read_step(file, step, work);
         while let Some(awaited) = work.python_reads.awaited.take() {
-            work.scratch.take(0)?;
+            work.scratch.ready()?;
+            if attempt.refused() {
+                return None;
+            }
             self.python_awaited_steps(awaited, work);
-            work.scratch.take(0)?;
+            if attempt.refused() {
+                return None;
+            }
+            work.scratch.ready()?;
             found = self.python_read_step(file, step, work);
         }
         work.python_reads.open.clear();
+        let temporary = work.python_reads.awaited_answers.len();
         work.python_reads.awaited_answers.clear();
+        work.scratch.release(temporary * ANSWER_BYTES);
         found
     }
 
@@ -429,18 +462,22 @@ impl<'source> Index<'source> {
             work.python_called,
             work.python_written,
         );
-        work.python_reads.open.insert(awaited.question);
+        let attempt = crate::resolution_budget::Lookup::start();
         let mut open = vec![awaited];
         while let Some(next) = open.last() {
-            if work
-                .scratch
-                .take(
-                    2 * size_of::<(Question, Option<KeptValue>)>()
-                        + size_of::<Awaited>()
-                        + next.path.as_str().len(),
-                )
-                .is_none()
-            {
+            if work.python_reads.open.insert(next.question) {
+                let bytes = ANSWER_BYTES + size_of::<Awaited>() + next.path.as_str().len();
+                let path = next.path.as_str();
+                let name = next
+                    .question
+                    .asked
+                    .range()
+                    .and_then(|range| self.files.0.get(path)?.text(range))
+                    .unwrap_or("binding");
+                if work.scratch.reserve(bytes, path, name).is_none() {
+                    break;
+                }
+            } else if work.scratch.ready().is_none() {
                 break;
             }
             let before = work.python_reads.refusals;
@@ -452,8 +489,10 @@ impl<'source> Index<'source> {
                 .files
                 .names(next.path.as_str())
                 .and_then(|file| self.python_read_step(file, next.step, work));
+            if attempt.refused() {
+                break;
+            }
             if let Some(awaited) = work.python_reads.awaited.take() {
-                work.python_reads.open.insert(awaited.question);
                 open.push(awaited);
                 continue;
             }
@@ -461,7 +500,9 @@ impl<'source> Index<'source> {
             let reads = &mut work.python_reads;
             reads.keep_awaited(next.question, before, answer);
             reads.open.remove(&next.question);
+            let frame = size_of::<Awaited>() + next.path.as_str().len();
             open.pop();
+            work.scratch.release(frame);
         }
         (
             work.python_comparing,
@@ -497,5 +538,40 @@ impl<'source> Index<'source> {
             },
             KeptValue::Module(name) => Value::Module(name.clone()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Asked, KeptValue, Question, Value, Work};
+    use crate::static_resolution::{resolve_by, tests::resolution_by};
+
+    #[test]
+    fn finished_python_lookups_release_their_temporary_answers() {
+        resolution_by(
+            "python",
+            &[("app.py", "leaf()\n")],
+            &[],
+            &|graph, files, input| {
+                resolve_by(graph, (files, &[]), input, |index, _, _| {
+                    let file = index.files.get("app.py").expect("caller");
+                    let asked = Asked::Class(file.facts.calls()[0].callee_range);
+                    let bytes = 2 * size_of::<(Question, Option<KeptValue>)>();
+                    crate::ResolutionBudget::new(bytes, || false).enter(|| {
+                        let mut work = Work::new();
+                        for _ in 0..3 {
+                            let found = work.python_lookup(|work| {
+                                index.python_once(file, asked, work, |_| Some(Value::NoClass))
+                            });
+                            assert!(matches!(found, Some(Value::NoClass)));
+                            assert!(work.python_reads.answers.is_empty());
+                            crate::resolution_budget::Scratch::new()
+                                .reserve(bytes, "other.py", "leaf")
+                                .expect("the next worker can use the whole reservation");
+                        }
+                    });
+                })
+            },
+        );
     }
 }

@@ -16,7 +16,7 @@ impl<'source> Index<'source> {
     ) {
         for site in file.facts.rust_field_sites() {
             work.charge();
-            if file.conditional(site.field) || file.blocked(site.field.start) {
+            if file.skip_site(site.field) || file.blocked(site.field.start) {
                 continue;
             }
             let (role, kind) = if site.literal.is_some() {
@@ -85,16 +85,12 @@ impl<'source> Namespaces<'source> {
         }
         let mut path = self.key_path(owner)?;
         path.push(file.text(site.field)?.to_owned());
-        self.stated(TableName::Fields, &path)
-            .target()
-            .filter(|field| {
-                field.file.path == owner.file.path
-                    && field.symbol.container.as_deref()
-                        == Some(owner.symbol.qualified_name.as_str())
-                    && self.available(*field)
-                    && (RustSymbolKind::Variant.matches(owner.symbol.kind)
-                        || self.declaration_visible(file, position, *field, work))
-            })
+        self.field_at(file, position, &path).filter(|field| {
+            field.file.path == owner.file.path
+                && field.symbol.container.as_deref() == Some(owner.symbol.qualified_name.as_str())
+                && (RustSymbolKind::Variant.matches(owner.symbol.kind)
+                    || self.declaration_visible(file, position, *field, work))
+        })
     }
 
     pub(super) fn pattern_field_owner(
