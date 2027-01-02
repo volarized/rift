@@ -1161,3 +1161,309 @@ fn jvm_super_calls_start_at_the_authored_class_base() {
         assert!(target_path_ends_with(methods[1], &["Use", "run"]));
     }
 }
+
+#[test]
+fn equal_inherited_interface_methods_keep_each_declaration() {
+    for (language, path, source) in [
+        (
+            "java",
+            "Use.java",
+            concat!(
+                "interface A { String name(); } interface B { String name(); } ",
+                "interface Both extends A, B { default void start() { name(); this.name(); } } ",
+                "class Use { void start(Both value) { value.name(); } }"
+            ),
+        ),
+        (
+            "kotlin",
+            "Use.kt",
+            concat!(
+                "interface A { fun name(): String }\ninterface B { fun name(): String }\n",
+                "interface Both : A, B { fun start() { name(); this.name() } }\n",
+                "fun start(value: Both) { value.name() }"
+            ),
+        ),
+    ] {
+        let result = resolution(language, &[(path, source)], &[]);
+        let edges = calls(&result, path).collect::<Vec<_>>();
+        assert_eq!(edges.len(), 6, "{result:?}");
+        for call in ["name()", "this.name()", "value.name()"] {
+            let found = edges
+                .iter()
+                .filter(|edge| source_of(edge, source) == call)
+                .collect::<Vec<_>>();
+            assert_eq!(found.len(), 2, "{call}: {result:?}");
+            for owner in ["A", "B"] {
+                let edge = found
+                    .iter()
+                    .find(|edge| target_path_ends_with(edge, &[owner, "name"]))
+                    .expect("each inherited declaration");
+                assert!(edge.target_binding.is_some());
+                assert!(
+                    edge.edge_from
+                        .as_ref()
+                        .is_some_and(|from| from.as_str().ends_with("start"))
+                );
+            }
+            assert_ne!(found[0].target_binding, found[1].target_binding);
+        }
+    }
+}
+
+#[test]
+fn an_own_override_keeps_one_interface_call_target() {
+    for (language, path, source) in [
+        (
+            "java",
+            "Use.java",
+            concat!(
+                "interface A { String name(); } interface B { String name(); } ",
+                "interface Both extends A, B { String name(); ",
+                "default void start() { name(); this.name(); } }"
+            ),
+        ),
+        (
+            "kotlin",
+            "Use.kt",
+            concat!(
+                "interface A { fun name(): String }\ninterface B { fun name(): String }\n",
+                "interface Both : A, B { override fun name(): String\n",
+                "fun start() { name(); this.name() } }"
+            ),
+        ),
+    ] {
+        let result = resolution(language, &[(path, source)], &[]);
+        let edges = calls(&result, path).collect::<Vec<_>>();
+        assert_eq!(edges.len(), 2, "{result:?}");
+        assert!(
+            edges
+                .iter()
+                .all(|edge| target_path_ends_with(edge, &["Both", "name"]))
+        );
+    }
+}
+
+#[test]
+fn tied_interface_methods_do_not_guess_an_overload_or_an_unknown_signature() {
+    for (language, path, sources) in [
+        (
+            "java",
+            "Use.java",
+            &[
+                "interface A<T> { void run(T x); } interface B<T> { void run(T x); } interface Both extends A<String>, B<Integer> { default void start(String x) { run(x); this.run(x); } }",
+                "interface A { void run(Missing x); } interface B { void run(Missing x); } interface Both extends A, B { default void start(Missing x) { run(x); this.run(x); } }",
+                "interface A { void run(); } interface B { void run(); } interface Both extends A, B, Missing { default void start() { run(); this.run(); } }",
+                "import missing.String; interface A { void run(String x); } interface B { void run(String x); } interface Both extends A, B { default void start(String x) { run(x); this.run(x); } }",
+                "interface A { void run(int x); } interface B { void run(int x); } interface Both extends A, B { default void start() { run(\"x\"); this.run(\"x\"); } }",
+            ][..],
+        ),
+        (
+            "kotlin",
+            "Use.kt",
+            &[
+                "interface A<T> { fun run(x: T) }\ninterface B<T> { fun run(x: T) }\ninterface Both : A<String>, B<Int> { fun start(x: String) { run(x); this.run(x) } }",
+                "interface A { fun run(x: Missing) }\ninterface B { fun run(x: Missing) }\ninterface Both : A, B { fun start(x: Missing) { run(x); this.run(x) } }",
+                "interface A { fun run() }\ninterface B { fun run() }\ninterface Both : A, B, Missing { fun start() { run(); this.run() } }",
+                "import missing.String\ninterface A { fun run(x: String) }\ninterface B { fun run(x: String) }\ninterface Both : A, B { fun start(x: String) { run(x); this.run(x) } }",
+                "interface A { fun run(x: Int) }\ninterface B { fun run(x: Int) }\ninterface Both : A, B { fun start() { run(\"x\"); this.run(\"x\") } }",
+            ][..],
+        ),
+    ] {
+        for &source in sources {
+            let result = resolution(language, &[(path, source)], &[]);
+            assert_eq!(calls(&result, path).count(), 0, "{source}: {result:?}");
+        }
+    }
+}
+
+#[test]
+fn matching_interface_parameter_types_keep_both_calls() {
+    for (language, path, source, primitive) in [
+        (
+            "java",
+            "Use.java",
+            "class Value {} interface A { void run(Parameter x); } interface B { void run(Parameter x); } interface Both extends A, B { default void start(Parameter x) { run(x); this.run(x); } }",
+            "int",
+        ),
+        (
+            "kotlin",
+            "Use.kt",
+            "class Value {}\ninterface A { fun run(x: Parameter) }\ninterface B { fun run(x: Parameter) }\ninterface Both : A, B { fun start(x: Parameter) { run(x); this.run(x) } }",
+            "Int",
+        ),
+    ] {
+        for parameter in [primitive, "Value"] {
+            let source = source.replace("Parameter", parameter);
+            let result = resolution(language, &[(path, &source)], &[]);
+            let edges = calls(&result, path).collect::<Vec<_>>();
+            assert_eq!(edges.len(), 4, "{source}: {result:?}");
+            for owner in ["A", "B"] {
+                assert_eq!(
+                    edges
+                        .iter()
+                        .filter(|edge| target_path_ends_with(edge, &[owner, "run"]))
+                        .count(),
+                    2
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inherited_overloads_keep_exactly_the_applicable_declarations() {
+    for (language, path, source) in [
+        (
+            "java",
+            "Use.java",
+            "class Value {} interface A { void run(Value x); } interface B { void run(Value x[]); } interface Both extends A, B { default void start(Value x) { run(x); this.run(x); } }",
+        ),
+        (
+            "java",
+            "Use.java",
+            "interface A { void run(int x); } interface B { void run(String x); } interface Both extends A, B { default void start() { run(1); this.run(1); } }",
+        ),
+        (
+            "kotlin",
+            "Use.kt",
+            "interface A { fun run(x: Int) }\ninterface B { fun run(x: String) }\ninterface Both : A, B { fun start() { run(1); this.run(1) } }",
+        ),
+    ] {
+        for tied in [false, true] {
+            let source = if !tied {
+                source.to_owned()
+            } else if language == "java" {
+                let parameter = if source.contains("Value") {
+                    "Value"
+                } else {
+                    "int"
+                };
+                source.replace(
+                    "interface Both extends A, B",
+                    &format!(
+                        "interface C {{ void run({parameter} x); }} interface Both extends A, B, C"
+                    ),
+                )
+            } else {
+                source.replace(
+                    "interface Both : A, B",
+                    "interface C { fun run(x: Int) }\ninterface Both : A, B, C",
+                )
+            };
+            let answer = resolution(language, &[(path, &source)], &[]);
+            let edges = calls(&answer, path).collect::<Vec<_>>();
+            assert_eq!(
+                edges.len(),
+                if tied { 4 } else { 2 },
+                "{source}: {answer:?}"
+            );
+            for owner in ["A", "C"] {
+                assert_eq!(
+                    edges
+                        .iter()
+                        .filter(|edge| target_path_ends_with(edge, &[owner, "run"]))
+                        .count(),
+                    if owner == "A" || tied { 2 } else { 0 }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn array_rank_edits_invalidate_unchanged_java_callers() {
+    use super::{parse_sources, resolution_from_parsed};
+    let mut previous: Option<std::sync::Arc<crate::static_resolution::StaticReplay>> = None;
+    for (parameter, count) in [("int x[]", 1), ("int x  ", 2), ("int[] x", 1)] {
+        let b = format!("interface B {{ void run({parameter}); }}");
+        let sources = [
+            ("A.java", "interface A { void run(int x); }"),
+            ("B.java", b.as_str()),
+            (
+                "Both.java",
+                "interface Both extends A, B { default void start() { run(1); } }",
+            ),
+        ];
+        let parsed = parse_sources(&sources);
+        let mut warm = resolution_from_parsed(
+            "java",
+            &sources,
+            &[],
+            &parsed,
+            &|graph, documents, namespace| {
+                crate::static_resolution::resolve_reusing(
+                    graph,
+                    documents,
+                    &[],
+                    namespace,
+                    previous.as_deref(),
+                )
+            },
+        );
+        previous = warm.replay.take();
+        let cold = resolution("java", &sources, &[]);
+        for answer in [&warm, &cold] {
+            let edges = calls(answer, "Both.java").collect::<Vec<_>>();
+            assert_eq!(edges.len(), count, "{parameter}: {answer:?}");
+            assert!(
+                edges
+                    .iter()
+                    .any(|edge| target_path_ends_with(edge, &["A", "run"]))
+            );
+        }
+    }
+}
+
+#[test]
+fn java_local_array_rank_selects_the_matching_interface() {
+    for (local, owner) in [
+        ("int v = 1", "A"),
+        ("int v[] = {1}", "B"),
+        ("int[] v = {1}", "B"),
+        ("int first = 0, v[] = {1}", "B"),
+        ("int[] v[] = {{1}}", "C"),
+    ] {
+        let source = format!(
+            "interface A {{ void run(int x); }} interface B {{ void run(int[] x); }}
+             interface C {{ void run(int[][] x); }} interface Both extends A, B, C {{
+             default void start() {{ {local}; run(v); }} }}"
+        );
+        let answer = resolution("java", &[("Use.java", &source)], &[]);
+        let edges = calls(&answer, "Use.java").collect::<Vec<_>>();
+        assert_eq!(edges.len(), 1, "{local}: {edges:?}");
+        assert!(
+            target_path_ends_with(edges[0], &[owner, "run"]),
+            "{local}: {edges:?}"
+        );
+    }
+}
+
+#[test]
+fn equivalent_java_array_declarators_and_nested_calls_keep_both_targets() {
+    for (parameter, argument, repeats) in [
+        ("int[]", "values", 1),
+        ("Value", "make()", 128),
+        ("Value", "new Value()", 1),
+    ] {
+        let other = if parameter == "int[]" {
+            "int x[]"
+        } else {
+            "Value x"
+        };
+        let body = format!("run({argument});").repeat(repeats);
+        let source = format!(
+            "class Value {{}} interface A {{ void run({parameter} x); }}
+            interface B {{ void run({other}); }} interface Both extends A, B {{
+            Value make(); default void start(int values[]) {{ {body} }} }}"
+        );
+        let answer = resolution("java", &[("Use.java", &source)], &[]);
+        for owner in ["A", "B"] {
+            assert_eq!(
+                calls(&answer, "Use.java")
+                    .filter(|edge| target_path_ends_with(edge, &[owner, "run"]))
+                    .count(),
+                repeats
+            );
+        }
+    }
+}

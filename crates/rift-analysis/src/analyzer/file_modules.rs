@@ -32,7 +32,7 @@ impl Records {
         let namespace = input.module_placement_input();
         let authored = super::module::typescript::checked_javascript_module_paths(&namespace);
         let supplemental = self.retain_ecmascript_modules(owner, analyzed, semantics, &authored)?;
-        self.retain_javascript_documented_types(analyzed, semantics, &uses);
+        self.retain_javascript_documented_types(analyzed, semantics);
         self.retain_javascript_callback_argument_properties(owner, analyzed)?;
         if matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             let candidates = self.checked_local_export_module_candidates(analyzed, semantics);
@@ -71,35 +71,30 @@ impl Records {
         self.retain_supplemental_ecmascript_modules(owner, analyzed, semantics, &supplemental)
     }
 
-    /// Reads only the selected units' module uses; declaration edges are already retained.
+    /// Retains type uses under the symbol that owns their documentation.
     fn retain_javascript_documented_types(
         &mut self,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
-        uses: &UsesByOwner<'_>,
     ) {
         let objects = self
             .objects
             .iter()
             .filter_map(|row| row.fqdn.as_ref())
             .collect::<BTreeSet<_>>();
-        let references = analyzed
+        let units = analyzed
             .iter()
             .filter(|file| {
-                rift_syntax::ShippedLanguage::of(file.file.syntax().language())
-                    == Some(rift_syntax::ShippedLanguage::JavaScript)
+                ShippedLanguage::of(file.file.syntax().language())
+                    == Some(ShippedLanguage::JavaScript)
             })
-            .filter_map(|file| Some((file, semantics.unit_module(file.placement.unit())?)))
-            .filter(|(_, module)| objects.contains(module))
-            .flat_map(|(file, module)| {
-                uses.get(module)
-                    .into_iter()
-                    .flatten()
-                    .filter(move |edge| {
-                        edge.kind == EdgeKind::HasType
-                            && edge.source.unit() == file.placement.unit()
-                    })
-                    .map(move |edge| (module, edge.clone()))
+            .map(|file| file.placement.unit())
+            .collect::<BTreeSet<_>>();
+        let references = owned_uses(semantics)
+            .filter(|(from, edge)| {
+                objects.contains(from)
+                    && edge.kind == EdgeKind::HasType
+                    && units.contains(edge.source.unit())
             })
             .collect::<Vec<_>>();
         let mut written = self
@@ -1086,14 +1081,11 @@ mod documented_type_tests {
             Some(("package.json", r#"{"name":"beacon","version":"1.0.0","main":"index.js","type":"commonjs","dependencies":{"x":"1.0.0"}}"#)),
         ).expect("JavaScript package");
         let (publication, files, semantics, _) = analysis.into_parts();
-        let modules = files
-            .iter()
-            .filter_map(|file| semantics.unit_module(file.placement.unit()))
-            .collect::<BTreeSet<_>>();
         let candidates = owned_uses(&semantics)
-            .filter(|(owner, used)| modules.contains(owner) && used.kind == EdgeKind::HasType)
+            .filter(|(_, used)| used.kind == EdgeKind::HasType)
             .collect::<Vec<_>>();
         assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].0.as_str().ends_with("#value"));
         let expected = protocol_use(candidates[0].clone());
         let mut provider_row = expected.clone();
         provider_row.provider = EdgeProvider::Lsp;
@@ -1103,10 +1095,10 @@ mod documented_type_tests {
             objects: publication.objects,
             ..Records::default()
         };
-        records.retain_javascript_documented_types(&files, &semantics, &uses_by_owner(&semantics));
+        records.retain_javascript_documented_types(&files, &semantics);
         assert_eq!(records.edges.as_slice(), std::slice::from_ref(&expected));
         records.edges[0] = provider_row.clone();
-        records.retain_javascript_documented_types(&files, &semantics, &uses_by_owner(&semantics));
+        records.retain_javascript_documented_types(&files, &semantics);
         assert_eq!(records.edges, [provider_row]);
         assert_eq!(
             documented_type_edge_key(&records.edges[0]),

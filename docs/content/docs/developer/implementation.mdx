@@ -1622,6 +1622,15 @@ For Rust, JavaScript, TypeScript, and Python, the passes after the parse walk th
 the edit changed and take the other rows from the text before it. These rows are held beside the
 trees, up to 64 MiB together. For Java and Kotlin the passes read the whole file.
 
+Each `Cargo.toml` is parsed once and held with the publication until its file identity changes.
+One with a syntax error is read statement by statement from its own text, never from the text
+before the edit. A key whose value cannot be read stays with a marker that every reader refuses,
+because an absent key states something too: without `lib.name`, the crate has the name of the
+package. A line that can hide another key or table marks all that it can hide. In a file with
+conflict markers, only what both sides state counts. A crate whose name is lost this way gets no
+addresses, and the tools answer a question about it with the path of the manifest and the line of
+its first syntax error. The server log has the same path and line.
+
 The JavaScript, TypeScript, Python, Rust, Kotlin, and Angular grammars, and the embedded ty
 engine, carry small Rift changes. Each comes from a fork in the `volarized` organization. The
 root `Cargo.toml` pins every fork by commit in `[workspace.dependencies]`, and crate manifests

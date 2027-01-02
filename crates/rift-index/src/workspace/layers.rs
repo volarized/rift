@@ -205,7 +205,7 @@ impl WorkspaceIndex {
 
     /// Whether a record this index reads, of its own files or of its base's, has the address
     /// `identity`. A file can lie in another layer than the one that declares its module.
-    pub(super) fn declares(&self, identity: &SymbolAddress) -> bool {
+    pub(crate) fn declares(&self, identity: &SymbolAddress) -> bool {
         self.graph_layers()
             .any(|layer| layer.records_of(identity).next().is_some())
     }

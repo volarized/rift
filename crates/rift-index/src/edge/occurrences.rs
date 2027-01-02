@@ -632,6 +632,14 @@ pub(crate) struct OccurrenceMembers {
     scopes: Owners,
     by_owner: BTreeMap<SymbolAddress, Vec<usize>>,
     by_reference: BTreeMap<ContributionReference, Vec<usize>>,
+    module_owners: BTreeMap<(SymbolAddress, SourceUnitId), usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemberRole {
+    Declaration,
+    Module,
+    FileOwner,
 }
 
 /// One use before its endpoints are bound to records: where it is, what it relates, and the
@@ -693,7 +701,7 @@ impl OccurrenceMembers {
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         let mut members = Self::empty();
-        members.admit(catalog.into_contributions(), true)?;
+        members.admit(catalog.into_contributions(), MemberRole::Declaration)?;
         members.scopes = owner_scopes(members.members.keys());
         members.with_modules(index, language, context)
     }
@@ -708,15 +716,16 @@ impl OccurrenceMembers {
             scopes: BTreeMap::new(),
             by_owner: BTreeMap::new(),
             by_reference: BTreeMap::new(),
+            module_owners: BTreeMap::new(),
         }
     }
 
-    /// Adds each of `contributions` that has a local file coordinate. One that is `placed`
-    /// owns the uses it encloses; a file module encloses nothing, so no coordinate reaches it.
+    /// Adds local contributions according to their role. A file owner binds only uses
+    /// owned by its module in its own file; it never becomes a second target.
     fn admit(
         &mut self,
         contributions: impl Iterator<Item = CandidateContribution>,
-        placed: bool,
+        role: MemberRole,
     ) -> Result<(), SymbolUnavailableReason> {
         for contribution in contributions {
             let Some(coordinate) = local_coordinate(&contribution.source().uri)? else {
@@ -724,20 +733,30 @@ impl OccurrenceMembers {
             };
             let position = self.contributions.len();
             self.files.entry(coordinate.0.clone()).or_insert(position);
-            if placed {
+            if role == MemberRole::Declaration {
                 self.members
                     .entry(coordinate.clone())
                     .or_default()
                     .push(position);
             }
-            self.by_owner
-                .entry(contribution.identity().owner().clone())
-                .or_default()
-                .push(position);
-            self.by_reference
-                .entry(contribution.member().clone())
-                .or_default()
-                .push(position);
+            if role == MemberRole::FileOwner {
+                self.module_owners.insert(
+                    (
+                        contribution.identity().owner().clone(),
+                        coordinate.0.clone(),
+                    ),
+                    position,
+                );
+            } else {
+                self.by_owner
+                    .entry(contribution.identity().owner().clone())
+                    .or_default()
+                    .push(position);
+                self.by_reference
+                    .entry(contribution.member().clone())
+                    .or_default()
+                    .push(position);
+            }
             self.contributions.push(contribution);
             self.coordinates.push(coordinate);
         }
@@ -764,8 +783,24 @@ impl OccurrenceMembers {
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
-        self.admit(modules.into_contributions(), false)?;
+        self.admit_modules(index, modules.into_contributions())?;
         Ok(self)
+    }
+
+    fn admit_modules(
+        &mut self,
+        index: &crate::WorkspaceIndex,
+        modules: impl Iterator<Item = CandidateContribution>,
+    ) -> Result<(), SymbolUnavailableReason> {
+        for module in modules {
+            let role = if index.declares(module.address()) {
+                MemberRole::FileOwner
+            } else {
+                MemberRole::Module
+            };
+            self.admit(std::iter::once(module), role)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn contributions(&self) -> &[CandidateContribution] {
@@ -813,6 +848,7 @@ impl OccurrenceMembers {
     /// contributions in the unit of `at`, else all of them. A Rust module file names its module,
     /// whose contribution is the `mod` declaration in the parent file.
     fn named(&self, owner: &SymbolAddress, (unit, start, end): &Coordinate) -> Vec<usize> {
+        let file_owner = self.module_owners.get(&(owner.clone(), unit.clone()));
         let named = self.owned_by(owner);
         let local = named
             .iter()
@@ -820,7 +856,7 @@ impl OccurrenceMembers {
             .copied()
             .collect::<Vec<_>>();
         if local.is_empty() {
-            return named.to_vec();
+            return file_owner.map_or_else(|| named.to_vec(), |position| vec![*position]);
         }
         let enclosing = local
             .iter()
@@ -831,7 +867,7 @@ impl OccurrenceMembers {
             .copied()
             .collect::<Vec<_>>();
         if enclosing.is_empty() {
-            local
+            file_owner.map_or(local, |position| vec![*position])
         } else {
             enclosing
         }

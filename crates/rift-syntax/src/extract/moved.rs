@@ -283,7 +283,7 @@ moved_kinds! {
     }
     StaticBindingKind {
         JvmImport { target, star, member },
-        JvmReceiver { target },
+        JvmReceiver { target, rank },
         Local,
         Shadow,
         TypeScriptInference,

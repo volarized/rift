@@ -1616,9 +1616,10 @@ impl EcmaScriptRules<'_> {
     /// The declaration an export assignment renders, exported when its assignment is.
     fn assigned_declaration(
         &self,
-        assignment: Node<'_>,
+        visited: Visited<'_, '_>,
         text: &str,
     ) -> Result<Option<Declaration>, RiftError> {
+        let assignment = visited.syntax_element();
         let Some((name, kind, value)) = self.assigned_export(assignment, text) else {
             return Ok(None);
         };
@@ -1631,14 +1632,19 @@ impl EcmaScriptRules<'_> {
         if self.exports.declared.contains(&assignment.id()) {
             kinds.push(SymbolKind::Public);
         }
+        let statement = visited
+            .parent()
+            .filter(|parent| parent.syntax_element().kind_id() == self.kinds.expression_statement)
+            .unwrap_or(visited);
+        let (documentation, documentation_ranges) = self.attached_jsdoc(statement, text)?;
         Ok(Some(Declaration {
             name: name.to_owned(),
             kind: kind.as_str(),
             kinds,
             visibility: None,
             body_range: body.map(extract::byte_range).transpose()?,
-            documentation: Vec::new(),
-            documentation_ranges: Vec::new(),
+            documentation,
+            documentation_ranges,
         }))
     }
 
@@ -2347,7 +2353,7 @@ impl GrammarRules for EcmaScriptRules<'_> {
                 documentation_ranges: Vec::new(),
             }));
         }
-        if let Some(declaration) = self.assigned_declaration(syntax_element, text)? {
+        if let Some(declaration) = self.assigned_declaration(visited, text)? {
             return Ok(Some(declaration));
         }
         let Some(kind) = self.kinds.symbol_kind(syntax_element) else {

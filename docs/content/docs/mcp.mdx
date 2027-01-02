@@ -364,7 +364,11 @@ addresses. If Rift does not read the standard library that owns the address, the
 that library and its version so the agent can select a package context. If the address points
 into a file or folder that Rift has no permission to open, `unreadable` names it. Rift can tell
 this for JavaScript and TypeScript, except the files that the root `package.json` names as
-entries, and for Python where `pyproject.toml` lists no modules.
+entries, and for Python where `pyproject.toml` lists no modules. For Rust, `unreadable` names a
+`Cargo.toml` and the `line` of its syntax error when the error can hide the name of the crate in
+the address. If Rift lacks permission to read a manifest, the answer gives its path without a
+line. When several manifests could name the crate, `other_manifests` lists the remaining paths.
+Repair the syntax error or grant read access and send the same request again.
 
 A `source` that disagrees with the symbol fails with `invalid_request` naming both. One failed
 address fails the whole request.
@@ -441,8 +445,8 @@ that found each edge.
 
 For a symbol of a library, `in` lists the uses in your project that Rift's own analysis finds,
 with those a language engine found for an earlier question, and `out` stays empty. A standard
-library symbol that the project doesn't use names its library, and a symbol in a file or folder
-that Rift cannot open names that, as in `symbols`.
+library symbol that the project doesn't use names its library. As in `symbols`, `unreadable`
+names the file or folder that prevents Rift from checking a symbol.
 
 When a [language engine](/docs/developer/configuration#languages-and-lsp), such as
 rust-analyzer, is configured for the language, `edges` waits for it and adds the edges it finds.
@@ -592,6 +596,10 @@ An edit to a manifest such as `pyproject.toml` can give symbols in unedited file
 `change` then lists the edit to the manifest and can leave those symbols out, while `symbols` and
 `edges` use the new addresses. For `Cargo.toml`, and for the files that the root `package.json`
 names as entries, `change` lists the symbols with a new address too.
+
+If a changed `Cargo.toml` has a syntax error, `change` shows the path and line to fix.
+Rift keeps the addresses it can read from the rest of the manifest. A missing crate name
+does not make unchanged Rust declarations appear modified.
 
 <McpTool name="change" />
 

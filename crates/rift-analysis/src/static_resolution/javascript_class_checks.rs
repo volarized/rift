@@ -355,6 +355,60 @@ impl<'source> Index<'source> {
         })
     }
 
+    /// Compare known instance members. Missing annotations do not by themselves
+    /// contradict a bound, but incompatible primitive types do.
+    pub(super) fn javascript_satisfies_bound(
+        &self,
+        required: &[Target<'source>],
+        actual: &[Target<'source>],
+        work: &mut Work,
+    ) -> Option<bool> {
+        let mut names = BTreeMap::new();
+        for &class in actual {
+            let file = self.files.of(class)?;
+            for member in file.javascript_instance_members(class.symbol) {
+                work.charge();
+                names.entry(member.name.as_str()).or_insert((class, member));
+            }
+        }
+        for &class in required {
+            let file = self.files.of(class)?;
+            for member in file.javascript_instance_members(class.symbol) {
+                work.charge();
+                let Some(&(owner, other)) = names.get(member.name.as_str()) else {
+                    if file.javascript_is_optional(member) {
+                        continue;
+                    }
+                    return Some(false);
+                };
+                let holder = self.files.of(owner)?;
+                if (is_private(member) || is_private(other)) && !is_same_type(class, owner)
+                    || !file.javascript_is_optional(member) && holder.javascript_is_optional(other)
+                {
+                    return Some(false);
+                }
+                if let (Some(left), Some(right)) = (
+                    file.javascript_written_form(class, member),
+                    holder.javascript_written_form(owner, other),
+                ) {
+                    let primitive = |text: &str| {
+                        matches!(text, "string" | "number" | "boolean" | "bigint" | "symbol")
+                    };
+                    let result = |text: &'source str| {
+                        text.rsplit_once(')')
+                            .and_then(|(_, tail)| tail.trim().strip_prefix(':'))
+                            .map_or(text, str::trim)
+                    };
+                    let (a, b) = (result(left.text), result(right.text));
+                    if a != b && primitive(a) && primitive(b) {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+        Some(true)
+    }
+
     /// The members that the types of `line` declare and those of `other` lack.
     fn javascript_own_members(
         &self,
@@ -913,7 +967,7 @@ impl<'source> File<'source> {
 
     /// The type written behind the declared `name`: `Bus | Other` in
     /// `bus?: Bus | Other = made()`.
-    fn javascript_written_type(&self, name: ByteRange) -> Option<ByteRange> {
+    pub(super) fn javascript_written_type(&self, name: ByteRange) -> Option<ByteRange> {
         let source = self.javascript_behind(name)?;
         let behind = source.trim_start();
         let behind = behind.strip_prefix(['?', '!']).unwrap_or(behind);

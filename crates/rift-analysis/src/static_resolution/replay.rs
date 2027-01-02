@@ -3652,7 +3652,10 @@ impl<'index, 'source> Replay<'index, 'source> {
         let rank = held.rank(path, reserved || self.is_own(path, &held));
         let direct = held.direct_bytes();
         let weakest = self.ranked.as_ref().and_then(BTreeSet::first);
-        let declined = held.entry().used == 0
+        // An unchanged JVM interface can have declarations but no references.
+        // Keep its primary pass so an edit of a subinterface can reuse it.
+        let declined = (held.entry().used == 0
+            && !jvm::is_jvm(self.index.files.0[path.as_str()].language))
             || direct > self.retained_bytes_max
             || self.charged().saturating_add(direct) > self.retained_bytes_max
                 && weakest.is_some_and(|weakest| *weakest >= rank);

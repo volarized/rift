@@ -218,6 +218,31 @@ fn record_call(
     Ok(())
 }
 
+/// Java permits dimensions on both the type and the individual declarator.
+/// Count direct brackets only, excluding any in annotations or initializers.
+fn declared_type(
+    language: JvmLanguage,
+    declarator: Node<'_>,
+    target: Node<'_>,
+) -> Result<crate::JvmParameter, RiftError> {
+    if language != JvmLanguage::Java {
+        return Ok((byte_range(target)?, 0));
+    }
+    let dimensions = |node: Node<'_>| {
+        node.child_by_field_name("dimensions").map_or(0, |array| {
+            array
+                .children(&mut array.walk())
+                .filter(|token| token.kind() == "[")
+                .count()
+        })
+    };
+    let base = target.child_by_field_name("element").unwrap_or(target);
+    Ok((
+        byte_range(base)?,
+        dimensions(target) + dimensions(declarator),
+    ))
+}
+
 /// Records the written type of each parameter of a method, if every parameter has one.
 fn record_parameter_types(
     language: JvmLanguage,
@@ -241,7 +266,7 @@ fn record_parameter_types(
                     .or_else(|| kinds.child(parameter, NodeKind::Type))
             {
                 if let Some(types) = types.as_mut() {
-                    types.push(byte_range(target)?);
+                    types.push(declared_type(language, parameter, target)?);
                 }
             } else {
                 types = None;
@@ -425,6 +450,41 @@ fn type_name<'tree>(kinds: &Kinds, mut node: Node<'tree>) -> Option<Node<'tree>>
     None
 }
 
+fn binding_type<'tree>(
+    kinds: &Kinds,
+    node: Node<'tree>,
+    parent: Option<Node<'tree>>,
+) -> Option<Node<'tree>> {
+    let inferred = || {
+        let parent = parent.filter(|parent| kinds.kind(*parent) == Some(NodeKind::Property))?;
+        let value = kinds.child(parent, NodeKind::Call)?;
+        first(value)
+    };
+    if matches!(
+        kinds.kind(node),
+        Some(NodeKind::InstanceOf | NodeKind::PatternVariable)
+    ) {
+        return None;
+    }
+    kinds
+        .field(node, Field::Type)
+        .or_else(|| kinds.child(node, NodeKind::Type))
+        .or_else(|| kinds.child(node, NodeKind::CatchType).and_then(first))
+        .or_else(|| parent.and_then(|parent| kinds.field(parent, Field::Type)))
+        .or_else(|| {
+            parent
+                .filter(|parent| kinds.kind(*parent) == Some(NodeKind::Accessor))
+                .and_then(|accessor| accessor.parent())
+                .and_then(|property| kinds.child(property, NodeKind::Variable))
+                .and_then(|variable| {
+                    kinds
+                        .field(variable, Field::Type)
+                        .or_else(|| kinds.child(variable, NodeKind::Type))
+                })
+        })
+        .or_else(inferred)
+}
+
 fn capture_binding(
     language: JvmLanguage,
     visited: Visited<'_, '_>,
@@ -450,36 +510,7 @@ fn capture_binding(
     let Some(scope) = binding_scope(kinds, node) else {
         return Ok(());
     };
-    let inferred = || {
-        let parent = parent.filter(|parent| kinds.kind(*parent) == Some(NodeKind::Property))?;
-        let value = kinds.child(parent, NodeKind::Call)?;
-        first(value)
-    };
-    let pattern = matches!(
-        kinds.kind(node),
-        Some(NodeKind::InstanceOf | NodeKind::PatternVariable)
-    );
-    let target = (!pattern)
-        .then(|| {
-            kinds
-                .field(node, Field::Type)
-                .or_else(|| kinds.child(node, NodeKind::Type))
-                .or_else(|| kinds.child(node, NodeKind::CatchType).and_then(first))
-                .or_else(|| parent.and_then(|parent| kinds.field(parent, Field::Type)))
-                .or_else(|| {
-                    parent
-                        .filter(|parent| kinds.kind(*parent) == Some(NodeKind::Accessor))
-                        .and_then(|accessor| accessor.parent())
-                        .and_then(|property| kinds.child(property, NodeKind::Variable))
-                        .and_then(|variable| {
-                            kinds
-                                .field(variable, Field::Type)
-                                .or_else(|| kinds.child(variable, NodeKind::Type))
-                        })
-                })
-                .or_else(inferred)
-        })
-        .flatten();
+    let target = binding_type(kinds, node, parent);
     let member = matches!(
         kinds.kind(scope),
         Some(
@@ -519,9 +550,10 @@ fn capture_binding(
             byte_range(name)?.end
         },
         kind: match target {
-            Some(target) => StaticBindingKind::JvmReceiver {
-                target: byte_range(target)?,
-            },
+            Some(target) => {
+                let (target, rank) = declared_type(language, node, target)?;
+                StaticBindingKind::JvmReceiver { target, rank }
+            }
             None => StaticBindingKind::Local,
         },
     });
@@ -569,4 +601,25 @@ fn binding_scope<'tree>(kinds: &Kinds, node: Node<'tree>) -> Option<Node<'tree>>
         scope = parent.parent();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StaticFactsParts;
+    use crate::ByteRange;
+    #[test]
+    fn jvm_signatures_round_trip_only_with_the_parameter_rank() {
+        let range = ByteRange { start: 0, end: 1 };
+        let parts = StaticFactsParts {
+            jvm_methods: vec![(range, vec![(range, 1)])],
+            ..StaticFactsParts::default()
+        };
+        let mut wire = serde_json::to_value(&parts).expect("signature");
+        assert_eq!(
+            serde_json::from_value::<StaticFactsParts>(wire.clone()).expect("ranked parameter"),
+            parts
+        );
+        wire["jvm_methods"] = serde_json::json!([[range, [range]]]);
+        assert!(serde_json::from_value::<StaticFactsParts>(wire).is_err());
+    }
 }

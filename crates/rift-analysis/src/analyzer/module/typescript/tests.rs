@@ -1413,16 +1413,22 @@ fn package_ambient_global_unquoted_and_outside_remain_unknown() {
 #[test]
 fn package_ambient_module_keeps_id_with_malformed_members() {
     let metadata = include_str!("../../../../tests/fixtures/types-node-package.json");
-    for source in [
-        "declare module \"node:buffer\" { export function isUtf8(input: ): boolean; }",
-        "declare module \"node:buffer\" { global { interface Broken { value: } } }",
+    for (source, expected) in [
+        (
+            "declare module \"node:buffer\" { export function isUtf8(input: ): boolean; }",
+            &["\"node:buffer\"", "\"node:buffer\".isUtf8"][..],
+        ),
+        (
+            "declare module \"node:buffer\" { global { interface Broken { value: } } }",
+            &["\"node:buffer\""][..],
+        ),
     ] {
         let (found, facts) = ambient_prepared(&types_node_owner(), Some(metadata), source);
         assert!(facts.has_errors());
         let anchors = &found.anchors["buffer.d.ts"];
         assert_eq!(
             anchors.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["\"node:buffer\""],
+            expected,
             "{source}"
         );
         let identity =

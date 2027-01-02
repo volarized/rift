@@ -178,6 +178,24 @@ error_namespace! {
         },
     }
 
+    read_manifest_ambiguous {
+        message = "{detail}",
+        action = "repair the listed manifests or grant read access, then retry",
+        fields = {
+            detail: required(string),
+        },
+    }
+
+    read_manifest_unreadable {
+        message = "{entry} {path} has a syntax error at line {line}",
+        action = "repair that line, then retry",
+        fields = {
+            entry: required(string),
+            line: required(unsigned),
+            path: required(path),
+        },
+    }
+
     read_no_results {
         message = "no result exists during {operation}: {detail}",
         action = "use one of the closest names, or search for a symbol or source",

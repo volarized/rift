@@ -791,6 +791,13 @@ impl TryFrom<ObjectUnavailableInput> for ObjectUnavailable {
 #[serde(tag = "code", deny_unknown_fields, rename_all = "snake_case")]
 #[schemars(transform = schema::pair_identity_unresolved_source)]
 pub enum ReadWarning {
+    /// A Cargo manifest has a syntax error. Rift uses the entries it can read.
+    ManifestSyntax {
+        /// The manifest path below the project root.
+        path: String,
+        /// The first line with a syntax error, counted from one.
+        line: u64,
+    },
     /// Syntax or a language server request was unavailable. Other evidence still answers.
     CapabilityUnavailable {
         /// The affected language and cause.
@@ -2782,6 +2789,13 @@ mod tests {
     fn every_tier_warning_round_trips_under_its_code_tag() {
         let cases = [
             (
+                ReadWarning::ManifestSyntax {
+                    path: "Cargo.toml".into(),
+                    line: 2,
+                },
+                json!({"code":"manifest_syntax","path":"Cargo.toml","line":2}),
+            ),
+            (
                 ReadWarning::SourceUnavailable {
                     unit: Some(
                         SourceAddress::parse("rift://source?namespace=local&path=src/invalid.rs")
@@ -3068,6 +3082,7 @@ mod tests {
             .map(|arm| arm["properties"]["code"].clone())
             .collect();
         for code in [
+            "manifest_syntax",
             "source_unavailable",
             "large_file_skipped",
             "large_file_unparsed",

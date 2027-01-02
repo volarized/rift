@@ -547,6 +547,7 @@ impl WorkspaceIndex {
         self.symbol_declarations = OnceLock::new();
         self.symbol_view = OnceLock::new();
         self.left_out_reads.denied_places = OnceLock::new();
+        self.left_out_reads.rust_manifests = OnceLock::new();
         self.documentation_layer = OnceLock::new();
         self
     }

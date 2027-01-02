@@ -3,6 +3,7 @@
 mod captured_rows;
 mod declarations;
 mod external;
+pub(crate) use external::registry_crates;
 pub use external::standard_library_of;
 mod javascript;
 mod javascript_callbacks;
@@ -2218,6 +2219,7 @@ impl<'source> File<'source> {
             names: names.into_values().flatten().collect(),
             ranges: ranges.into_iter().collect(),
             callables: EnclosingDefinitions::new(callables),
+            documentation: Declarations::documentation(self.document, self.facts),
             package_bindings: package_bindings.into_boxed_slice(),
             used: work.used.saturating_sub(before),
             bytes: OnceLock::new(),
@@ -3513,6 +3515,11 @@ impl<'source> Index<'source> {
                 return None;
             }
             work.charge();
+            if replay::jvm::is_jvm(file.language)
+                && let Some((occurrence, further)) = self.jvm_call_occurrences(file, call, work)
+            {
+                return Some((Some(occurrence), further, None));
+            }
             let mut occurrence = self.call_occurrence(file, call, work);
             if file
                 .document
@@ -3523,7 +3530,7 @@ impl<'source> Index<'source> {
                 occurrence.edge_from = self.javascript_call_from(file, call.range, work);
             }
             if occurrence.is_some() {
-                return Some((occurrence, None));
+                return Some((occurrence, Vec::new(), None));
             }
             let external = self.external_call(file, call, work).and_then(|target| {
                 self.external_occurrence(
@@ -3535,10 +3542,10 @@ impl<'source> Index<'source> {
                     work,
                 )
             });
-            Some((None, external))
+            Some((None, Vec::new(), external))
         });
         for (call, found) in calls.iter().zip(found) {
-            let Some((occurrence, external)) = found else {
+            let Some((occurrence, further, external)) = found else {
                 continue;
             };
             if let Some(external) = external {
@@ -3572,14 +3579,18 @@ impl<'source> Index<'source> {
                     .or_default()
                     .push(*call);
             }
-            if occurrence
-                .as_ref()
-                .is_none_or(|occurrence| !matches!(occurrence.target, NormalizedTarget::Symbol(_)))
+            if !occurrence
+                .iter()
+                .chain(&further)
+                .any(|occurrence| matches!(occurrence.target, NormalizedTarget::Symbol(_)))
                 && let Some(coverage) = result.edge_calls.get_mut(file.document.placement.unit())
             {
                 coverage.unresolved.push(call.range);
             }
             result.record_kind(occurrence, rift_protocol::read::EdgeKind::Calls);
+            for occurrence in further {
+                result.record(Some(occurrence));
+            }
         }
     }
 
@@ -3744,6 +3755,33 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<StaticOccurrence> {
         let target = self.call_target(file, call, work)?;
+        self.call_occurrence_of(file, call, target)
+    }
+
+    /// The first declaration that a Java or Kotlin call can mean, and the further ones.
+    fn jvm_call_occurrences(
+        &self,
+        file: &File<'source>,
+        call: &StaticCall,
+        work: &mut Work,
+    ) -> Option<(StaticOccurrence, Vec<StaticOccurrence>)> {
+        if file.blocked(call.range.start) {
+            return None;
+        }
+        let mut occurrences = self
+            .jvm_call(file, call, work)?
+            .into_iter()
+            .map(|target| self.call_occurrence_of(file, call, target));
+        let first = occurrences.next()??;
+        Some((first, occurrences.collect::<Option<_>>()?))
+    }
+
+    fn call_occurrence_of(
+        &self,
+        file: &File<'source>,
+        call: &StaticCall,
+        target: Target<'source>,
+    ) -> Option<StaticOccurrence> {
         let mut occurrence = self.occurrence(
             file,
             call.range,
@@ -3942,7 +3980,6 @@ impl<'source> Index<'source> {
         match file.language {
             Some(language) if language.is_ecmascript() => self.javascript_call(file, call, work),
             Some(ShippedLanguage::Rust) => self.rust().call(file, call, work),
-            language if replay::jvm::is_jvm(language) => self.jvm_call(file, call, work),
             Some(ShippedLanguage::Python) => self.edge_python_call(file, call, work),
             _ => None,
         }

@@ -4547,3 +4547,218 @@ fn declaration_file_calls_follow_the_typescript_module() {
         expected
     );
 }
+
+#[test]
+fn javascript_documented_workspace_types_keep_type_and_method_edges() {
+    let source = "const { Thing } = require('./lib.cjs');
+        /** @param {Thing} value */
+        function one(value) { value.run(); }
+        /** @param {import('./lib.cjs').Thing} value */
+        function inline(value) { value.run(); }
+        /** @type {import('./lib.cjs').Thing} */
+        const held = null;
+        function read() { held.run(); }
+        class Local { run() {} }
+        /** @typedef {import('./lib.cjs').Thing} Alias */
+        /** @param {Local} value */
+        function local(value) { value.run(); }
+        exports.one = one; exports.inline = inline; exports.read = read; exports.local = local;";
+    let (_directory, index) = workspace(&[
+        ("main.cjs", source),
+        ("lib.cjs", "exports.Thing = class Thing { run() {} };"),
+    ]);
+    for (from, to) in [
+        ("main#one", "lib#Thing"),
+        ("main#inline", "lib#Thing"),
+        ("main#held", "lib#Thing"),
+        ("main#local", "main#Local"),
+        ("javascript/main", "lib#Thing"),
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::HasType, from, to),
+            "{from} -> {to}"
+        );
+    }
+    // The comment above that declares a type gives `local` none.
+    assert!(!has_edge(
+        &index,
+        EdgeKind::HasType,
+        "main#local",
+        "lib#Thing"
+    ));
+    for (from, to) in [
+        ("main#one", "lib#Thing/run"),
+        ("main#inline", "lib#Thing/run"),
+        ("main#read", "lib#Thing/run"),
+        ("main#local", "main#Local/run"),
+    ] {
+        assert!(
+            has_edge(&index, EdgeKind::Calls, from, to),
+            "{from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn javascript_documented_import_unions_and_arrays_keep_their_owner() {
+    let source = "
+/** @param {import('./lib.cjs').Thing|null} value */
+        function nullable(value) { if (value) value.run(); }
+        /** @param {import('./lib.cjs').Thing[]} values */
+        function array(values) { values[0].run(); }
+        exports.nullable = nullable; exports.array = array;";
+    let (_directory, index) = workspace(&[
+        ("main.cjs", source),
+        ("lib.cjs", "exports.Thing = class Thing { run() {} };"),
+    ]);
+    for from in ["main#nullable", "main#array"] {
+        assert!(
+            has_edge(&index, EdgeKind::HasType, from, "lib#Thing"),
+            "{from}"
+        );
+        assert!(
+            has_edge(&index, EdgeKind::Calls, from, "lib#Thing/run"),
+            "{from}"
+        );
+    }
+}
+
+#[test]
+fn documented_import_paths_are_not_tags_and_nullable_elements_are_callable() {
+    let source = "
+        /** @param {Array<import('./@typedef.cjs').Thing | undefined>} xs */
+        function use(xs) { xs[0]?.run(); }
+        /** @param {(import('./@typedef.cjs').Thing | null)[]} xs */
+        function list(xs) { xs[0]?.run(); }
+        /** @param {Array<import('./@typedef.cjs').Thing | Other>} xs */
+        function mixed(xs) { xs[0]?.run(); }
+        /** @typedef {import('./@typedef.cjs').Thing} Alias */
+        function unrelated() {}
+        exports.use = use; exports.list = list; exports.mixed = mixed;";
+    let (_directory, index) = workspace(&[
+        ("main.cjs", source),
+        ("@typedef.cjs", "exports.Thing = class Thing { run() {} };"),
+    ]);
+    for name in ["main#use", "main#list", "main#mixed"] {
+        assert!(has_edge(&index, EdgeKind::HasType, name, "typedef#Thing"));
+        assert_eq!(
+            has_edge(&index, EdgeKind::Calls, name, "typedef#Thing/run"),
+            name != "main#mixed"
+        );
+    }
+    assert!(!has_edge(
+        &index,
+        EdgeKind::HasType,
+        "main#unrelated",
+        "typedef#Thing"
+    ));
+}
+
+fn assert_header_symbols_readable(index: &WorkspaceIndex, path: &str) {
+    let view = index
+        .symbol_view()
+        .expect("all declaration rows remain readable");
+    let graph = view.normalized_graph();
+    for name in [
+        "main#before",
+        "main#broken",
+        "main#broken/nested",
+        "main#after",
+        "good#read",
+        "other#use",
+    ] {
+        assert!(
+            graph.records().iter().any(|record| record
+                .identity()
+                .is_some_and(|id| id.as_str().ends_with(name))),
+            "{path}: {name}"
+        );
+    }
+    assert!(has_edge(index, EdgeKind::Calls, "other#use", "good#read"));
+    assert!(has_edge(
+        index,
+        EdgeKind::Calls,
+        "main#after",
+        "main#before"
+    ));
+}
+
+#[test]
+fn malformed_ecmascript_headers_keep_names_and_other_files_readable() {
+    for (path, malformed) in [
+        (
+            "main.js",
+            "export function broken(value: number, flag = 1 < 2, other = 2 > 1) { function nested() {} }",
+        ),
+        (
+            "main.js",
+            "export function broken(value: number): void { function nested() {} }",
+        ),
+        (
+            "main.ts",
+            "export function broken(value: number |): void { function nested() {} }",
+        ),
+    ] {
+        let source = format!(
+            "export function before() {{}}\n{malformed}\nexport function after() {{ before(); }}"
+        );
+        let (directory, index) = workspace_with_manifest(
+            &[
+                (path, &source),
+                ("good.js", "export function read() {}"),
+                (
+                    "other.js",
+                    "import { read } from './good.js'; export function use() { read(); }",
+                ),
+            ],
+            module_manifest(),
+        );
+        assert_header_symbols_readable(&index, path);
+        drop(index);
+        rift_history::fixture::init(directory.path());
+        rift_history::fixture::commit_all(directory.path(), "source");
+        for _ in 0..2 {
+            let cache = rift_index::WorkspaceContentCache::default()
+                .for_workspace(directory.path())
+                .expect("stored syntax");
+            let index = WorkspaceIndex::build_with_languages_cancellable_and_cache(
+                directory.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+                &rift_core::LanguageFileSelections::default(),
+                &cache,
+                &|| false,
+            )
+            .expect("new index over stored facts");
+            assert_header_symbols_readable(&index, path);
+            cache.flush_repository().expect("persist syntax");
+        }
+    }
+}
+
+#[test]
+fn a_rejected_header_keeps_member_rows_and_unrelated_symbols_readable() {
+    let (_directory, index) = workspace_with_manifest(
+        &[
+            (
+                "broken.ts",
+                "export interface Broken<out T> extends { value: T }",
+            ),
+            ("good.ts", "export function read() {}"),
+        ],
+        module_manifest(),
+    );
+    let view = index
+        .symbol_view()
+        .expect("every declaration retains its provider row");
+    let graph = view.normalized_graph();
+    for name in ["broken#Broken/value", "good#read"] {
+        assert!(
+            graph.records().iter().any(|record| record
+                .identity()
+                .is_some_and(|id| id.as_str().ends_with(name))),
+            "{name}"
+        );
+    }
+}

@@ -98,6 +98,46 @@ impl WorkspaceIndex {
         Ok(self.warnings.get(place.warning).filter(|_| !is_open))
     }
 
+    /// Unreadable manifests that can hide this crate. A missing line indicates
+    /// that the process had no permission to read the file.
+    #[must_use]
+    pub fn unnamed_rust_manifests(
+        &self,
+        address: &SymbolAddress,
+    ) -> Option<&BTreeMap<ProjectPath, Option<usize>>> {
+        if ShippedLanguage::of(&address.language()) != Some(ShippedLanguage::Rust) {
+            return None;
+        }
+        let path = address.path();
+        if self.semantics.knows_rust_crate(path.module().first()?) {
+            return None;
+        }
+        let possible = self.left_out_reads.rust_manifests.get_or_init(|| {
+            let mut possible = BTreeMap::new();
+            for warning in &self.warnings {
+                if let WorkspaceIndexWarning::UnreadableSource(file) = warning
+                    && file.as_str().rsplit('/').next() == Some("Cargo.toml")
+                {
+                    possible.insert(file.clone(), None);
+                }
+            }
+            for (file, line, unnamed) in self.semantics.rust_manifest_errors() {
+                if unnamed {
+                    possible.insert(file.clone(), Some(line));
+                }
+            }
+            possible
+        });
+        (!possible.is_empty()).then_some(possible)
+    }
+
+    /// The paths and first error lines of damaged Cargo manifests in this index.
+    pub fn rust_manifest_errors(&self) -> impl Iterator<Item = (&ProjectPath, usize)> {
+        self.semantics
+            .rust_manifest_errors()
+            .map(|(path, line, _)| (path, line))
+    }
+
     /// The file or folder left out for want of permission that is at `path` or holds it.
     #[must_use]
     pub fn denied_place_at(&self, path: &ProjectPath) -> Option<&WorkspaceIndexWarning> {

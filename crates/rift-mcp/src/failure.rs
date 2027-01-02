@@ -288,6 +288,8 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Retry::OperatorAction,
             &[
                 "rift.server.read_history_unanalyzed",
+                "rift.server.read_manifest_ambiguous",
+                "rift.server.read_manifest_unreadable",
                 "rift.server.read_permission_denied",
                 "rift.server.search_coverage_unavailable",
             ],
@@ -836,6 +838,16 @@ mod tests {
             ),
             (
                 "rift.server.read_history_unanalyzed",
+                Code::ContentUnavailable,
+                Retry::OperatorAction,
+            ),
+            (
+                "rift.server.read_manifest_ambiguous",
+                Code::ContentUnavailable,
+                Retry::OperatorAction,
+            ),
+            (
+                "rift.server.read_manifest_unreadable",
                 Code::ContentUnavailable,
                 Retry::OperatorAction,
             ),

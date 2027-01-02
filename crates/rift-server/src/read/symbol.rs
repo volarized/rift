@@ -326,7 +326,8 @@ impl ReadService {
     }
 
     /// The file or folder `id` points into when this process may not open it and the served
-    /// tree holds nothing there.
+    /// tree holds nothing there, or the `Cargo.toml` whose syntax error can hide the crate of `id`
+    /// when the served tree declares nothing in that crate.
     ///
     /// # Errors
     /// Returns the index read failure.
@@ -335,7 +336,26 @@ impl ReadService {
         id: &SymbolAddress,
     ) -> Result<Option<UnreadablePlace>, RiftError> {
         let denied = self.index.denied_place_of(id)?;
-        Ok(denied.and_then(unreadable_entry))
+        if denied.is_some() {
+            return Ok(denied.and_then(unreadable_entry));
+        }
+        let Some(manifests) = self.index.unnamed_rust_manifests(id) else {
+            return Ok(None);
+        };
+        // A crate of a binary, an example or a test has its name from no library.
+        if self.declares_first_module(id)? {
+            return Ok(None);
+        }
+        let mut places = manifests.iter();
+        let Some((path, line)) = places.next() else {
+            return Ok(None);
+        };
+        Ok(Some(UnreadablePlace {
+            kind: UnreadablePlaceKind::File,
+            path: path.as_str().to_owned(),
+            line: line.and_then(|number| u64::try_from(number).ok()),
+            other_manifests: places.map(|(file, _)| file.as_str().to_owned()).collect(),
+        }))
     }
 
     /// The standard library `id` belongs to when the served tree declares nothing in the
@@ -445,7 +465,12 @@ pub(super) fn unreadable_entry(
         _ => return None,
     };
     let path = warning.path().as_str().to_owned();
-    Some(UnreadablePlace { kind, path })
+    Some(UnreadablePlace {
+        kind,
+        path,
+        line: None,
+        other_manifests: Vec::new(),
+    })
 }
 
 fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolAddress) -> bool {

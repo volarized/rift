@@ -325,7 +325,7 @@ impl WorkspaceIndex {
 
     /// The candidates the records of `addresses` declare. A module that another file declares
     /// by `declare module` is that one candidate here: with its own file as a second one, its
-    /// uses would name two. [`Self::module_candidates`] holds the modules no record declares.
+    /// uses would name two. [`Self::module_candidates`] also holds file-local owners.
     fn address_candidates(
         &self,
         addresses: impl IntoIterator<Item = SymbolAddress>,
@@ -355,8 +355,8 @@ impl WorkspaceIndex {
         Ok(())
     }
 
-    /// Candidates of the file modules of `language` that own a static use and that no
-    /// record declares: the module itself, with each file holding its uses as source.
+    /// File modules of `language` that own a static use, with the file as source.
+    /// Declared ECMAScript modules also need a file-local owner.
     pub(crate) fn module_candidates(
         &self,
         language: &str,
@@ -371,7 +371,7 @@ impl WorkspaceIndex {
             let Some(owner) = row.owner else { continue };
             let module = *undeclared
                 .entry(owner)
-                .or_insert_with(|| self.is_undeclared_module(owner, &language));
+                .or_insert_with(|| self.is_use_module(owner, &language));
             if module {
                 modules.insert((owner, row.source.unit().key().as_str().to_owned()));
             }
@@ -391,7 +391,7 @@ impl WorkspaceIndex {
         });
         let mut modules = BTreeSet::new();
         for owner in addresses {
-            if self.is_undeclared_module(owner, &language) {
+            if self.is_use_module(owner, &language) {
                 let units = self.units_of_uses(&|directory, units| {
                     units.extend(directory.owned_by(owner).cloned());
                 });
@@ -411,16 +411,17 @@ impl WorkspaceIndex {
         self.module_rows(modules)
     }
 
-    /// Whether `owner` is a file module of `language` that no record of this index declares,
-    /// whichever layer holds the record.
-    fn is_undeclared_module(
+    /// Whether `owner` needs a file module row for its uses. ECMAScript keeps a
+    /// file-local owner even when another file declares that module.
+    fn is_use_module(
         &self,
         owner: &SymbolAddress,
         language: &rift_protocol::read::Language,
     ) -> bool {
         owner.path().declarations().is_empty()
             && Self::occurrence_language(&owner.language()) == *language
-            && !self.declares(owner)
+            && (ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript)
+                || !self.declares(owner))
     }
 
     fn module_rows(
@@ -436,6 +437,14 @@ impl WorkspaceIndex {
             let Some(file) = self.files.get(path.as_str()) else {
                 continue;
             };
+            // An augmentation can own uses under a different file's module
+            // address even when a worktree has no declaration for that address.
+            if ShippedLanguage::of(file.syntax().language())
+                .is_some_and(ShippedLanguage::is_ecmascript)
+                && self.file_module(&path, file).as_ref() != Some(owner)
+            {
+                continue;
+            }
             let uri = SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path))
                 .range(TextRange {
                     start: 0,

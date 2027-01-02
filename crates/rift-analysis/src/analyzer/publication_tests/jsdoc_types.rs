@@ -5,14 +5,16 @@ use rift_protocol::read::EdgeKind;
 
 #[test]
 fn javascript_jsdoc_import_and_require_types_publish_has_type_edges() {
-    for (source, name) in [
+    for (source, name, owner) in [
         (
             "/** @type {import('x').T} */\nexports.value = function() {};\n",
             "T",
+            "value",
         ),
         (
             "const { Thing } = require('x');\n/** @param {Thing} value */\nexports.use = function(value) {};\n",
             "Thing",
+            "use",
         ),
     ] {
         let analysis = fixture::package_result_with_metadata(
@@ -30,6 +32,12 @@ fn javascript_jsdoc_import_and_require_types_publish_has_type_edges() {
             publication.edges.iter().any(|edge| {
                 edge.kinds == [EdgeKind::HasType]
                     && edge.to.as_str() == expected
+                    && edge
+                        .from
+                        .path()
+                        .declarations()
+                        .last()
+                        .is_some_and(|name| name == owner)
                     && edge.occurrence.as_ref().is_some_and(|site| {
                         let start = usize::try_from(site.range.start).expect("type start");
                         let end = usize::try_from(site.range.end).expect("type end");

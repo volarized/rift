@@ -150,8 +150,9 @@ pub struct SymbolEdges {
     /// the project does not use the symbol. Whether the symbol exists is then not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<crate::symbol_read::SymbolLibrary>,
-    /// The file or folder the address points into, when Rift has no permission to open it and
-    /// so cannot check whether the symbol exists.
+    /// What keeps Rift from checking whether the symbol exists: the file or folder the address
+    /// points into, when Rift has no permission to open it, or the `Cargo.toml` with a syntax
+    /// error that can hide the name of its crate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<crate::symbol_read::UnreadablePlace>,
     /// The project uses the symbol, and Rift finds no declaration of it there, as for a symbol

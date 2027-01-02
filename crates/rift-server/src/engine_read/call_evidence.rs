@@ -226,21 +226,24 @@ impl<'read> CapturedCalls<'read> {
         for (neighbor, ranges) in std::mem::take(&mut engine.local) {
             local.entry(neighbor).or_default().extend(ranges);
         }
+        // One call can mean several declarations. A language server that names one of them does
+        // not refute the others.
+        let captured = self
+            .edges
+            .iter()
+            .filter(|_| self.direction == TraversalDirection::Out)
+            .filter_map(|edge| {
+                let target = SymbolAddress::parse(edge.to().as_str()).ok()?;
+                Some((call_key(&call_span(edge)), target))
+            })
+            .collect::<BTreeSet<_>>();
         for edge in self.edges {
             let neighbor = match self.direction {
                 TraversalDirection::In => edge.from(),
                 TraversalDirection::Out => edge.to(),
             };
             let neighbor = SymbolAddress::parse(neighbor.as_str()).expect("canonical symbol FQDN");
-            let binding = edge.occurrence();
-            let unit = binding.unit().address();
-            let span = SourceUnitSpan {
-                unit,
-                range: TextRange {
-                    start: binding.range().start(),
-                    end: binding.range().end(),
-                },
-            };
+            let span = call_span(&edge);
             let Some(callee) = edge.static_callee() else {
                 continue;
             };
@@ -270,6 +273,7 @@ impl<'read> CapturedCalls<'read> {
                 (&mut removed, &mut engine.corroboration),
                 |destination| {
                     matches!(destination, CallDestination::Local(id) if id == &neighbor
+                        || captured.contains(&(call_key(&span), id.clone()))
                         || self.direction == TraversalDirection::In
                             && caller_contains(self.reads, id, &neighbor, &span))
                 },
@@ -389,6 +393,17 @@ type CallKey = (String, u64, u64);
 
 fn call_key(span: &SourceUnitSpan) -> CallKey {
     (span.unit.to_string(), span.range.start, span.range.end)
+}
+
+fn call_span(edge: &crate::read::CapturedEdge) -> SourceUnitSpan {
+    let binding = edge.occurrence();
+    SourceUnitSpan {
+        unit: binding.unit().address(),
+        range: TextRange {
+            start: binding.range().start(),
+            end: binding.range().end(),
+        },
+    }
 }
 
 struct CallEvidence {
@@ -870,6 +885,56 @@ mod tests {
             } else {
                 assert!(calls.edges.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn a_server_that_names_one_inherited_declaration_keeps_the_other() {
+        use rift_protocol::read::{EdgeProvider, TraversalDirection};
+
+        let directory = tempfile::tempdir().expect("workspace");
+        std::fs::write(
+            directory.path().join("Use.java"),
+            "interface A { String name(); }\ninterface B { String name(); }\n\
+             interface C { String name(); }\n\
+             interface Both extends A, B { default void start() { name(); } }\n",
+        )
+        .expect("source");
+        let reads = super::ReadService::build(
+            directory.path(),
+            rift_index::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            rift_protocol::configuration::HistoryConfiguration::default(),
+        )
+        .expect("captured workspace");
+        let address = |path: &str| {
+            SymbolAddress::parse(&format!("rift://symbol/java#{path}")).expect("method address")
+        };
+        let caller = address("Both/start");
+        let capture = || {
+            super::CapturedCalls::read(&reads, &caller, TraversalDirection::Out)
+                .expect("captured calls")
+        };
+        let occurrence = capture().edges[0]
+            .to_protocol()
+            .occurrence
+            .expect("call site");
+        for (named, kept) in [("A/name", 2), ("C/name", 0)] {
+            let mut definitions = super::GraphCalls {
+                complete: true,
+                ..super::GraphCalls::default()
+            };
+            definitions.push_local(
+                &caller,
+                address(named),
+                vec![occurrence.clone()],
+                TraversalDirection::Out,
+                EdgeProvider::Lsp,
+            );
+            let calls = capture().combine(definitions);
+            assert_eq!(calls.edges.len(), kept, "{named}: {:?}", calls.edges);
+            assert_eq!(calls.complete, kept == 2, "{named}");
         }
     }
 

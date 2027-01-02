@@ -307,8 +307,8 @@ pub struct SymbolEdgesResult {
     /// library; the `edges` tool serves it.
     #[serde(skip)]
     pub library: Option<crate::symbol_read::SymbolLibrary>,
-    /// The file or folder an address without a candidate points into, when Rift cannot open
-    /// it; the `edges` tool serves it.
+    /// What keeps Rift from checking whether an address without a candidate exists; the `edges`
+    /// tool serves it.
     #[serde(skip)]
     pub unreadable: Option<crate::symbol_read::UnreadablePlace>,
 }

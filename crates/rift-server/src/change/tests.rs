@@ -1,3 +1,4 @@
+mod manifests;
 mod rust_errors;
 
 use std::error::Error;

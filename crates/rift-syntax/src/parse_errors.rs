@@ -1,3 +1,4 @@
+mod ecmascript;
 #[cfg(test)]
 mod rust_root_tests;
 
@@ -154,6 +155,9 @@ fn declarations_with_errors(
             rust_root: *language == ShippedLanguage::Rust.language(),
             terminator: header_terminator,
             recovered: recovered_header,
+            parameters: is_ecmascript(language)
+                .then(|| grammar.field_id_for_name("parameters"))
+                .flatten(),
             value: is_ecmascript(language)
                 .then(|| grammar.field_id_for_name("value"))
                 .flatten(),
@@ -187,6 +191,8 @@ struct HeaderRules {
     terminator: Option<u16>,
     /// Header field whose own errors leave the name and the other header parts intact.
     recovered: Option<NonZeroU16>,
+    /// ECMAScript parameter field whose closed header can keep its declared name.
+    parameters: Option<NonZeroU16>,
     /// Field holding the value a declaration is initialized with or aliases.
     value: Option<NonZeroU16>,
     /// Kind of a braced member list that can be a declaration's whole value.
@@ -335,7 +341,11 @@ fn header_has_error(
     let recovered = rules
         .recovered
         .and_then(|field| syntax_element.child_by_field_id(field.get()));
-    if body.is_none() && recovered.is_none() {
+    let named_parameters = rules
+        .parameters
+        .and_then(|field| syntax_element.child_by_field_id(field.get()))
+        .is_some();
+    if body.is_none() && recovered.is_none() && !named_parameters {
         return has_named_error(syntax_element, rules);
     }
     if let Some(function) = function
@@ -363,7 +373,13 @@ fn header_children_have_error(
             let header_ended = rules.terminator == Some(child.kind_id()) && !child.is_missing();
             Some(*child) != end && !header_ended
         })
-        .any(|child| Some(child) != recovered && has_named_error(child, rules))
+        .any(|child| {
+            Some(child) != recovered
+                && has_named_error(child, rules)
+                && !rules
+                    .parameters
+                    .is_some_and(|field| ecmascript::recovered(child, syntax_element, field))
+        })
 }
 
 /// Whether `element` holds an error outside the elements that name no declaration.
@@ -575,6 +591,66 @@ mod tests {
     }
 
     #[test]
+    fn closed_ecmascript_parameters_and_return_types_keep_the_declared_name() {
+        let key = rift_core::FileKey::released(
+            concat!(module_path!(), "::closed_ecmascript_parameters").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        for (extension, text, has_errors) in [
+            (
+                "js",
+                "export function broken(value: number): void {}\nexport function after() {}",
+                true,
+            ),
+            (
+                "ts",
+                "export function broken(value: number |): void {}\nexport function after() {}",
+                true,
+            ),
+            (
+                "tsx",
+                "export function broken(value: number): (number | ) {}\nexport function after() {}",
+                true,
+            ),
+            // An empty object type can finish a union in a bodyless signature.
+            (
+                "tsx",
+                "export function broken(value: number): number | {}\nexport function after() {}",
+                false,
+            ),
+        ] {
+            let path = ProjectPath::new(format!("main.{extension}")).expect("path");
+            let source = SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(&key),
+            };
+            let provider = crate::registry::provider_for_extension(extension).expect("provider");
+            let document = provider
+                .analyze(source, SyntaxLimits::DEFAULT)
+                .expect("syntax");
+            assert_eq!(document.has_errors(), has_errors, "{extension}: {text}");
+            let declarations = document
+                .symbols()
+                .iter()
+                .map(|symbol| symbol.item_range)
+                .collect::<Vec<_>>();
+            let invalid = provider
+                .invalid_declarations(source, SyntaxLimits::DEFAULT, &declarations)
+                .expect("validation");
+            for name in ["broken", "after"] {
+                let symbol = document
+                    .symbols()
+                    .iter()
+                    .find(|symbol| symbol.name == name)
+                    .expect("named function");
+                assert!(!invalid.contains(&symbol.item_range), "{extension}: {name}");
+            }
+        }
+    }
+
+    #[test]
     fn rust_generic_argument_and_where_clause_errors_keep_the_declaration() {
         let fixture_file_key_1 = rift_core::FileKey::released(
             concat!(
@@ -661,11 +737,11 @@ mod tests {
                 "type Shape = {\n  <T>(value: T): [T, Box<T>]\n  <T = undefined>(): [T | undefined, Box<T>\n}\nexport const after = 1\n",
                 &[][..],
             ),
-            // The function's parameters and a value that is no body still refuse.
+            // A closed parameter list leaves the variable name intact.
             (
                 "ts",
                 "export const bad = (value: ) => { return 1 }\n",
-                &["bad"][..],
+                &[][..],
             ),
             (
                 "ts",

@@ -26,8 +26,8 @@ use super::replay::lookups::{Answering, Cell, Key, Row, Table, TableName, record
 use super::replay::packages::{PackageQuestion, record_package};
 use super::{Binding, File, Index, OccurrenceRows, Work};
 use crate::ModulePlacementInput;
-use crate::analyzer::module::CargoManifest;
 use crate::analyzer::module::typescript::{PACKAGE_MANIFEST, PackageFileField};
+use crate::analyzer::module::{CargoManifest, CargoManifests};
 
 mod names;
 mod sites;
@@ -710,6 +710,29 @@ fn cargo_dependencies(
         workspace.push((directory.to_owned(), rows));
     }
     (direct, inherited)
+}
+
+/// All registry package names and aliases across the publication. Two packages
+/// may use the same local alias for different crates.
+pub(crate) fn registry_crates(manifests: &CargoManifests) -> BTreeSet<String> {
+    let mut work = Work::new();
+    let mut shared = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut include = |rows: BTreeMap<String, String>| {
+        for (alias, package) in rows {
+            names.insert(alias.replace('-', "_"));
+            names.insert(package.replace('-', "_"));
+        }
+    };
+    for manifest in manifests.iter() {
+        if let Some(table) = manifest.table() {
+            include(cargo_dependencies(table, &mut shared, manifest.directory(), &mut work).0);
+        }
+    }
+    for (_, rows) in shared {
+        include(rows);
+    }
+    names
 }
 
 fn npm_dependencies(

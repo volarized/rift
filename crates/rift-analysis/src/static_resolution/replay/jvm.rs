@@ -260,12 +260,10 @@ fn file_declarations(path: &str, file: &File<'_>) -> Vec<Declaration> {
                 context
             } else if let Some(parameters) = file.facts.jvm_parameter_types(symbol.item_range) {
                 let mut context = vec![Cell::Count(parameters.len())];
-                context.extend(
-                    parameters
-                        .iter()
-                        .filter_map(|range| file.text(*range))
-                        .map(Cell::text),
-                );
+                for &(range, rank) in parameters {
+                    context.push(Cell::Count(rank));
+                    context.push(file.text(range).map_or(Cell::Nothing, Cell::text));
+                }
                 context
             } else {
                 Vec::new()

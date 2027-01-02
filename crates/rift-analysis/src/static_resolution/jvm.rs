@@ -105,6 +105,13 @@ pub(super) enum Lookup {
     Call,
 }
 
+/// The evidence needed to compare parameter types.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParameterMatch {
+    Written,
+    Known,
+}
+
 impl Lookup {
     fn accepts(self, target: Target<'_>) -> bool {
         match self {
@@ -468,7 +475,13 @@ impl<'source> Index<'source> {
                         inherits(parents, owners[other], owners[index])
                             && !inherits(parents, owners[index], owners[other])
                     };
-                    preferred && self.jvm_same_parameters(members[index], members[other], work)
+                    preferred
+                        && self.jvm_same_parameters(
+                            members[index],
+                            members[other],
+                            ParameterMatch::Written,
+                            work,
+                        )
                 })
             });
         }
@@ -493,10 +506,16 @@ impl<'source> Index<'source> {
         } else {
             JvmLanguage::Kotlin
         };
-        for (argument, parameter) in arguments.iter().zip(parameters) {
+        if arguments.len() != parameters.len() {
+            return Some(true);
+        }
+        for (argument, (parameter, rank)) in arguments.iter().zip(parameters) {
             let text = file.text(*argument)?;
             let expected = declaring.text(*parameter)?;
             if let Some(literal) = JvmPrimitive::literal(text) {
+                if *rank != 0 {
+                    return Some(true);
+                }
                 if self
                     .jvm_type(declaring, *parameter, work)
                     .is_some_and(|target| {
@@ -522,21 +541,24 @@ impl<'source> Index<'source> {
                 work,
             ) {
                 Binding::Found(binding) => match binding.kind {
-                    StaticBindingKind::JvmReceiver { target } => Some(target),
+                    StaticBindingKind::JvmReceiver { target, rank } => Some((target, rank)),
                     _ => None,
                 },
-                _ => file
-                    .facts
-                    .calls()
-                    .iter()
-                    .find(|call| {
-                        call.range == *argument && matches!(call.callee, StaticCallee::Constructor)
-                    })
-                    .map(|call| call.callee_range),
+                _ => match file.facts.call_lookup().invocation(*argument) {
+                    rift_syntax::StaticCallMatch::Unique(call)
+                        if matches!(call.callee, StaticCallee::Constructor) =>
+                    {
+                        Some((call.callee_range, 0))
+                    }
+                    _ => None,
+                },
             };
-            let Some(written) = written else {
+            let Some((written, actual_rank)) = written else {
                 continue;
             };
+            if actual_rank != *rank {
+                return Some(true);
+            }
             if let (Some(expected), Some(actual)) = (
                 JvmPrimitive::parse(expected, language),
                 JvmPrimitive::parse(file.text(written)?, language),
@@ -610,6 +632,7 @@ impl<'source> Index<'source> {
         &self,
         left: Target<'source>,
         right: Target<'source>,
+        matching: ParameterMatch,
         work: &mut Work,
     ) -> bool {
         let Some(left_file) = self.files.0.get(left.file.path.as_str()) else {
@@ -629,25 +652,36 @@ impl<'source> Index<'source> {
         };
         match (left.len(), right.len()) {
             (left_len, right_len) if left_len == right_len => {
-                left.iter().zip(right).all(|(left, right)| {
-                    match (
-                        self.jvm_type(left_file, *left, work),
-                        self.jvm_type(right_file, *right, work),
-                    ) {
-                        (Some(left), Some(right)) => {
-                            left.file.path == right.file.path
-                                && left.symbol.item_range == right.symbol.item_range
+                left.iter()
+                    .zip(right)
+                    .all(|((left, left_rank), (right, right_rank))| {
+                        if left_rank != right_rank {
+                            return false;
                         }
-                        _ => left_file
-                            .text(*left)
-                            .zip(right_file.text(*right))
-                            .is_some_and(|(left, right)| {
-                                left.chars()
-                                    .filter(|c| !c.is_whitespace())
-                                    .eq(right.chars().filter(|c| !c.is_whitespace()))
-                            }),
-                    }
-                })
+                        match (
+                            self.jvm_type(left_file, *left, work),
+                            self.jvm_type(right_file, *right, work),
+                        ) {
+                            (Some(held), Some(other)) => {
+                                held.file.path == other.file.path
+                                    && held.symbol.item_range == other.symbol.item_range
+                            }
+                            (None, None) if matching == ParameterMatch::Known => {
+                                jvm_primitive(left_file, *left)
+                                    .zip(jvm_primitive(right_file, *right))
+                                    .is_some_and(|(left, right)| left == right)
+                            }
+                            _ if matching == ParameterMatch::Written => left_file
+                                .text(*left)
+                                .zip(right_file.text(*right))
+                                .is_some_and(|(left, right)| {
+                                    left.chars()
+                                        .filter(|c| !c.is_whitespace())
+                                        .eq(right.chars().filter(|c| !c.is_whitespace()))
+                                }),
+                            _ => false,
+                        }
+                    })
             }
             _ => false,
         }
@@ -694,7 +728,7 @@ impl<'source> Index<'source> {
         let Binding::Found(binding) = binding else {
             return None;
         };
-        let StaticBindingKind::JvmReceiver { target } = binding.kind else {
+        let StaticBindingKind::JvmReceiver { target, rank: 0 } = binding.kind else {
             return None;
         };
         self.jvm_type(file, target, work)
@@ -737,12 +771,58 @@ impl<'source> Index<'source> {
         })
     }
 
+    /// Keeps tied abstract interface declarations only when their parameter types are known.
+    fn jvm_call_declarations(
+        &self,
+        file: &File<'source>,
+        targets: Vec<Target<'source>>,
+        work: &mut Work,
+    ) -> Option<Vec<Target<'source>>> {
+        if targets.len() < 2 {
+            return Some(targets);
+        }
+        let mut applicable = Vec::new();
+        let mut owners = BTreeSet::new();
+        for target in targets {
+            let container = target.symbol.container.as_deref()?;
+            let owner = self
+                .jvm_named(file, container, work)
+                .into_iter()
+                .find(|owner| {
+                    owner.file.path == target.file.path
+                        && owner.symbol.item_range.encloses(target.symbol.item_range)
+                })?;
+            if !owner.symbol.kinds.contains(&SymbolKind::Implementable)
+                || target.symbol.kinds.contains(&SymbolKind::Static)
+                || target.symbol.body_range.is_some()
+            {
+                return None;
+            }
+            if self.jvm_argument_conflict(file, target, work)? {
+                continue;
+            }
+            if !owners.insert((target.file.path.as_str(), owner.symbol.item_range)) {
+                return None;
+            }
+            applicable.push(target);
+        }
+        let first = *applicable.first()?;
+        if applicable.len() > 1
+            && !applicable
+                .iter()
+                .all(|&target| self.jvm_same_parameters(first, target, ParameterMatch::Known, work))
+        {
+            return None;
+        }
+        Some(applicable)
+    }
+
     pub(super) fn jvm_call(
         &self,
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
-    ) -> Option<Target<'source>> {
+    ) -> Option<Vec<Target<'source>>> {
         work.jvm_lookup(
             self,
             &Question::Call(file.document.path.as_str().to_owned(), call.range),
@@ -755,7 +835,9 @@ impl<'source> Index<'source> {
                     StaticCallee::Member { receiver, member } => {
                         self.jvm_member_call(file, call, receiver, member, work)
                     }
-                    StaticCallee::Constructor => self.jvm_type(file, call.callee_range, work),
+                    StaticCallee::Constructor => self
+                        .jvm_type(file, call.callee_range, work)
+                        .map(|target| vec![target]),
                     StaticCallee::JvmObject { owner, member } => {
                         self.jvm_object_call(file, call, owner, member, work)
                     }
@@ -765,13 +847,13 @@ impl<'source> Index<'source> {
         )
     }
 
-    /// The callable that a call by its bare name reaches.
+    /// The declarations a call by its bare name reaches.
     fn jvm_direct_call(
         &self,
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
-    ) -> Option<Target<'source>> {
+    ) -> Option<Vec<Target<'source>>> {
         let name = file.text(call.callee_range)?;
         if file.language != Some(ShippedLanguage::Java)
             && !matches!(
@@ -810,23 +892,24 @@ impl<'source> Index<'source> {
                     .contains(&SymbolKind::Constructible)
                     .then_some(candidates)
             })?;
-        let target = unique(targets.into_iter())?;
+        let targets = self.jvm_call_declarations(file, targets, work)?;
+        let target = *targets.first()?;
         if file.language == Some(ShippedLanguage::Java)
             && target.file.language() != Some(ShippedLanguage::Java)
             && !target.symbol.kinds.contains(&SymbolKind::Member)
         {
             return None;
         }
-        if target.symbol.kinds.contains(&SymbolKind::Constructible) {
-            Some(target)
-        } else {
-            target
-                .callable()
-                .filter(|target| self.jvm_arity(file, call, *target))
-        }
+        targets
+            .iter()
+            .all(|target| {
+                target.symbol.kinds.contains(&SymbolKind::Constructible)
+                    || (target.callable().is_some() && self.jvm_arity(file, call, *target))
+            })
+            .then_some(targets)
     }
 
-    /// The callable that a call on a written receiver reaches.
+    /// The declarations a call on a written receiver reaches.
     fn jvm_member_call(
         &self,
         file: &File<'source>,
@@ -834,7 +917,7 @@ impl<'source> Index<'source> {
         receiver: ByteRange,
         member: ByteRange,
         work: &mut Work,
-    ) -> Option<Target<'source>> {
+    ) -> Option<Vec<Target<'source>>> {
         let receiver_text = file.text(receiver)?;
         let name = file.text(member)?;
         let (owner, type_receiver) = self.jvm_receiver(file, call, receiver_text, work)?;
@@ -856,18 +939,18 @@ impl<'source> Index<'source> {
         {
             return None;
         }
-        let target = unique(
-            self.jvm_members(file, owner, name, Lookup::Call, work)?
-                .into_iter(),
-        )?
-        .callable()?;
-        if type_receiver
-            && !target.symbol.kinds.contains(&SymbolKind::Static)
-            && !self.is_companion_member(target)
-        {
-            return None;
-        }
-        self.jvm_arity(file, call, target).then_some(target)
+        let targets = self.jvm_members(file, owner, name, Lookup::Call, work)?;
+        let targets = self.jvm_call_declarations(file, targets, work)?;
+        targets
+            .iter()
+            .all(|target| {
+                target.callable().is_some()
+                    && self.jvm_arity(file, call, *target)
+                    && (!type_receiver
+                        || target.symbol.kinds.contains(&SymbolKind::Static)
+                        || self.is_companion_member(*target))
+            })
+            .then_some(targets)
     }
 
     /// The type whose members a call on `receiver_text` asks, and whether the text names that
@@ -921,7 +1004,7 @@ impl<'source> Index<'source> {
                     if !Self::jvm_binding_visible(file, call.range.start, binding.scope) {
                         return None;
                     }
-                    let StaticBindingKind::JvmReceiver { target } = binding.kind else {
+                    let StaticBindingKind::JvmReceiver { target, rank: 0 } = binding.kind else {
                         return None;
                     };
                     (self.jvm_type(file, target, work)?, false)
@@ -938,7 +1021,7 @@ impl<'source> Index<'source> {
         Some(receiver)
     }
 
-    /// The callable of an anonymous object that a call in the object's own body reaches.
+    /// The declarations an anonymous object reaches from its own body.
     fn jvm_object_call(
         &self,
         file: &File<'source>,
@@ -946,7 +1029,7 @@ impl<'source> Index<'source> {
         owner: ByteRange,
         member: ByteRange,
         work: &mut Work,
-    ) -> Option<Target<'source>> {
+    ) -> Option<Vec<Target<'source>>> {
         let symbol = file
             .classes
             .containing(call.range.start, call.range.end)?
@@ -989,22 +1072,42 @@ impl<'source> Index<'source> {
                 }
             }
         }
-        let target = unique(
-            self.jvm_members(
-                file,
-                Target {
-                    file: file.document,
-                    symbol,
-                },
-                name,
-                Lookup::Call,
-                work,
-            )?
-            .into_iter(),
-        )?
-        .callable()?;
-        self.jvm_arity(file, call, target).then_some(target)
+        let targets = self.jvm_members(
+            file,
+            Target {
+                file: file.document,
+                symbol,
+            },
+            name,
+            Lookup::Call,
+            work,
+        )?;
+        let targets = self.jvm_call_declarations(file, targets, work)?;
+        targets
+            .iter()
+            .all(|target| target.callable().is_some() && self.jvm_arity(file, call, *target))
+            .then_some(targets)
     }
+}
+
+/// A built-in parameter without an import that could name another type.
+fn jvm_primitive(file: &File<'_>, range: ByteRange) -> Option<rift_syntax::JvmPrimitive> {
+    let text = file.text(range)?.trim();
+    if file
+        .by_name
+        .get(text)
+        .into_iter()
+        .flatten()
+        .any(|binding| matches!(binding.kind, StaticBindingKind::JvmImport { .. }))
+    {
+        return None;
+    }
+    let language = if file.language == Some(ShippedLanguage::Java) {
+        rift_syntax::JvmLanguage::Java
+    } else {
+        rift_syntax::JvmLanguage::Kotlin
+    };
+    rift_syntax::JvmPrimitive::parse(text, language)
 }
 
 /// A type by the path of its file and its range there.

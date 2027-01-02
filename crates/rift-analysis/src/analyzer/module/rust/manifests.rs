@@ -5,16 +5,22 @@
 //! state the same for the namespaces and the static resolution, so a comment, another
 //! order of keys, a version or a description changes nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use get_size2::GetSizeTracker;
 use rift_core::{FileKey, ProjectPath};
 use rift_protocol::retained_arc_material;
 
+use serde::Deserialize as _;
+
 use super::RuntimeCargoMetadata;
 use super::configuration::{Configurations, ManifestConfiguration, package_configurations};
 use crate::{ModulePlacementInput, PackageSource};
+
+mod conflicts;
+mod recovery;
+mod statements;
 
 const MANIFEST: &str = "Cargo.toml";
 
@@ -52,7 +58,10 @@ const DEPENDENCY_SECTIONS: [&str; 3] = ["dependencies", "dev-dependencies", "bui
 pub(crate) struct CargoManifest {
     path: ProjectPath,
     identity: Option<FileKey>,
-    /// The parsed text; `None` when it is no TOML document or exceeds the source bound.
+    /// The line of the first syntax error, counted from 1.
+    error_line: Option<usize>,
+    /// The parsed text, or what [`recovery`] reads from one with a syntax error; `None` when it
+    /// exceeds the source bound.
     table: Option<toml::Table>,
     /// Its package and library, `None` when these keys do not have Cargo's form.
     metadata: Option<RuntimeCargoMetadata>,
@@ -61,11 +70,23 @@ pub(crate) struct CargoManifest {
 impl CargoManifest {
     fn read(source: &PackageSource<'_>, source_bytes_max: usize) -> Self {
         let text = Some(source.text()).filter(|text| text.len() <= source_bytes_max);
+        let (table, error_line) = text.map(table_of).unzip();
+        let error_line = error_line.flatten();
+        if let Some(line) = error_line {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.rust_manifest",
+                path = %source.path(),
+                line,
+                "Read a Cargo manifest with a syntax error"
+            );
+        }
         Self {
             path: source.path().clone(),
             identity: source.identity().cloned(),
-            table: text.and_then(|text| toml::from_str(text).ok()),
-            metadata: text.and_then(|text| toml::from_str(text).ok()),
+            error_line,
+            metadata: table.as_ref().and_then(metadata),
+            table,
         }
     }
 
@@ -95,6 +116,19 @@ impl CargoManifest {
         super::library_target(self.directory(), self.metadata()?)
     }
 
+    pub(crate) const fn error_line(&self) -> Option<usize> {
+        self.error_line
+    }
+
+    /// The line of the syntax error that can hide the name of the crate.
+    pub(crate) fn unnamed_error_line(&self) -> Option<usize> {
+        let is_package = self
+            .table()
+            .is_some_and(|table| table.contains_key("package") || !table.contains_key("workspace"));
+        self.error_line
+            .filter(|_| is_package && self.library().is_none())
+    }
+
     pub(super) fn declares_workspace(&self) -> bool {
         self.table()
             .is_some_and(|table| table.contains_key("workspace"))
@@ -113,6 +147,52 @@ impl CargoManifest {
             .len()
             .saturating_add(self.table().map_or(0, table_bytes))
     }
+}
+
+/// What the manifest `text` states, with the line of its first syntax error.
+fn table_of(text: &str) -> (toml::Table, Option<usize>) {
+    match toml::from_str(text) {
+        Ok(table) => (table, None),
+        Err(error) => (recovery::read(text), Some(first_line(text, &error))),
+    }
+}
+
+/// The package and library in `table`, `None` when these keys do not have Cargo's form.
+fn metadata(table: &toml::Table) -> Option<RuntimeCargoMetadata> {
+    let lib = table
+        .get("lib")
+        .map(|value| super::CargoLibrary::deserialize(value.clone()))
+        .transpose()
+        .ok()?;
+    let package = if let Some(value) = table.get("package") {
+        let mut package = value.clone();
+        if lib.is_some() {
+            // Cargo consults autolib only when discovering a library.
+            package.as_table_mut()?.remove("autolib");
+        }
+        Some(super::RuntimeCargoPackage::deserialize(package).ok()?)
+    } else {
+        None
+    };
+    Some(RuntimeCargoMetadata { package, lib })
+}
+
+/// The package and library that the manifest `text` states, as [`CargoManifest::metadata`] has
+/// them.
+pub(super) fn metadata_of(text: &str) -> Option<RuntimeCargoMetadata> {
+    metadata(&table_of(text).0)
+}
+
+/// Whether a syntax error hides `value`.
+pub(super) fn is_unread(value: &toml::Value) -> bool {
+    *value == recovery::UNREAD
+}
+
+/// The line of `text` where `error` begins, counted from 1.
+fn first_line(text: &str, error: &toml::de::Error) -> usize {
+    let start = error.span().map_or(0, |span| span.start);
+    let above = text.get(..start).unwrap_or_default();
+    above.matches('\n').count().saturating_add(1)
 }
 
 /// The folder of the manifest at `path`; `None` for any other file.
@@ -205,6 +285,9 @@ fn value_bytes(value: &toml::Value) -> usize {
 #[derive(Debug, Default)]
 pub(crate) struct CargoManifests {
     manifests: Vec<Arc<CargoManifest>>,
+    names: BTreeSet<String>,
+    /// Manifest position, first error line and whether that error can hide a crate.
+    errors: Vec<(usize, usize, bool)>,
     /// The place of each manifest in `manifests`, by its folder.
     places: BTreeMap<String, usize>,
     /// The configuration of each folder with a package; `None` where the manifest leaves
@@ -258,9 +341,30 @@ impl CargoManifests {
         {
             return Arc::clone(previous);
         }
+        updated.names = crate::static_resolution::registry_crates(&updated);
+        for (index, manifest) in updated.manifests.iter().enumerate() {
+            if let Some((_, name, _)) = manifest.library() {
+                updated.names.insert(name);
+            }
+            if let Some(line) = manifest.error_line() {
+                updated
+                    .errors
+                    .push((index, line, manifest.unnamed_error_line().is_some()));
+            }
+        }
         updated.configurations =
             package_configurations(input.namespace(), &updated, previous.map(Arc::as_ref));
         Arc::new(updated)
+    }
+
+    pub(crate) fn knows_crate(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
+    pub(crate) fn errors(&self) -> impl Iterator<Item = (&ProjectPath, usize, bool)> {
+        self.errors
+            .iter()
+            .map(|&(i, line, unnamed)| (self.manifests[i].path(), line, unnamed))
     }
 
     fn held(&self, directory: &str) -> Option<&Arc<CargoManifest>> {
@@ -328,6 +432,18 @@ impl CargoManifests {
                     .saturating_add(size_of::<(String, Option<Arc<ManifestConfiguration>>)>())
             })
             .fold(0, usize::saturating_add);
+        let rows = self
+            .names
+            .iter()
+            .fold(rows, |sum, name| {
+                sum.saturating_add(size_of::<String>())
+                    .saturating_add(name.capacity())
+            })
+            .saturating_add(
+                self.errors
+                    .capacity()
+                    .saturating_mul(size_of::<(usize, usize, bool)>()),
+            );
         let (configurations, tracker) = self.configurations.values().flatten().fold(
             (0_usize, tracker),
             |(bytes, tracker), configuration| {
@@ -364,7 +480,8 @@ mod tests {
                            [dependencies]\nshapes = { path = '../shapes', version = '1' }\n\
                            serde = '1'\n[features]\nextra = []\n";
 
-    fn manifests(text: &str, previous: Option<&Arc<CargoManifests>>) -> Arc<CargoManifests> {
+    /// What `read` finds in a project with the manifest `text` in `app`.
+    pub(super) fn of_app<T>(text: &str, read: impl FnOnce(&ModulePlacementInput<'_>) -> T) -> T {
         let path = ProjectPath::new("app/Cargo.toml").expect("manifest path");
         let key = crate::test_capture::static_key(text);
         let sources = [PackageSource::new(&path, text).with_identity(&key)];
@@ -378,13 +495,40 @@ mod tests {
             crate::ExactPackageLimits::new(10, 65_536),
         )
         .expect("captured manifest");
-        CargoManifests::updated(previous, &input)
+        read(&input)
+    }
+
+    pub(super) fn manifests(
+        text: &str,
+        previous: Option<&Arc<CargoManifests>>,
+    ) -> Arc<CargoManifests> {
+        of_app(text, |input| CargoManifests::updated(previous, input))
     }
 
     #[test]
     fn a_manifest_read_again_under_its_identity_is_the_held_one() {
         let first = manifests(WRITTEN, None);
         assert!(Arc::ptr_eq(&first, &manifests(WRITTEN, Some(&first))));
+    }
+
+    #[test]
+    fn a_syntax_error_is_logged_with_its_line_once_per_reading() {
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .install()
+            .expect("recorder");
+        let held = manifests(&WRITTEN.replace("'0.1.0'", ""), None);
+        assert_eq!(held.at("app").expect("app").error_line, Some(3));
+        manifests(&WRITTEN.replace("'0.1.0'", ""), Some(&held));
+        manifests(WRITTEN, None);
+        drop(recorder);
+        let lines = drain
+            .queued_records()
+            .iter()
+            .filter(|record| record.message() == "Read a Cargo manifest with a syntax error")
+            .map(|record| serde_json::from_str::<serde_json::Value>(record.fields()))
+            .map(|fields| fields.expect("record fields")["line"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(lines, ["3"]);
     }
 
     #[test]

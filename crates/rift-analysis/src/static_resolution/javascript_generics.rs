@@ -19,6 +19,7 @@ pub(super) struct Instance<'source> {
     pub(super) class: Target<'source>,
     arguments: Vec<Substitution<'source>>,
     proven: bool,
+    unresolved_constructor: bool,
 }
 
 impl<'source> Instance<'source> {
@@ -30,6 +31,7 @@ impl<'source> Instance<'source> {
             class,
             arguments,
             proven,
+            unresolved_constructor: false,
         }
     }
 }
@@ -73,8 +75,8 @@ impl<'source> File<'source> {
 
 impl<'source> Index<'source> {
     /// A generic receiver has its written arguments even through optional access.
-    /// `Some(None)` is a substitution whose argument is not established, which leaves the
-    /// answer to the constraint.
+    /// `Some(None)` is a substitution whose argument is not established, so a call on it
+    /// must not be attributed to the constructor parameter’s constraint.
     #[allow(clippy::option_option)]
     pub(super) fn javascript_generic_chain(
         &self,
@@ -95,9 +97,9 @@ impl<'source> Index<'source> {
         {
             return None;
         }
-        let receiver = self.javascript_generic_receiver(file, chain.root, work)?;
-        Some((|| {
-            let mut receiver = receiver?;
+        let mut receiver = self.javascript_generic_receiver(file, chain.root, work)??;
+        let unresolved = receiver.unresolved_constructor;
+        let target = (|| {
             let (last, members) = chain.names.split_last()?;
             for (position, name) in members.iter().enumerate() {
                 if self
@@ -115,7 +117,8 @@ impl<'source> Index<'source> {
                 receiver = self.javascript_generic_field(&receiver, name, work)?;
             }
             self.javascript_class_member(receiver.class, last, MemberMode::Instance, role, work)
-        })())
+        })();
+        (unresolved || target.is_some()).then_some(target)
     }
 
     pub(super) fn javascript_generic_type(
@@ -311,7 +314,23 @@ impl<'source> Index<'source> {
             let parameters = declared.type_parameters(name);
             let written = file.called_type_arguments(call.callee_range);
             let annotation = if call.callee == StaticCallee::Constructor {
-                written?;
+                if written.is_none() {
+                    let parameters = parameters?;
+                    let instance = self
+                        .javascript_inferred_constructor(file, range, callee, work)
+                        .unwrap_or_else(|| {
+                            // The class and its ordinary members are still known. Only a
+                            // use that needs a missing substitution has no target.
+                            let arguments = parameters
+                                .iter()
+                                .map(|&name| ((declared.document.path, name), None))
+                                .collect();
+                            let mut instance = Instance::new(callee, arguments);
+                            instance.unresolved_constructor = true;
+                            instance
+                        });
+                    return Some(Some(instance));
+                }
                 return Some(self.javascript_generic_constructor(
                     file,
                     callee,
@@ -404,7 +423,14 @@ impl<'source> Index<'source> {
         if written.is_none() && !file.is_empty_call(range) {
             for parameter in parameters.unwrap_or_default() {
                 let argument = self
-                    .javascript_inferred_argument(file, range, callee, *parameter, work)
+                    .javascript_inferred_argument(
+                        file,
+                        range,
+                        callee,
+                        *parameter,
+                        inference::ArgumentInference::Function,
+                        work,
+                    )
                     .map(Arc::new);
                 arguments.push(((declared.document.path, *parameter), argument));
             }
