@@ -319,13 +319,11 @@ impl Source {
         }
         let (facts, old) = self.facts.upgrade().zip(self.content.upgrade())?;
         let edit = facts.declaration_edit(&old, file.document.facts, file.document.source)?;
-        conditions_follow(&self.conditions, &file.conditions.items, edit.shift()).then_some(
-            EditedFile {
-                unit,
-                language: ShippedLanguage::Rust,
-                edit: Edit::Declarations(edit),
-            },
-        )
+        conditions_follow(&self.conditions, &file.conditions, edit.shift()).then_some(EditedFile {
+            unit,
+            language: ShippedLanguage::Rust,
+            edit: Edit::Declarations(edit),
+        })
     }
 
     /// The names the edit from the source this was captured from to the Python file `file`

@@ -481,7 +481,7 @@ impl FileImports {
             ) && path
                 .first()
                 .is_some_and(|name| !super::test_build::is_test(name))
-                && file.rust_admission(imported.range.start).test == Some(true)
+                && file.admission_at(imported.range.start).test == Some(true)
             {
                 let mut key = path.clone();
                 let mut test = export.clone();

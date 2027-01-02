@@ -27,7 +27,7 @@ const NESTED_MAX: usize = 32;
 ///
 /// The address stands for the source because one path has several when several crates compile
 /// it. The sources stay in place while the index that reads them lives.
-type Receiver = (usize, Option<usize>, ByteRange);
+pub(super) type Receiver = (usize, Option<usize>, ByteRange);
 
 /// Each receiver with its owner, or with none when it has no known one.
 type Answers = HashMap<Receiver, Option<KeptOwner>>;
@@ -65,6 +65,9 @@ type TraitScopes = BTreeMap<(Receiver, ByteRange, usize, bool), Option<bool>>;
 /// Whether a project trait supplies the iterator method in this import scope.
 type IteratorMethods = BTreeMap<(Receiver, ByteRange, bool, &'static str), bool>;
 
+/// Byte ranges within a spelling, independent of where the path is resolved.
+type Segments = HashMap<Box<str>, Option<Box<[std::ops::Range<usize>]>>>;
+
 type PreludeNames = BTreeMap<(Receiver, ByteRange, bool, String), PreludeName>;
 
 /// What one pass has read. The pieces of a pass share the answers: what each reads is
@@ -72,7 +75,10 @@ type PreludeNames = BTreeMap<(Receiver, ByteRange, bool, String), PreludeName>;
 #[derive(Debug, Default)]
 pub(in crate::static_resolution) struct ReceiverOwners {
     answers: SharedAnswers,
-    joined: bool,
+    /// Type lookups and their charges stay with the piece recording their reads.
+    pub(super) types: super::value_types::WrittenTypes,
+    pub(super) joined: bool,
+    pub(super) segments: Segments,
     callables: SharedAnswers,
     trait_scopes: Arc<Mutex<TraitScopes>>,
     iterator_methods: Arc<Mutex<IteratorMethods>>,
@@ -509,7 +515,7 @@ impl<'source> Namespaces<'source> {
     }
 }
 
-fn receiver(file: &File<'_>, range: ByteRange) -> Receiver {
+pub(super) fn receiver(file: &File<'_>, range: ByteRange) -> Receiver {
     let source = std::ptr::from_ref(file.document).addr();
     (source, file.rust_crate_context, range)
 }

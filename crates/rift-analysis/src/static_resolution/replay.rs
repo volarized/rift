@@ -716,7 +716,7 @@ impl Source {
             prepared: file.prepared,
             library_root: file.library_root().is_some(),
             scopes: scopes.map_or(0, |scopes| scopes.used),
-            conditions: file.conditions.items.as_slice().into(),
+            conditions: file.conditions.as_slice().into(),
             chain_modules: file
                 .chain_modules
                 .iter()
@@ -865,8 +865,7 @@ impl Source {
     /// Whether the configuration admits the same conditional items of `file` as before. A
     /// manifest edit that leaves them alone changes nothing a pass reads of the file.
     fn same_conditions(&self, file: &File<'_>) -> bool {
-        self.conditions.as_ref() == file.conditions.items.as_slice()
-            && self.same_chain_modules(file)
+        self.conditions.as_ref() == file.conditions.as_slice() && self.same_chain_modules(file)
     }
 
     fn same_chain_modules(&self, file: &File<'_>) -> bool {

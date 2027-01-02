@@ -46,7 +46,7 @@ pub(super) fn same_module(left: &[String], right: &[String]) -> bool {
 }
 
 impl File<'_> {
-    pub(super) fn rust_admission(&self, position: u64) -> RustAdmission {
+    pub(super) fn admission_at(&self, position: u64) -> RustAdmission {
         let admission = self.item_admission(position);
         if self.rust_test_module.get().is_some() {
             return RustAdmission {
@@ -63,17 +63,59 @@ impl File<'_> {
         if self.facts.conditional_items().is_empty() {
             return all;
         }
-        if let Some(carried) = &self.carried
-            && carried.source.conditions.len() <= crate::static_resolution::SCANNED_BINDINGS_MAX
+        let starts = self.rust_admissions.get_or_init(|| self.rust_admission());
+        let end = starts.partition_point(|&(start, _)| start <= position);
+        starts[..end].last().map_or(all, |&(_, item)| item)
+    }
+
+    /// A condition changes the answer only at an item boundary. Count equal
+    /// predicates separately so ending an inner item restores the outer one.
+    /// Even overlapping items in damaged source have at most nine distinct
+    /// (normal, test) readings. Parent module selection stays outside this table.
+    fn rust_admission(&self) -> Box<[(u64, RustAdmission)]> {
+        #[cfg(test)]
         {
-            return carried
-                .source
-                .conditions
-                .iter()
-                .filter(|(range, _)| range.contains(position))
-                .fold(all, |all, (_, item)| all.inside(*item));
+            use super::call_admission_tests::ADMISSIONS;
+            ADMISSIONS.set(ADMISSIONS.get() + 1);
         }
-        self.conditions.admission(position)
+        let items = match &self.carried {
+            Some(carried) => &*carried.source.conditions,
+            None => self.conditions.as_slice(),
+        };
+        let mut events = Vec::new();
+        for &(range, item) in items {
+            if range.start < range.end {
+                let key = (item.normal, item.test);
+                events.push((range.start, true, key));
+                events.push((range.end, false, key));
+            }
+        }
+        events.sort_unstable();
+        let mut active = std::collections::BTreeMap::new();
+        let mut starts = Vec::new();
+        let all = RustAdmission::both(Some(true));
+        let mut previous = all;
+        for boundary in events.chunk_by(|a, b| a.0 == b.0) {
+            for &(_, entering, key) in boundary {
+                let count = active.entry(key).or_insert(0_usize);
+                if entering {
+                    *count += 1;
+                } else {
+                    *count -= 1;
+                    if *count == 0 {
+                        active.remove(&key);
+                    }
+                }
+            }
+            let item = active.keys().fold(all, |outer, &(normal, test)| {
+                outer.inside(RustAdmission { normal, test })
+            });
+            if item != previous {
+                starts.push((boundary[0].0, item));
+                previous = item;
+            }
+        }
+        starts.into_boxed_slice()
     }
 
     pub(in crate::static_resolution) fn visible_from(
@@ -84,8 +126,8 @@ impl File<'_> {
         if self.facts.conditional_items().is_empty() {
             return true;
         }
-        let item = self.rust_admission(range.start);
-        if self.rust_admission(position).test_only() {
+        let item = self.admission_at(range.start);
+        if self.admission_at(position).test_only() {
             item.test != Some(false)
         } else {
             !item.test_only()
@@ -118,13 +160,13 @@ impl<'source> Namespaces<'source> {
                 .is_some_and(|key| is_test(key))
                 || file.item_admission(position).test_only();
         }
-        file.rust_admission(position).test_only()
+        file.admission_at(position).test_only()
     }
 
     /// Only the crate containing the test is compiled with the test predicate.
     pub(super) fn reader_test_crate(&self, file: &File<'source>, position: u64) -> Option<&str> {
         let key = self.file_module_paths(file)?.base.first()?;
-        (is_test(key) || file.rust_admission(position).test_only())
+        (is_test(key) || file.admission_at(position).test_only())
             .then_some(key.strip_suffix(TEST).unwrap_or(key))
     }
 
@@ -157,7 +199,7 @@ impl<'source> Namespaces<'source> {
             .0
             .get(target.file.path.as_str())
             .is_some_and(|file| {
-                file.rust_admission(target.symbol.item_range.start).test == Some(true)
+                file.admission_at(target.symbol.item_range.start).test == Some(true)
             })
     }
 

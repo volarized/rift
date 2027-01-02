@@ -1075,44 +1075,6 @@ type ScopedBindings<'source> = EnclosingDefinitions<Vec<&'source StaticBinding>>
 /// through its scopes, so a lookup costs the scopes around the position.
 const SCANNED_BINDINGS_MAX: usize = 16;
 
-/// Conditional items of one file with what the configuration admits for each.
-#[derive(Default)]
-struct Conditions {
-    items: Vec<(ByteRange, crate::analyzer::module::RustAdmission)>,
-    /// The items by range when they nest, so a lookup reads the items around a position.
-    nested: Option<EnclosingDefinitions<crate::analyzer::module::RustAdmission>>,
-}
-
-impl Conditions {
-    fn new(items: Vec<(ByteRange, crate::analyzer::module::RustAdmission)>) -> Self {
-        let nested = (items.len() > SCANNED_BINDINGS_MAX).then(|| {
-            EnclosingDefinitions::new(
-                items
-                    .iter()
-                    .map(|(item, admitted)| (item.start, item.end, *admitted)),
-            )
-        });
-        Self { items, nested }
-    }
-
-    /// Join the surrounding conditions separately for each build.
-    fn admission(&self, position: u64) -> crate::analyzer::module::RustAdmission {
-        use crate::analyzer::module::RustAdmission;
-        let admitted = RustAdmission::both(Some(true));
-        if let Some(containing) = self
-            .nested
-            .as_ref()
-            .and_then(|nested| nested.containing(position, position.checked_add(1)?))
-        {
-            return containing.fold(admitted, |all, item| all.inside(*item));
-        }
-        self.items
-            .iter()
-            .filter(|(range, _)| range.contains(position))
-            .fold(admitted, |all, (_, item)| all.inside(*item))
-    }
-}
-
 /// The contribution that stands for a member declared several times (D38): one declaration
 /// beside members assigned to its class (`on: Handler` and `this.on = ...`), or members
 /// assigned only. Any other repetition, such as overloads, stays ambiguous.
@@ -1155,6 +1117,8 @@ struct File<'source> {
     rust_crate_context: Option<usize>,
     /// A module file selected only in the project test build.
     rust_test_module: OnceLock<()>,
+    /// Effective conditions by boundary, also for carried files without lookup tables.
+    rust_admissions: OnceLock<Box<[(u64, crate::analyzer::module::RustAdmission)]>>,
     /// Rust modules this file's conditional item chains declare, with their admission.
     chain_modules: BTreeMap<&'source str, Option<bool>>,
     /// The Rust implementations around a position, each by its place in the file. Built by
@@ -1343,7 +1307,7 @@ struct FileTables<'source> {
     exports: Option<javascript_exports::ExportBindings<'source>>,
     member_writes: MemberWrites<'source>,
     unknown_member_writes: BTreeSet<Option<&'source str>>,
-    conditions: Conditions,
+    conditions: Vec<(ByteRange, crate::analyzer::module::RustAdmission)>,
     /// The places of the heritage edges in the file, in the order of the declarations the
     /// edges start at. Built by the first lookup, like `implementations`.
     heritage: OnceLock<Vec<usize>>,
@@ -1563,7 +1527,7 @@ impl<'source> FileTables<'source> {
             exports: None,
             member_writes: BTreeMap::new(),
             unknown_member_writes: BTreeSet::new(),
-            conditions: Conditions::default(),
+            conditions: Vec::new(),
             heritage: OnceLock::new(),
         }
     }
@@ -1625,7 +1589,7 @@ impl<'source> File<'source> {
                     .unwrap_or_default(),
             ));
         }
-        file.conditions = Conditions::new(conditions);
+        file.conditions = conditions;
         file.index(admitted_binding, work, previous)?;
         file.prepared = work.used.saturating_sub(before);
         Some(file)
@@ -1644,6 +1608,7 @@ impl<'source> File<'source> {
             facts,
             rust_crate_context: None,
             rust_test_module: OnceLock::new(),
+            rust_admissions: OnceLock::new(),
             chain_modules: BTreeMap::new(),
             implementations: OnceLock::new(),
             rust_imports: OnceLock::new(),
@@ -1672,6 +1637,7 @@ impl<'source> File<'source> {
             facts,
             rust_crate_context: None,
             rust_test_module: OnceLock::new(),
+            rust_admissions: OnceLock::new(),
             chain_modules: BTreeMap::new(),
             implementations: OnceLock::new(),
             rust_imports: OnceLock::new(),
@@ -1696,7 +1662,7 @@ impl<'source> File<'source> {
             admissions.get(at).copied().unwrap_or(false)
         };
         let mut file = Self::unread(self.document, self.facts);
-        file.conditions = Conditions::new(carried.source.conditions.to_vec());
+        file.conditions = carried.source.conditions.to_vec();
         file.index(&admitted, &mut Work::new(), carried.declarations.as_ref())
             .expect("the same text and facts gave tables before");
         file.tables.into_inner().expect("file tables just built")

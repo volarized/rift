@@ -2866,7 +2866,7 @@ impl<'source> Namespaces<'source> {
         self.module_in(
             self.file_module_paths(file)?,
             position,
-            file.rust_admission(position).test_only(),
+            file.admission_at(position).test_only(),
             work,
         )
     }
@@ -2878,13 +2878,12 @@ impl<'source> Namespaces<'source> {
         test: bool,
         work: &mut Work,
     ) -> Option<(&'scope [String], Option<ByteRange>)> {
-        let mut path = if test {
+        let base = if test {
             namespace.test_base.as_slice()
         } else {
             namespace.base.as_slice()
         };
-        let mut scope = None;
-        let crate_name = path.first()?;
+        let crate_name = base.first()?;
         if self
             .single_roots
             .get(crate_name)
@@ -2892,17 +2891,16 @@ impl<'source> Namespaces<'source> {
         {
             return None;
         }
-        for inline in &namespace.inline {
-            work.charge();
-            if inline.path.len() > path.len() && inline.body.contains(position) {
-                path = if test {
-                    &inline.test_path
+        let (path, scope) = namespace
+            .enclosing(position, work)
+            .map_or((base, None), |module| {
+                let path = if test {
+                    &module.test_path
                 } else {
-                    &inline.path
+                    &module.path
                 };
-                scope = Some(inline.body);
-            }
-        }
+                (path.as_slice(), Some(module.body))
+            });
         super::replay::module_available(path, || {
             (1..=path.len()).all(|length| !self.module_unavailable(&path[..length]))
         })
@@ -3012,11 +3010,11 @@ impl File<'_> {
     }
 
     pub(super) fn conditional(&self, range: ByteRange) -> bool {
-        self.rust_admission(range.start).admitted() != Some(true)
+        self.admission_at(range.start).admitted() != Some(true)
     }
 
     pub(super) fn inactive(&self, range: ByteRange) -> bool {
-        self.rust_admission(range.start).admitted() == Some(false)
+        self.admission_at(range.start).admitted() == Some(false)
     }
 
     fn in_impl_or_trait(&self, symbol: &SyntaxSymbol) -> bool {
@@ -3322,6 +3320,38 @@ fn structural_owner(target: Target<'_>) -> bool {
 /// as the plain path; a path through `<T as Trait>` or any other shape gives none;
 /// `trait_cast` reads a call written through `<T as Trait>`.
 fn path_segments<'text>(source: &'text str, work: &mut Work) -> Option<Vec<&'text str>> {
+    // Only the split is shared by spelling. The bindings and the module
+    // of each occurrence still decide which declaration the path names.
+    if !work.rust_owners.joined {
+        return split_path(source, work);
+    }
+    if let Some(known) = work.rust_owners.segments.get(source) {
+        return Some(
+            known
+                .as_ref()?
+                .iter()
+                .map(|range| &source[range.clone()])
+                .collect(),
+        );
+    }
+    let parts = split_path(source, work);
+    let ranges = parts.as_ref().map(|parts| {
+        parts
+            .iter()
+            .map(|part| {
+                let range = source
+                    .as_bytes()
+                    .subslice_range(part.as_bytes())
+                    .expect("segment in path");
+                range.start..range.end
+            })
+            .collect()
+    });
+    work.rust_owners.segments.insert(source.into(), ranges);
+    parts
+}
+
+fn split_path<'text>(source: &'text str, work: &mut Work) -> Option<Vec<&'text str>> {
     let mut rest = source.trim();
     let mut path = Vec::new();
     if rest.starts_with('<') {
@@ -3333,7 +3363,7 @@ fn path_segments<'text>(source: &'text str, work: &mut Work) -> Option<Vec<&'tex
         {
             return None;
         }
-        path.extend(path_segments(inner, work)?);
+        path.extend(split_path(inner, work)?);
         rest = rest[end + 1..].trim_start();
         if rest.is_empty() {
             return Some(path);
@@ -3577,6 +3607,8 @@ mod call_admission_tests {
     std::thread_local! {
         pub(super) static PREFIXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static KEY_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static ADMISSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static ALIAS_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static TYPE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -3597,6 +3629,40 @@ mod call_admission_tests {
                 })
             },
         );
+    }
+
+    #[test]
+    fn repeated_calls_reuse_the_written_types_and_file_conditions() {
+        let source = "use std::sync::Arc as Shared; struct Item; impl Item { fn go(&self) {} }
+                      #[cfg(test)] fn check() {}
+                      fn run(a: Shared<Item>, b: Vec<Item>) { a.go(); b.go(); a.go(); b.go(); }";
+        with_crate(source, |namespaces, file| {
+            let calls = file.facts.calls();
+            assert_eq!(calls.len(), 4);
+            // Preparation can have read the first condition on another worker.
+            assert!(!file.conditional(calls[0].range));
+            ADMISSIONS.set(0);
+            let mut work = Work::new();
+            ALIAS_WALKS.set(0);
+            TYPE_READS.set(0);
+            for call in calls {
+                let StaticCallee::Member { receiver, .. } = call.callee else {
+                    panic!("member call");
+                };
+                let found = namespaces.pointer_method(file, receiver, "go", &mut work);
+                let expected = (file.text(receiver) == Some("a")).then_some("go");
+                assert_eq!(
+                    found.map(|(method, _)| method.symbol.name.as_str()),
+                    expected
+                );
+            }
+            // Shared<Item>, its Item and Vec<Item>. Only the two wrappers
+            // need a pointer check. The condition belongs to the whole file.
+            assert_eq!(
+                (ALIAS_WALKS.get(), TYPE_READS.get(), ADMISSIONS.get()),
+                (3, 2, 0)
+            );
+        });
     }
 
     #[test]
@@ -3635,6 +3701,54 @@ mod call_admission_tests {
             assert!(imported.is_none());
             assert_eq!(KEY_PATHS.get(), 0);
         });
+    }
+
+    #[test]
+    fn calls_visit_only_the_boundaries_needed_to_find_their_module() {
+        use crate::static_resolution::{resolve_by, tests::resolution_by};
+        use std::cell::Cell;
+        use std::fmt::Write as _;
+
+        let visits = |count: usize| {
+            let mut source = String::new();
+            for index in 0..count {
+                writeln!(source, "mod m{index} {{}}").expect("module");
+            }
+            source.push_str("fn leaf() {}\nfn run() {\n");
+            source.push_str(&"leaf();\n".repeat(count));
+            source.push_str("}\n");
+            let manifest = ("Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\n");
+            let used = Cell::new(0);
+            resolution_by(
+                "rust",
+                &[("src/lib.rs", &source)],
+                &[manifest],
+                &|graph, documents, input| {
+                    resolve_by(graph, (documents, &[]), input, |index, _, _| {
+                        let file = index.files.get("src/lib.rs").expect("crate root");
+                        let namespaces = index.rust();
+                        let paths = namespaces.file_module_paths(file).expect("module paths");
+                        assert_eq!(paths.inline.len(), count);
+                        assert_eq!(file.facts.calls().len(), count);
+                        let mut work = Work::new();
+                        for call in file.facts.calls() {
+                            assert_eq!(
+                                namespaces.module_in(paths, call.range.start, false, &mut work),
+                                Some((paths.base.as_slice(), None))
+                            );
+                        }
+                        used.set(work.used);
+                    })
+                },
+            );
+            used.get()
+        };
+        let small = visits(64);
+        let large = visits(128);
+        assert!(
+            small > 0 && large <= 3 * small,
+            "{small} range visits grew to {large}"
+        );
     }
 
     #[test]

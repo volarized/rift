@@ -12724,7 +12724,7 @@ done
 
     #[tokio::test]
     async fn stored_answers_keep_waiting_for_a_commit_after_the_reply_timeout() -> TestResult {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        let watchdog = Duration::from_secs(10);
         let tool = "change";
         let directory = tempfile::tempdir()?;
         let root = fs::canonicalize(directory.path())?;
@@ -12738,35 +12738,52 @@ done
         let assembled = unsupervised_server(&root).await?;
         let server = &assembled.server;
         let reads = publish_over_a_new_base(server).await?;
-        let begun = Arc::new(tokio::sync::Notify::new());
-        let begins = Arc::clone(&begun);
+        let (begins, begun) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
         let held = Arc::clone(&reads);
-        let release = Arc::new(AtomicBool::new(false));
-        let released = Arc::clone(&release);
         let preparing = tokio::task::spawn_blocking(move || {
-            let until = std::time::Instant::now() + Duration::from_secs(10);
+            let gate = std::sync::Mutex::new(Some((begins, released)));
             held.prepare_commit(&|| {
-                begins.notify_one();
-                while !released.load(Ordering::Acquire) {
-                    if std::time::Instant::now() > until {
-                        return true;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
+                if let Some((begins, released)) = gate.lock().expect("preparation gate").take() {
+                    let _ = begins.send(());
+                    return released.recv_timeout(watchdog).is_err();
                 }
                 false
             })
         });
-        tokio::time::timeout(Duration::from_secs(10), begun.notified()).await?;
+        tokio::time::timeout(watchdog, begun).await??;
+
+        // Discovery marks HEAD as awaited before the cache lookup. Only a
+        // registered comparison owns that wait independently of the reply.
+        tokio::time::pause();
         let start = tokio::time::Instant::now();
         let request =
             serde_json::from_value(json!({"from":"revision=HEAD~1","to":"revision=HEAD"}))?;
-        let refusal = server
-            .timed_request(start, tool, Box::pin(server.change(Parameters(request))))
-            .await
+        let mut reply = Box::pin(server.timed_request(
+            start,
+            tool,
+            Box::pin(server.change(Parameters(request))),
+        ));
+        let until = std::time::Instant::now() + watchdog;
+        while server.validation.comparisons.is_empty() {
+            assert!(
+                std::time::Instant::now() < until,
+                "comparison never started"
+            );
+            tokio::select! {
+                _ = &mut reply => panic!("reply before the comparison started"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert!(reads.is_comparison_waiting());
+        tokio::time::advance(Duration::from_millis(300)).await;
+        tokio::time::resume();
+        let refusal = tokio::time::timeout(watchdog, reply)
+            .await?
             .map(drop)
             .expect_err("late change");
         let waiting = reads.is_comparison_waiting();
-        release.store(true, Ordering::Release);
+        release.send(())?;
         preparing.await??;
         assert!(
             refusal
@@ -12778,7 +12795,7 @@ done
             waiting,
             "{tool} stopped waiting for the commit at the reply timeout"
         );
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(watchdog, async {
             while reads.is_comparison_waiting() {
                 tokio::task::yield_now().await;
             }
