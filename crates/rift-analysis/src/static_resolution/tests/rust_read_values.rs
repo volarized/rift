@@ -274,17 +274,21 @@ fn a_further_trait_of_a_reference_leaves_its_methods_as_they_are() {
 }
 
 #[test]
-fn a_type_with_too_many_implementations_for_its_references_keeps_plain_calls() {
+fn inherent_methods_precede_all_trait_candidates_for_references() {
     let taken = |modules: usize, site: &str| {
         let mut body = String::new();
         for at in 0..modules {
             write!(body, "mod m{at} {{ pub trait Mark {{ fn go(self); }} impl Mark for &crate::K {{ fn go(self) {{}} }} }} use m{at}::Mark as _;").expect("write");
         }
         let body = format!("{body} pub fn run(k: K) {{ k.go(); (&k).go(); }}");
-        calls(&body, site).len()
+        calls(&body, site)
     };
-    assert_eq!([taken(64, "k.go()"), taken(64, "(&k).go()")], [1, 1]);
-    assert_eq!([taken(65, "k.go()"), taken(65, "(&k).go()")], [0, 0]);
+    // K's inherent method takes &K before any of the imported traits at that form.
+    for modules in [64, 65] {
+        for site in ["k.go()", "(&k).go()"] {
+            assert_eq!(taken(modules, site), [format!("{ROOT}#K/go")]);
+        }
+    }
 }
 
 #[test]
@@ -391,7 +395,7 @@ fn a_question_mark_after_a_type_of_unknown_origin_gives_no_target() {
 }
 
 #[test]
-fn a_walk_past_its_limit_leaves_the_value_without_a_target() {
+fn repeated_alias_parameters_and_long_local_chains_reach_the_same_type() {
     // Each alias uses the one before it twice, so the steps double with every line.
     let doubled = |count: usize| {
         let mut aliases = "type A0<T> = T;".to_owned();
@@ -400,9 +404,12 @@ fn a_walk_past_its_limit_leaves_the_value_without_a_target() {
             write!(aliases, "type A{at}<T> = A{before}<A{before}<T>>;").expect("write");
         }
         let body = format!("{aliases} pub fn run(k: A{count}<K>) {{ k.go(); }}");
-        calls(&body, "k.go()").len()
+        calls(&body, "k.go()")
     };
-    assert_eq!([doubled(4), doubled(24)], [1, 0]);
+    // Every alias ultimately returns its parameter, including both uses of A0.
+    for count in [4, 24] {
+        assert_eq!(doubled(count), [format!("{ROOT}#K/go")]);
+    }
     let chained = |count: usize| {
         let mut locals = "let k0 = r;".to_owned();
         for at in 1..=count {
@@ -410,9 +417,12 @@ fn a_walk_past_its_limit_leaves_the_value_without_a_target() {
         }
         let body =
             format!("pub fn run(r: Option<K>) -> Option<()> {{ {locals} k{count}?.go(); None }}");
-        calls(&body, &format!("k{count}?.go()")).len()
+        calls(&body, &format!("k{count}?.go()"))
     };
-    assert_eq!([chained(900), chained(1100)], [1, 0]);
+    // Each binding still holds the original Option<K>, so ? produces K.
+    for count in [900, 1100] {
+        assert_eq!(chained(count), [format!("{ROOT}#K/go")]);
+    }
 }
 
 /// Resolves `before`, then `after` with what the first pass retained, and requires the answer
@@ -647,7 +657,7 @@ fn the_trait_an_implementation_is_of_is_in_scope_inside_it() {
 }
 
 #[test]
-fn an_exhausted_reference_walk_cannot_choose_a_nominal_method() {
+fn a_long_chain_of_locals_keeps_the_original_reference() {
     let mut source = "pub struct K;\npub trait Read { fn read(self); }\n\
         impl Read for K { fn read(self) {} }\nimpl Read for &K { fn read(self) {} }\n\
         pub fn run(k: &K) { let a0 = k;"
@@ -656,11 +666,15 @@ fn an_exhausted_reference_walk_cannot_choose_a_nominal_method() {
         write!(source, "let a{at} = a{};", at - 1).expect("write");
     }
     source.push_str("a1025.read(); }");
-    assert!(header_taken(&source, "a1025.read()").is_none());
+    // Every local copies the original &K.
+    assert_eq!(
+        header_taken(&source, "a1025.read()").as_deref(),
+        Some("impl Read for &K")
+    );
 }
 
 #[test]
-fn a_long_chain_of_methods_that_differ_in_their_references_takes_that_of_the_type() {
+fn a_long_chain_of_methods_uses_the_reference_each_call_returns() {
     let mut source = "pub struct K;\npub trait Read { fn read(self) -> &'static K; }\n\
         impl Read for K { fn read(self) -> &'static K { &K } }\n\
         impl Read for &K { fn read(self) -> &'static K { &K } }\n\
@@ -670,12 +684,11 @@ fn a_long_chain_of_methods_that_differ_in_their_references_takes_that_of_the_typ
         write!(source, "let a{at} = a{}.read();", at - 1).expect("write");
     }
     source.push_str("}\n");
-    for (at, taken) in [(31, "impl Read for &K"), (32, "impl Read for K")] {
+    // Both implementations return &K, so the next receiver is always borrowed.
+    for at in [31, 32, 99] {
         let found = header_taken(&source, &format!("a{at}.read()"));
-        assert_eq!(found.as_deref(), Some(taken), "a{at}");
+        assert_eq!(found.as_deref(), Some("impl Read for &K"), "a{at}");
     }
-    let last = header_taken(&source, "a99.read()");
-    assert_eq!(last.as_deref(), Some("impl Read for K"));
 }
 
 #[test]
@@ -930,4 +943,21 @@ fn a_default_in_an_unknown_configuration_stays_a_candidate() {
         #[cfg(feature = \"wide\")] impl Maybe for K {}
         pub fn run(k: K) { k.go(); }";
     assert!(header_taken(source, "k.go()").is_none());
+}
+
+#[test]
+fn deep_type_arguments_select_the_method_with_the_same_leaf() {
+    let nested = |leaf: &str| format!("{}{leaf}{}", "Wrap<".repeat(72), ">".repeat(72));
+    let yes = nested("u8");
+    let no = nested("u16");
+    let source = format!(
+        "pub struct Wrap<T>(T); pub struct Pick<T>(T);
+impl Pick<{no}> {{ pub fn select(&self) {{}} }}
+impl Pick<{yes}> {{ pub fn select(&self) {{}} }}
+pub fn run(value: Pick<{yes}>) {{ value.select(); }}"
+    );
+    assert_eq!(
+        header_taken(&source, "value.select()"),
+        Some(format!("impl Pick<{yes}>"))
+    );
 }

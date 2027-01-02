@@ -309,38 +309,60 @@ impl<'source> Namespaces<'source> {
         file: &File<'source>,
         value: ByteRange,
         work: &mut Work,
-        depth: usize,
     ) -> Option<RustPrimitive> {
-        if depth >= 32 {
-            return None;
-        }
-        work.charge();
-        if let Some(op) = operation_at(file, value) {
-            let operator = RustOperator::between(file.text(op.token)?)?;
-            if !matches!(
-                operator,
-                RustOperator::Add
-                    | RustOperator::Sub
-                    | RustOperator::Mul
-                    | RustOperator::Div
-                    | RustOperator::Rem
-                    | RustOperator::BitAnd
-                    | RustOperator::BitOr
-                    | RustOperator::BitXor
-            ) {
+        let mut pending = Vec::new();
+        let mut known = None;
+        let mut value = value;
+        loop {
+            work.charge();
+            if let Some(op) = operation_at(file, value) {
+                let operator = RustOperator::between(file.text(op.token)?)?;
+                if !matches!(
+                    operator,
+                    RustOperator::Add
+                        | RustOperator::Sub
+                        | RustOperator::Mul
+                        | RustOperator::Div
+                        | RustOperator::Rem
+                        | RustOperator::BitAnd
+                        | RustOperator::BitOr
+                        | RustOperator::BitXor
+                ) {
+                    return None;
+                }
+                let right = op.argument?;
+                // Both children are strictly inside this operation, even in recovered syntax.
+                if !value.encloses(op.left)
+                    || !value.encloses(right)
+                    || op.left.end > right.start
+                    || op.left == value
+                    || right == value
+                {
+                    return None;
+                }
+                pending.push(right);
+                value = op.left;
+                continue;
+            }
+            let current = if let Some(literal) = RustPrimitive::literal(file.text(value)?) {
+                literal
+            } else {
+                let written = self.written_container(file, value, work)?;
+                let ty = self.type_behind(written, work)?;
+                (ty.named.is_none() && ty.references.is_empty()).then_some(())?;
+                RustPrimitive::parse(ty.written.0.text(ty.written.1)?)?
+            };
+            if known
+                .replace(current)
+                .is_some_and(|previous| previous != current)
+            {
                 return None;
             }
-            let left = self.primitive_value(file, op.left, work, depth + 1)?;
-            let right = self.primitive_value(file, op.argument?, work, depth + 1)?;
-            return (left == right).then_some(left);
+            let Some(next) = pending.pop() else {
+                return known;
+            };
+            value = next;
         }
-        if let Some(known) = RustPrimitive::literal(file.text(value)?) {
-            return Some(known);
-        }
-        let written = self.written_container(file, value, work)?;
-        let ty = self.type_behind(written, work)?;
-        (ty.named.is_none() && ty.references.is_empty()).then_some(())?;
-        RustPrimitive::parse(ty.written.0.text(ty.written.1)?)
     }
 
     fn right_operand(
@@ -359,7 +381,7 @@ impl<'source> Namespaces<'source> {
             ),
             StaticRustOperand::Unread => Right::Unread,
             StaticRustOperand::Value { value } => self
-                .primitive_value(file, value, work, 0)
+                .primitive_value(file, value, work)
                 .map(Right::Primitive)
                 .or_else(|| {
                     self.operand(file, value, work)

@@ -111,7 +111,7 @@ impl<'source> Namespaces<'source> {
         }
         let actual = argument(file, call, index)?;
         let text = file.text(actual)?;
-        let known = self.primitive_value(file, actual, work, 0);
+        let known = self.primitive_value(file, actual, work);
         let operation = super::operators::operation_at(file, actual).is_some();
         let mut matching = Vec::new();
         for candidate in candidates {

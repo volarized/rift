@@ -23,29 +23,16 @@ use super::{
 };
 use crate::static_resolution::{Binding, File, Target, Work};
 
-/// Most values one receiver is followed through: the locals of a body, each initialized with
-/// the one before it, and what is written around them. Every receiver of a body can follow
-/// all its locals, so without a limit the work of a file grows with their product.
-pub(super) const VALUES_FOLLOWED_MAX: usize = 1 << 10;
-
-/// Most paths with implementations for a reference to one type. Every method call on a value
-/// of the type looks at each of them. They are the modules that write such implementations,
-/// two for each.
-const OWNERS_MAX: usize = 64;
-
 /// The owners `&T` and `&mut T` of each type `T`, by the path their methods lie at. The
 /// implementations of one module share a path.
 pub(super) type OwnersByPath<'source> =
     BTreeMap<DeclarationKey<'source>, BTreeMap<Vec<String>, Target<'source>>>;
 
 /// The references in front of the type of a value, as far as they are read.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct ValueReferences {
     /// The outermost first.
     references: Vec<Reference>,
-    /// Whether they follow from more values, each read inside the one before, than one read
-    /// takes in.
-    is_cut: bool,
     /// How many of them stand in front of the outermost `.clone()`. A clone of a reference is
     /// a value of the type or another reference, depending on what implements `Clone`.
     cloned_at: Option<usize>,
@@ -154,10 +141,6 @@ impl<'source> Namespaces<'source> {
             }
             read
         });
-        // Such a value takes the method of its type, as one without references does.
-        if read.as_ref().is_some_and(|read| read.is_cut) {
-            return self.inherent_method(file, position, (owner, member), site, work);
-        }
         let method = settled(
             &choices,
             |choice| &choice.visible,
@@ -239,8 +222,6 @@ impl<'source> Namespaces<'source> {
         self.reference_owners.set_rows(rows.collect());
     }
 
-    /// The methods `member` of the implementations for a reference to `owner`. `None` for
-    /// more than [`OWNERS_MAX`] of them that a call at `at` can take.
     fn reference_methods(
         &self,
         at: CallPlace<'_, 'source>,
@@ -257,10 +238,6 @@ impl<'source> Namespaces<'source> {
             let (written, _) = split_references(&other.symbol.name);
             for visible in self.visible_methods(at, self.candidate_methods(at, &path)?, work)? {
                 found.extend(self.choice(visible, &written, work));
-                if found.len() > OWNERS_MAX {
-                    work.rust_owners.end_walk(at.0, "reference methods");
-                    return None;
-                }
             }
         }
         Some(found)
@@ -426,25 +403,22 @@ impl<'source> Namespaces<'source> {
         value: ByteRange,
         work: &mut Work,
     ) -> ValueReferences {
-        if !work.rust_owners.enter_references() {
-            return ValueReferences::default();
+        use super::receiver_owners::{Answer, Probe};
+        match self.probe(file, Probe::Value(value), work) {
+            Some(Answer::Value(read)) => read,
+            _ => ValueReferences::default(),
         }
-        let mut read = self.followed_references(file, value, work);
-        if work.rust_owners.leave_references() {
-            read.is_cut = true;
-            read.is_settled = false;
-        }
-        read
     }
 
-    fn followed_references(
+    pub(super) fn followed_references(
         &self,
         file: &File<'source>,
         mut value: ByteRange,
         work: &mut Work,
     ) -> ValueReferences {
         let mut read = ValueReferences::default();
-        for _ in 0..VALUES_FOLLOWED_MAX {
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(value) {
             work.charge();
             match self.value_step(file, value, &mut read, work) {
                 Some(Step::Next(next)) => value = next,
@@ -455,7 +429,6 @@ impl<'source> Namespaces<'source> {
                 None => return read,
             }
         }
-        work.rust_owners.end_walk(file, "values");
         read
     }
 

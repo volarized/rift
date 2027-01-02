@@ -83,15 +83,6 @@ struct Base {
     names: Vec<String>,
 }
 
-/// How many type arguments and aliases inside one another one comparison follows. An alias
-/// can name itself, so the comparison would recurse forever without it.
-const ARGUMENT_DEPTH_MAX: usize = 64;
-
-/// How many pairs of types one comparison of generic arguments looks at. Each pair stands
-/// for one written type, and implementation headers of published crates write fewer than a
-/// hundred.
-const COMPARED_MAX: usize = 1 << 12;
-
 /// What a word of a written type names, where no selected source declares it.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum UndeclaredType {
@@ -209,13 +200,10 @@ type Place<'index, 'source> = (&'index File<'source>, ByteRange);
 struct Comparison<'index, 'source> {
     /// The site type each impl parameter is bound to.
     bindings: BTreeMap<String, Place<'index, 'source>>,
-    /// How often a type was compared with an impl parameter. What such a pair answers
-    /// depends on `bindings`.
-    parameters: usize,
-    /// The pairs without impl parameters found to fit, each by its two places and the depth
-    /// left there.
-    fitting: BTreeMap<(&'index str, ByteRange, &'index str, ByteRange, usize), Fit>,
-    compared: usize,
+    /// A pair without an answer is either open or could not be compared.
+    fitting: BTreeMap<(&'index str, ByteRange, &'index str, ByteRange), Option<Fit>>,
+    pending: Vec<(Place<'index, 'source>, Place<'index, 'source>)>,
+    active: bool,
 }
 
 /// A method the probes can take, with the type of its `self`.
@@ -235,14 +223,8 @@ impl<'source> Namespaces<'source> {
         right: Place<'_, 'source>,
         work: &mut Work,
     ) -> bool {
-        self.same_argument(
-            left,
-            right,
-            &mut Comparison::default(),
-            work,
-            ARGUMENT_DEPTH_MAX,
-        )
-        .is_some_and(|fit| fit.by_path && !fit.is_unread)
+        self.same_argument(left, right, &mut Comparison::default(), work)
+            .is_some_and(|fit| fit.by_path && !fit.is_unread)
     }
 
     /// The operator has already matched the declaration and references. All
@@ -430,7 +412,6 @@ impl<'source> Namespaces<'source> {
                 (declared, parameter),
                 &mut comparison,
                 work,
-                ARGUMENT_DEPTH_MAX,
             ))?;
             if fit.is_none() {
                 break;
@@ -447,24 +428,48 @@ impl<'source> Namespaces<'source> {
         declared: Place<'index, 'source>,
         comparison: &mut Comparison<'index, 'source>,
         work: &mut Work,
-        depth: usize,
     ) -> Option<Fit> {
-        let path = |place: Place<'index, 'source>| place.0.document.path.as_str();
-        let pair = (path(site), site.1, path(declared), declared.1, depth);
-        if let Some(fit) = comparison.fitting.get(&pair) {
-            return Some(*fit);
+        let key = |(a, b): (Place<'index, 'source>, Place<'index, 'source>)| {
+            (
+                a.0.document.path.as_str(),
+                a.1,
+                b.0.document.path.as_str(),
+                b.1,
+            )
+        };
+        let start = (site, declared);
+        if let Some(fit) = comparison.fitting.get(&key(start)) {
+            return *fit;
         }
-        if depth == 0 || comparison.compared >= COMPARED_MAX {
-            return None;
+        if comparison.active {
+            // Collect all children in written order. The parent is compared again
+            // once all of them have answers, so this provisional fit never escapes.
+            comparison.pending.push(start);
+            return Some(Fit::FULL);
         }
-        comparison.compared += 1;
-        let parameters = comparison.parameters;
-        let fit = self.compare_argument(site, declared, comparison, work, depth)?;
-        // Two types that do not fit end the whole comparison, so only others come again.
-        if !fit.is_none() && comparison.parameters == parameters {
-            comparison.fitting.insert(pair, fit);
+        comparison.active = true;
+        let mut stack = vec![(start, false)];
+        while let Some((pair, resume)) = stack.pop() {
+            if !resume && comparison.fitting.contains_key(&key(pair)) {
+                continue;
+            }
+            comparison.fitting.insert(key(pair), None);
+            let result = self.compare_argument(pair.0, pair.1, comparison, work);
+            if comparison.pending.is_empty() {
+                comparison.fitting.insert(key(pair), result);
+            } else {
+                stack.push((pair, true));
+                stack.extend(
+                    comparison
+                        .pending
+                        .drain(..)
+                        .rev()
+                        .map(|child| (child, false)),
+                );
+            }
         }
-        Some(fit)
+        comparison.active = false;
+        comparison.fitting[&key(start)]
     }
 
     /// Matches type structure, binding each impl parameter to one concrete site type.
@@ -474,7 +479,6 @@ impl<'source> Namespaces<'source> {
         declared: Place<'index, 'source>,
         comparison: &mut Comparison<'index, 'source>,
         work: &mut Work,
-        depth: usize,
     ) -> Option<Fit> {
         let normalized = self.argument_type(site, work)?;
         // Unknown arguments cannot select even a blanket implementation, including when
@@ -491,9 +495,8 @@ impl<'source> Namespaces<'source> {
         let declared = self.argument_type(declared, work)?;
         if type_parameter(declared.0, declared.1, work) {
             let name = declared.0.text(declared.1)?.to_owned();
-            comparison.parameters += 1;
             if let Some(previous) = comparison.bindings.get(&name).copied() {
-                return self.same_argument(site, previous, comparison, work, depth - 1);
+                return self.same_argument(site, previous, comparison, work);
             }
             comparison.bindings.insert(name, site);
             return Some(Fit::FULL);
@@ -509,7 +512,6 @@ impl<'source> Namespaces<'source> {
                 (declared.0, subrange(declared.0, declared.1, right)?),
                 comparison,
                 work,
-                depth - 1,
             );
         }
         let arguments = argument_structure(site.0, site.1, work)?;
@@ -530,7 +532,6 @@ impl<'source> Namespaces<'source> {
                             (declared.0, parameter),
                             comparison,
                             work,
-                            depth - 1,
                         ))?;
                         if fit.is_none() {
                             return Some(fit);

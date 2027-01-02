@@ -10,9 +10,6 @@ use super::stated_rows::Stated;
 use super::value_types::Written;
 use super::{File, Namespaces, TableName, Target, Work, same_declaration};
 
-/// More than this many distinct supertraits leaves the call without an edge.
-const SUPERTRAITS_MAX: usize = 1024;
-
 fn bounds(written: &str) -> Option<(RustKeyword, &str)> {
     let mut written = written.trim();
     while let Some(inner) = written.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
@@ -84,11 +81,10 @@ impl<'source> Namespaces<'source> {
         let mut pending = vec![range];
         let mut principal = Vec::new();
         let mut tags = BTreeSet::new();
-        let mut steps = 0;
+        let mut seen = BTreeSet::new();
         while let Some(part) = pending.pop() {
             work.charge();
-            steps += 1;
-            if steps > SUPERTRAITS_MAX {
+            if !seen.insert(part) {
                 return None;
             }
             if let Some(children) = file.facts.rust_list(part) {
@@ -219,11 +215,6 @@ impl<'source> Namespaces<'source> {
             }
             if !seen.insert((owner.file.path.as_str(), owner.symbol.item_range)) {
                 continue;
-            }
-            if seen.len() > SUPERTRAITS_MAX {
-                let file = self.source_files.naming(owner)?;
-                work.rust_owners.end_walk(file, "supertraits");
-                return None;
             }
             let mut path = self.reader_path(at.0, at.1, owner)?;
             path.push(member.to_owned());
