@@ -1,3 +1,5 @@
+mod staged;
+
 use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,6 +17,15 @@ const VIEW_LIFETIME: Duration = Duration::from_mins(15);
 // `QUERY_RETAINED_VIEWS_MAX`, so a later read of one answers `view_expired` rather than
 // `view_context`. A test pins the two.
 const RELEASED_KEYS_MAX: usize = 4096;
+
+/// The stat records of the Git index and configuration of a staged search.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StagedSourceState {
+    /// No stat when the repository has no index file yet.
+    pub index: Option<rift_protocol::file_identity::FileStat>,
+    /// No stat when no readable configuration file exists.
+    pub configuration: Option<rift_protocol::file_identity::FileStat>,
+}
 
 /// Count and byte bounds on the views one store retains.
 ///
@@ -80,6 +91,7 @@ pub struct LocalSymbolViewInput {
     transfer: Weak<()>,
     query: Option<HeldQuery>,
     expires: Option<SystemTime>,
+    source_state: Option<StagedSourceState>,
 }
 
 /// How much of the selected captured symbol inventory one projection holds.
@@ -113,7 +125,7 @@ impl LocalSymbolViewInput {
         Ok(total > 1)
     }
 
-    /// Projects selected symbols and their complete commit timelines.
+    /// Projects selected symbols and the complete commit timelines of established addresses.
     ///
     /// # Errors
     /// Refuses unavailable history, a current tree whose selected commits the store does not
@@ -131,27 +143,11 @@ impl LocalSymbolViewInput {
         if self.project_symbols(reads, selection, dataset, cancellation, deadline)?
             == InventoryCoverage::Partial
         {
-            return errors::server::search_coverage_unavailable()
-                .operation("graph history acquisition")
-                .fail();
-        }
-        for symbol in selected_unestablished(&self.material.index, selection) {
-            check_graph_projection(cancellation, deadline)?;
-            let selected = match selection {
-                rift_search::sparql::SymbolSelection::All => true,
-                rift_search::sparql::SymbolSelection::Named(name) => symbol?.facts().name() == name,
-                rift_search::sparql::SymbolSelection::AnyNamed(names)
-                | rift_search::sparql::SymbolSelection::NamedIn(names, _) => {
-                    names.contains(symbol?.facts().name())
-                }
-                rift_search::sparql::SymbolSelection::Identified(_)
-                | rift_search::sparql::SymbolSelection::AnyIdentified(_) => false,
-            };
-            if selected {
-                return errors::server::search_coverage_unavailable()
-                    .operation("graph history identity acquisition")
-                    .fail();
-            }
+            rift_tracing::warn!(
+                component = "server",
+                operation = "graph history acquisition",
+                "some declarations lack identity; history is read for established symbols"
+            );
         }
         let mut timelines = reads.symbol_timelines()?;
         // A commit made after the caller's wait leaves the timelines without their start.
@@ -202,6 +198,7 @@ impl LocalSymbolViewInput {
             bytes: Arc::from(bytes),
             rows: pagination.total,
             keep_pages: pagination.pages > 1,
+            parts: Vec::new(),
         });
         self.expires = expires;
         self
@@ -216,6 +213,7 @@ impl LocalSymbolViewInput {
             transfer: self.transfer,
             query: self.query,
             expires: self.expires,
+            source_state: self.source_state,
             ..local_view_input(
                 Arc::new(self.material.index.with_sources(sources)?),
                 self.material.metadata,
@@ -253,6 +251,7 @@ impl LocalSymbolViewInput {
             transfer: self.transfer,
             query: self.query,
             expires: self.expires,
+            source_state: self.source_state,
             ..local_view_input(Arc::clone(&self.material.index), metadata)
         })
     }
@@ -684,17 +683,29 @@ struct CapturedMetadata {
     warnings: Vec<rift_protocol::read::ReadWarning>,
 }
 
+/// The view, encoded answer and byte range of one retained query part.
+type QueryPart = (CapturedView, Arc<[u8]>, std::ops::Range<usize>);
+
 #[derive(Debug)]
 struct HeldQuery {
     key: Vec<u8>,
     bytes: Arc<[u8]>,
     rows: u64,
-    /// A reader can still ask for another page of this key's latest answer.
+    /// A reader can still ask for a later page or a part of this view.
     keep_pages: bool,
+    parts: Vec<(u64, std::ops::Range<usize>)>,
+}
+
+impl HeldQuery {
+    // Pages follow the latest answer for a key. Retrieval parts belong to a
+    // specific view, even when two readers sent the same query.
+    fn page_key(&self) -> Option<&[u8]> {
+        self.parts.is_empty().then_some(self.key.as_slice())
+    }
 }
 
 /// What a later page of one answer reads: whose view it is, until when, and the encoded
-/// answer. The publication the answer was read from is not part of it.
+/// answer. A staged retrieval retains its input stat records and first revision.
 #[derive(Debug)]
 struct HeldView {
     transfer: Weak<()>,
@@ -703,6 +714,8 @@ struct HeldView {
     view: CapturedView,
     expires: SystemTime,
     query: Option<HeldQuery>,
+    source_state: Option<StagedSourceState>,
+    source_revision: Option<rift_index::WorkspaceRevision>,
     /// Position of the last capture or read of this view in the store's use order.
     used: u64,
 }
@@ -716,6 +729,9 @@ impl HeldView {
                 .key
                 .capacity()
                 .saturating_add(query.bytes.len())
+                .saturating_add(
+                    query.parts.capacity() * std::mem::size_of::<(u64, std::ops::Range<usize>)>(),
+                )
                 .saturating_add(2 * std::mem::size_of::<usize>())
         });
         key_bytes
@@ -729,7 +745,7 @@ impl HeldView {
 
 #[derive(Debug, Default)]
 struct State {
-    views: BTreeMap<String, HeldView>,
+    views: BTreeMap<String, Box<HeldView>>,
     expired: BTreeSet<String>,
     serial: u64,
     uses: u64,
@@ -754,7 +770,7 @@ impl State {
 
     fn insert(&mut self, key: String, held: HeldView) {
         self.held_bytes = self.held_bytes.saturating_add(held.bytes(key.capacity()));
-        let previous = self.views.insert(key, held);
+        let previous = self.views.insert(key, Box::new(held));
         debug_assert!(previous.is_none(), "a view key is issued once");
     }
 
@@ -817,7 +833,9 @@ impl State {
 
 /// Bytes the map of `views` views holds beside what they hold themselves.
 fn map_bytes(views: usize) -> usize {
-    rift_protocol::btree_material_bytes::<String, HeldView>(views)
+    // Reserve pointer slots in the tree and charge one allocation per live view.
+    rift_protocol::btree_material_bytes::<String, Box<HeldView>>(views)
+        .saturating_add(views.saturating_mul(std::mem::size_of::<HeldView>()))
 }
 
 /// Retains exact local read authority and continuations under count, byte and expiry bounds.
@@ -948,6 +966,27 @@ impl LocalSymbolViews {
         now: SystemTime,
         admit: impl FnOnce(&CapturedView) -> Result<bool, RiftError>,
     ) -> Result<Option<CapturedView>, RiftError> {
+        let root = input.root().to_owned();
+        let namespace = input.namespace().clone();
+        self.capture_query_with_at(
+            (root, namespace),
+            (input.query, input.transfer),
+            (input.source_state, input.expires),
+            limits,
+            now,
+            admit,
+        )
+    }
+
+    fn capture_query_with_at(
+        &self,
+        (root, namespace): (PathBuf, SymbolNamespace),
+        (query, transfer): (Option<HeldQuery>, Weak<()>),
+        (source_state, expires): (Option<StagedSourceState>, Option<SystemTime>),
+        limits: RetainedViewLimits,
+        now: SystemTime,
+        admit: impl FnOnce(&CapturedView) -> Result<bool, RiftError>,
+    ) -> Result<Option<CapturedView>, RiftError> {
         let mut state = self
             .state
             .lock()
@@ -960,23 +999,23 @@ impl LocalSymbolViews {
                 bytes_max: limits.bytes_max.min(current.bytes_max),
             });
         let id = self.next_key(&mut state)?;
-        let expires = now
+        let expires_at = now
             .checked_add(VIEW_LIFETIME)
             .ok_or_else(|| invalid("view", "view expiry exceeds the clock bound"))?;
-        let expires = input
-            .expires
-            .map_or(expires, |provider| expires.min(provider));
+        let expires = expires.map_or(expires_at, |provider| expires_at.min(provider));
         let view = CapturedView {
             id: CapturedViewId::parse(&id)?,
             expires_at: chrono::DateTime::<chrono::Utc>::from(expires).to_rfc3339(),
         };
         let mut held = HeldView {
-            root: input.root().to_owned(),
-            namespace: input.namespace().clone(),
+            root,
+            namespace,
             view: view.clone(),
             expires,
-            transfer: input.transfer,
-            query: input.query,
+            transfer,
+            query,
+            source_state,
+            source_revision: None,
             used: state.next_use(),
         };
         // Include the same two map charges as State::retained_bytes. The stored
@@ -985,6 +1024,13 @@ impl LocalSymbolViews {
             .saturating_add(rift_protocol::btree_material_bytes::<String, ()>(0))
             .saturating_add(held.bytes(id.len()));
         if alone > limits.bytes_max {
+            if held
+                .query
+                .as_ref()
+                .is_some_and(|query| !query.parts.is_empty())
+            {
+                return Err(retrieval_limit(limits.bytes_max));
+            }
             refuse_view(&state, limits, alone);
             return Ok(None);
         }
@@ -992,10 +1038,11 @@ impl LocalSymbolViews {
         // reader asks for more rows per page. Protect only that answer, and
         // leave the previous one protected if the new response fails.
         let previous = held.query.as_mut().and_then(|next| {
+            let page_key = next.page_key()?;
             let (key, _) = state.views.iter().find(|(_, view)| {
                 view.query
                     .as_ref()
-                    .is_some_and(|old| old.keep_pages && old.key == next.key)
+                    .is_some_and(|old| old.keep_pages && old.page_key() == Some(page_key))
             })?;
             next.keep_pages = true;
             Some(key.clone())
@@ -1039,10 +1086,160 @@ impl LocalSymbolViews {
         Ok(Some(view))
     }
 
+    /// Retains encoded retrieval parts without building or retaining a symbol inventory.
+    ///
+    /// # Errors
+    /// Returns the view-key failure or refusal of a page past the retained byte bound.
+    pub fn capture_query_parts(
+        &self,
+        (root, namespace): (PathBuf, SymbolNamespace),
+        key: Vec<u8>,
+        parts: Vec<(u64, Vec<u8>)>,
+        (source_state, expires): (Option<StagedSourceState>, Option<SystemTime>),
+        limits: RetainedViewLimits,
+    ) -> Result<CapturedView, RiftError> {
+        let query = encoded_query_parts(key, parts);
+        let view = self
+            .capture_query_with_at(
+                (root, namespace),
+                (Some(query), Weak::new()),
+                (source_state, expires),
+                limits,
+                SystemTime::now(),
+                |_| Ok(true),
+            )?
+            .ok_or_else(|| retrieval_limit(limits.bytes_max))?;
+        Ok(view)
+    }
+
+    /// Replaces the sent parts of a staged capture without taking another view slot.
+    ///
+    /// # Errors
+    /// Refuses another root or owner, an expired view, or parts past the byte bound.
+    pub fn replace_query_parts(
+        &self,
+        id: &CapturedViewId,
+        (root, owner): (&Path, &SymbolNamespace),
+        key: Vec<u8>,
+        parts: Vec<(u64, Vec<u8>)>,
+        limits: RetainedViewLimits,
+    ) -> Result<Result<CapturedView, SymbolUnavailableReason>, RiftError> {
+        let view = match self.captured_view_at(id, root, owner, SystemTime::now()) {
+            Ok(view) => view,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let query = encoded_query_parts(key, parts);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bytes_max = state.current_limits.map_or(limits.bytes_max, |current| {
+            current.bytes_max.min(limits.bytes_max)
+        });
+        let Some(key_bytes) = state
+            .views
+            .get_key_value(id.as_str())
+            .map(|(key, _)| key.capacity())
+        else {
+            return Ok(Err(SymbolUnavailableReason::ViewExpired));
+        };
+        let (before, after) = {
+            let Some(held) = state
+                .views
+                .get_mut(id.as_str())
+                .filter(|held| held.source_state.is_some())
+            else {
+                return Ok(Err(SymbolUnavailableReason::ViewExpired));
+            };
+            let before = held.bytes(0);
+            let previous = held.query.replace(query);
+            let after = held.bytes(0);
+            if map_bytes(1).saturating_add(after).saturating_add(key_bytes) > bytes_max {
+                held.query = previous;
+                return Err(retrieval_limit(bytes_max));
+            }
+            (before, after)
+        };
+        state.held_bytes = state
+            .held_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
+        while state.retained_bytes() > bytes_max
+            && state.release_least_recent(|key, _| key != id.as_str())
+        {}
+        if state.retained_bytes() > bytes_max {
+            state.release(id.as_str());
+            return Err(retrieval_limit(bytes_max));
+        }
+        Ok(Ok(view))
+    }
+
+    /// Reads only the encoded part at `after` under the original retrieval key.
+    ///
+    /// # Errors
+    /// Returns the view refusal, including a different query or part offset.
+    pub fn query_part_in_view(
+        &self,
+        id: &CapturedViewId,
+        root: &Path,
+        owner: &SymbolNamespace,
+        key: &[u8],
+        after: u64,
+    ) -> Result<QueryPart, SymbolUnavailableReason> {
+        let view = self.captured_view_at(id, root, owner, SystemTime::now())?;
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let query = state
+            .views
+            .get(id.as_str())
+            .and_then(|held| held.query.as_ref())
+            .filter(|query| query.key == key)
+            .ok_or(SymbolUnavailableReason::ViewContext)?;
+        let position = query
+            .parts
+            .binary_search_by_key(&after, |(offset, _)| *offset)
+            .map_err(|_| SymbolUnavailableReason::ViewContext)?;
+        let range = query.parts[position].1.clone();
+        Ok((view, Arc::clone(&query.bytes), range))
+    }
+
     /// Reads the current answer and keeps it if the requested page size leaves more pages.
     #[must_use]
     pub fn query(&self, key: &[u8], max_results: u64) -> Option<(CapturedView, Arc<[u8]>)> {
         self.query_at(key, max_results, SystemTime::now())
+    }
+
+    /// Releases the view and its encoded parts after an error or cancellation.
+    pub fn release(&self, id: &CapturedViewId) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release(id.as_str());
+    }
+
+    /// Releases encoded parts after their last response. A staged capture keeps the input stat records
+    /// and first revision for the other services in the answer.
+    pub fn finish_query_parts(&self, id: &CapturedViewId) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(held) = state.views.get_mut(id.as_str()) else {
+            return;
+        };
+        if held.source_state.is_none() {
+            state.release(id.as_str());
+            return;
+        }
+        let before = held.bytes(0);
+        held.query = None;
+        let after = held.bytes(0);
+        state.held_bytes = state
+            .held_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
     }
 
     fn query_at(
@@ -1063,7 +1260,7 @@ impl LocalSymbolViews {
         let held = state
             .views
             .values_mut()
-            .filter(|held| held.query.as_ref().is_some_and(|query| query.key == key))
+            .filter(|held| held.query.as_ref().and_then(HeldQuery::page_key) == Some(key))
             .max_by_key(|held| {
                 (
                     held.query.as_ref().is_some_and(|query| query.keep_pages),
@@ -1177,6 +1374,27 @@ fn refuse_view(state: &State, limits: RetainedViewLimits, view_bytes: usize) {
         bytes_max = limits.bytes_max,
         "an answer exceeds server.limits.memory"
     );
+}
+
+fn retrieval_limit(bytes_max: usize) -> RiftError {
+    errors::server::read_invalid().field("query").violation(format!("the retrieval page exceeds the byte bound on retained views ({bytes_max} bytes from server.limits.memory). Use fewer results or narrower path filters")).error()
+}
+
+fn encoded_query_parts(key: Vec<u8>, parts: Vec<(u64, Vec<u8>)>) -> HeldQuery {
+    let mut bytes = Vec::new();
+    let mut ranges = Vec::with_capacity(parts.len());
+    for (after, part) in parts {
+        let start = bytes.len();
+        bytes.extend_from_slice(&part);
+        ranges.push((after, start..bytes.len()));
+    }
+    HeldQuery {
+        key,
+        bytes: Arc::from(bytes),
+        rows: 0,
+        keep_pages: !ranges.is_empty(),
+        parts: ranges,
+    }
 }
 
 fn invalid(field: &'static str, violation: &'static str) -> RiftError {
@@ -1400,6 +1618,7 @@ fn local_view_input(
         transfer: Weak::new(),
         query: None,
         expires: None,
+        source_state: None,
     }
 }
 

@@ -69,9 +69,11 @@ mod candidates;
 mod change;
 mod identity;
 pub(crate) use identity::backend_owner;
+mod package;
 mod query;
 pub(crate) use candidates::normalized_params;
 mod http_client;
+pub(crate) use http_client::workspace_limit_error;
 mod projects;
 mod source;
 pub(crate) use candidates::captured_expiry;
@@ -283,7 +285,8 @@ fn without_context_project(mut request: CallToolRequestParams) -> CallToolReques
         && let Ok(parsed) = rift_protocol::context::ReadContext::parse(value)
         && parsed.project().is_some()
     {
-        *value = parsed.without_project().value();
+        let lacks = rift_protocol::context::ReadContext::search_lacks_worktree(value);
+        *value = package::written_context(&parsed.without_project(), lacks);
     }
     request
 }
@@ -2224,7 +2227,7 @@ async fn connect_recorded_with_root(
     match tokio::time::timeout(timeout, ().serve_with_lifecycle(transport, lifecycle)).await {
         Ok(Ok(running)) => Ok(running),
         Ok(Err(error)) => match admission.admission_refusal() {
-            Some(refusal) => Err(http_client::workspace_limit_error(refusal)),
+            Some(refusal) => Err(workspace_limit_error(refusal)),
             None => errors::mcp::proxy_initialization_failed()
                 .source(error)
                 .fail(),
@@ -2503,10 +2506,9 @@ impl ServerHandler for RiftProxy {
                 // They are unavailable to clients of the proxy's MCP connection.
                 let registered: Result<_, RiftError> = match request.name.as_ref() {
                     crate::feedback::TOOL_NAME => self.forward_feedback(request).await,
-                    "search_candidates" | "search_retrieval" => Ok(Err(ErrorData::invalid_params(
-                        format!("unknown tool {}", request.name),
-                        None,
-                    ))),
+                    "search_candidates" | "search_retrieval" | "search_package" => Ok(Err(
+                        ErrorData::invalid_params(format!("unknown tool {}", request.name), None),
+                    )),
                     // A call the route refuses never reaches a server: it completes here
                     // as a tool result with `isError`, which steers the agent to a context.
                     _ => {
@@ -5201,7 +5203,7 @@ mod tests {
         )
         .await?;
         let published = server.known_dependency_context().await;
-        let mut map = published.workspace_map(&|| false)?;
+        let mut map = published.workspace_map().clone();
         let prefix = "a".repeat(840);
         map.hubs = (0..20_001)
             .map(|index| MapHub {
@@ -5214,7 +5216,7 @@ mod tests {
         map.referenced_symbols = map.hubs.len();
         assert!(serde_json::to_vec(&map)?.len() > crate::transport::INBOUND_FRAME_BYTES_MAX);
         let expected = map.hubs.clone();
-        assert!(published.map.set(map.into()).is_ok());
+        server.install_test_map(map.into()).await;
         let (_servers, listener) = serve_upstream(root, 0, server).await?;
         let proxy = RiftProxy::new(root, test_identity(), OutputPolicy::All);
         let mut uri = crate::resource::MAP_URI.to_owned();
@@ -6392,6 +6394,7 @@ mod tests {
             _context: RequestContext<RoleServer>,
         ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> {
             std::future::ready(match request.name.as_ref() {
+                "search_package" => Ok(CallToolResult::structured(json!(true)).into()),
                 "search_candidates" => Ok(upstream_candidates(&self.root)),
                 "search_retrieval"
                     if request
@@ -6647,7 +6650,7 @@ mod tests {
     #[tokio::test]
     async fn the_proxy_keeps_retrieval_evidence_on_its_peer_connection() -> TestResult {
         let proxied = proxied_client(OutputPolicy::All).await?;
-        for name in ["search_candidates", "search_retrieval"] {
+        for name in ["search_candidates", "search_retrieval", "search_package"] {
             let result = proxied
                 .client
                 .call_tool(CallToolRequestParams::new(name))

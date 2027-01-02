@@ -607,6 +607,18 @@ const WORKSPACE_NOT_OLDER: (StatusCode, &str) = (
     "no held worktree is older than the worktree to index",
 );
 
+/// The error of a package question whose worktree this process refused to open. The only
+/// place is a setting, so that refusal names the setting to raise.
+pub(crate) fn package_refusal(refusal: (StatusCode, &'static str)) -> RiftError {
+    if refusal == WORKSPACE_MAIN_ONLY {
+        return crate::proxy::workspace_limit_error(crate::http::WorkspaceRefusal::MainOnly);
+    }
+    errors::server::read_unavailable()
+        .operation("package context selection")
+        .detail(refusal.1)
+        .error()
+}
+
 /// What a request for a place may do when every place is taken.
 #[derive(Clone, Copy)]
 enum Admission {
@@ -800,6 +812,10 @@ impl RepositoryWorkspaceRegistry {
         request: &mut Request,
         select: impl FnOnce(&RepositoryWorkspace) -> Selected,
     ) -> Result<(Selected, RepositoryRequestActivity), (StatusCode, &'static str)> {
+        let select = |workspace: &RepositoryWorkspace| {
+            workspace.server.follow_repository(Arc::downgrade(self));
+            select(workspace)
+        };
         let workspace_root = self.requested_workspace_root(request)?;
         request.headers_mut().remove(WORKSPACE_ROOT_HEADER);
         let deadline = Instant::now() + self.settings.readiness_timeout();
@@ -810,6 +826,59 @@ impl RepositoryWorkspaceRegistry {
             .map_err(|_| ADMISSION_TIMEOUT)??;
         self.workspace_until(&workspace_root, deadline, select)
             .await
+    }
+
+    pub(crate) async fn package_workspace(
+        self: &Arc<Self>,
+        root: &Path,
+        retained_only: bool,
+        deadline: crate::server::RequestDeadline,
+    ) -> Result<Option<(RiftMcp, RepositoryRequestActivity)>, (StatusCode, &'static str)> {
+        let (server, activity) = if retained_only {
+            let cell = self.workspaces.lock().await.get(root).cloned();
+            let Some(cell) = cell.filter(|cell| cell.get().is_some()) else {
+                return Ok(None);
+            };
+            let Ok(admitted) = self
+                .active_workspace(root, &cell, |workspace| workspace.server.clone())
+                .await
+            else {
+                return Ok(None);
+            };
+            if admitted.0.index_status().await.prepared.is_some() {
+                return Ok(None);
+            }
+            admitted
+        } else {
+            let at = deadline.at();
+            let opened = if at <= tokio::time::Instant::now() {
+                None
+            } else {
+                tokio::time::timeout_at(
+                    at,
+                    self.workspace_for(root, |workspace| workspace.server.clone()),
+                )
+                .await
+                .ok()
+            };
+            if let Some(admitted) = opened {
+                admitted?
+            } else {
+                let registry = Arc::clone(self);
+                let root = root.to_path_buf();
+                drop(tokio::spawn(async move {
+                    if let Ok((server, _activity)) = registry
+                        .workspace_for(&root, |workspace| workspace.server.clone())
+                        .await
+                    {
+                        server.supervise().await;
+                    }
+                }));
+                return Err(WORKSPACE_PREPARING);
+            }
+        };
+        server.follow_repository(Arc::downgrade(self));
+        Ok(Some((server, activity)))
     }
 
     /// The job slots `slots` selects of the workspace `request` names, with the request
@@ -836,7 +905,23 @@ impl RepositoryWorkspaceRegistry {
     async fn status(self: &Arc<Self>, root: Option<PathBuf>, idle: &IdleTracker) -> Response {
         let mut status = crate::http::server_status(idle, self.lanes.memory.limit());
         status.held_workspaces = u64::try_from(self.workspaces.lock().await.len()).ok();
+        // With no workspace or opening error to look up, status can
+        // answer without queuing a filesystem read behind admission.
+        if status.held_workspaces == Some(0)
+            && self
+                .storage_refusals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        {
+            return crate::http::status_document(&status);
+        }
         if let Some(root) = root {
+            // A root that cannot be resolved keeps the refusal recorded under its own spelling.
+            let root = self
+                .normalize_workspace_root(root.clone())
+                .await
+                .unwrap_or(root);
             if let Some(refusal) = self.storage_refusal(&root) {
                 let deadline = Instant::now() + self.settings.readiness_timeout();
                 drop(tokio::spawn(Arc::clone(self).opened(root, deadline, None)));
@@ -8299,6 +8384,14 @@ mod tests {
         let reported = crate::request_status(&recorded_lock(&server), &main)
             .await
             .ok_or("the server answers its status")?;
+        let alternate_root = main
+            .join("..")
+            .join(main.file_name().ok_or("root directory name")?);
+        let alternate = crate::request_status(&recorded_lock(&server), &alternate_root)
+            .await
+            .ok_or("the alternate root spelling answers its status")?;
+        assert_eq!(alternate.index, reported.index);
+        assert!(alternate.index.is_some());
         assert_eq!(
             reported.held_workspaces,
             u64::try_from(held).ok(),
@@ -8374,6 +8467,370 @@ mod tests {
             stopped_readings: std::sync::Mutex::default(),
             restart: super::ServerRestart::default(),
         })
+    }
+
+    #[tokio::test]
+    async fn unloaded_package_candidates_do_not_admit_a_checkout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let registry = Arc::new(unserved_registry(&root)?);
+        let deadline = crate::server::RequestDeadline::starting(Duration::from_secs(10));
+        assert!(
+            registry
+                .package_workspace(&root, true, deadline)
+                .await
+                .map_err(|error| error.1)?
+                .is_none()
+        );
+        assert!(registry.workspaces.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_explicit_package_checkout_obeys_repository_admission()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        let mut registry = unserved_registry_of(&main, 1)?;
+        registry.common_directory = std::fs::canonicalize(main.join(".git"))?;
+        let registry = Arc::new(registry);
+        registry
+            .workspaces
+            .lock()
+            .await
+            .insert(main, Arc::new(tokio::sync::OnceCell::new()));
+        let deadline = crate::server::RequestDeadline::starting(Duration::from_secs(10));
+        let Err(refused) = registry.package_workspace(&linked, false, deadline).await else {
+            return Err("package admission must be refused".into());
+        };
+        assert_eq!(refused, super::WORKSPACE_MAIN_ONLY);
+        assert_eq!(registry.workspaces.lock().await.len(), 1);
+        Ok(())
+    }
+
+    fn write_repository_package(root: &Path, version: &str) -> Result<(), std::io::Error> {
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!(
+                "[package]\nname='workspace_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n[dependencies]\ndemo='={version}'\n"
+            ),
+        )?;
+        std::fs::write(
+            root.join("Cargo.lock"),
+            format!(
+                "version = 3\n[[package]]\nname = 'workspace_fixture'\nversion = '1.0.0'\ndependencies = ['demo']\n[[package]]\nname = 'demo'\nversion = '{version}'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\n"
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn direct_package_queries_require_worktrees_for_project_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        for (root, version) in [(&main, "1.0.0"), (&linked, "2.0.0")] {
+            write_repository_package(root, version)?;
+        }
+        let server = repository_server(&main).await?;
+        assert_repository_symbol(&repository_symbol(&server, &main, "amber").await?, "amber")?;
+        assert_repository_symbol(
+            &repository_symbol(&server, &linked, "cedar").await?,
+            "cedar",
+        )?;
+        let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://127.0.0.1:{}/api/mcp",
+            server.port()
+        ));
+        config.auth_header = Some(server.token().to_owned());
+        config.custom_headers.insert(
+            HeaderName::from_static(WORKSPACE_ROOT_HEADER),
+            HeaderValue::from_str(&main.to_string_lossy())?,
+        );
+        let client = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+        for (query, context) in [
+            (
+                "SELECT ?id { ?id a :Symbol }",
+                "package=pkg:cargo/demo@2.0.0",
+            ),
+            (
+                "SELECT ?id { SERVICE :search { ?hit :pattern 'cedar'; :scope 'local'; :symbol ?id } }",
+                "package=pkg:cargo/demo@2.0.0",
+            ),
+            (
+                "SELECT ?id { SERVICE :search { ?hit :pattern 'cedar'; :scope 'local'; :context 'package=pkg:cargo/demo@2.0.0'; :symbol ?id } }",
+                "worktree=.",
+            ),
+        ] {
+            let response = client
+                .call_tool(CallToolRequestParams::new("search").with_arguments(
+                    serde_json::from_value(serde_json::json!({"query":query,"context":context}))?,
+                ))
+                .await?;
+            assert_eq!(response.is_error, Some(true), "{response:?}");
+            let metadata = response.meta.ok_or("context refusal")?;
+            assert_eq!(
+                metadata.0["rift/error"]["identity"], "rift.server.context_required",
+                "{query}"
+            );
+        }
+        let query = "SELECT ?id { ?id a :Symbol; :name 'cedar' }";
+        let response = client.call_tool(CallToolRequestParams::new("search").with_arguments(serde_json::from_value(serde_json::json!({"query":query,"context":"worktree=linked&package=pkg:cargo/demo@2.0.0"}))?)).await?;
+        assert_ne!(response.is_error, Some(true), "{response:?}");
+        let value = response.structured_content.ok_or("selected rows")?;
+        assert_eq!(
+            value["answer"]["bindings"]
+                .as_array()
+                .ok_or("bindings")?
+                .len(),
+            1
+        );
+        assert_eq!(
+            value["context"]["worktree"],
+            rift_history::fixture::printed_folder(&linked)
+        );
+        let refused = client.call_tool(CallToolRequestParams::new("search").with_arguments(serde_json::from_value(serde_json::json!({"query":query,"context":"worktree=.&package=pkg:cargo/demo@2.0.0"}))?)).await?;
+        let value = refused.structured_content.ok_or("selection refusal")?;
+        assert_eq!(value["outcome"], "unavailable");
+        assert_eq!(value["reason"], "selection");
+        client.cancel().await?;
+        stop_server(server).await
+    }
+
+    /// With one place, held by main, a package question for a linked worktree names the
+    /// setting to raise.
+    #[tokio::test]
+    async fn a_package_question_names_the_setting_that_allows_one_worktree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, _linked) = main_and_linked_worktree()?;
+        write_repository_package(&main, "1.0.0")?;
+        crate::server::hermetic_workspace(&main, "[server]\nworkspaces = 1\n")?;
+        let server = repository_server(&main).await?;
+        assert_repository_symbol(&repository_symbol(&server, &main, "amber").await?, "amber")?;
+        let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://127.0.0.1:{}/api/mcp",
+            server.port()
+        ));
+        config.auth_header = Some(server.token().to_owned());
+        config.custom_headers.insert(
+            HeaderName::from_static(WORKSPACE_ROOT_HEADER),
+            HeaderValue::from_str(&main.to_string_lossy())?,
+        );
+        let client = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+        let refused =
+            client
+                .call_tool(CallToolRequestParams::new("search").with_arguments(
+                    serde_json::from_value(serde_json::json!({
+                        "query": "SELECT ?id { ?id a :Symbol }",
+                        "context": "worktree=linked&package=pkg:cargo/demo@1.0.0"
+                    }))?,
+                ))
+                .await?;
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        let text = format!("{refused:?}");
+        assert!(
+            text.contains("set server.workspaces to at least 2 to read another worktree"),
+            "{text}"
+        );
+        client.cancel().await?;
+        stop_server(server).await
+    }
+
+    #[tokio::test]
+    async fn global_package_services_select_their_own_loaded_checkouts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        for (root, version) in [(&main, "1.0.0"), (&linked, "2.0.0")] {
+            write_repository_package(root, version)?;
+        }
+        let server = repository_server(&main).await?;
+        assert_repository_symbol(&repository_symbol(&server, &main, "amber").await?, "amber")?;
+        assert_repository_symbol(
+            &repository_symbol(&server, &linked, "cedar").await?,
+            "cedar",
+        )?;
+        let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://127.0.0.1:{}/api/mcp",
+            server.port()
+        ));
+        config.auth_header = Some(server.token().to_owned());
+        config.custom_headers.insert(
+            HeaderName::from_static(WORKSPACE_ROOT_HEADER),
+            HeaderValue::from_str(&main.to_string_lossy())?,
+        );
+        let client = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+        let query = "SELECT ?symbol {             SERVICE :search { ?a :query 'beacon'; :scope 'global'; :target 'symbol'; :context 'package=pkg:cargo/demo@1.0.0'; :symbol ?symbol }             SERVICE :search { ?b :query 'beacon'; :scope 'global'; :target 'symbol'; :context 'package=pkg:cargo/demo@2.0.0'; :symbol ?symbol } }";
+        let response = client
+            .call_tool(
+                CallToolRequestParams::new("search").with_arguments(serde_json::from_value(
+                    serde_json::json!({"query":query,"context":"worktree=."}),
+                )?),
+            )
+            .await?;
+        assert_ne!(response.is_error, Some(true), "{response:?}");
+        let value = response.structured_content.ok_or("service contexts")?;
+        assert_eq!(
+            value["contexts"][0]["context"]["worktree"],
+            rift_history::fixture::printed_folder(&main),
+            "{value}"
+        );
+        assert_eq!(
+            value["contexts"][1]["context"]["worktree"],
+            rift_history::fixture::printed_folder(&linked),
+            "{value}"
+        );
+        assert_eq!(
+            value["answer"]["bindings"]
+                .as_array()
+                .ok_or("bindings")?
+                .len(),
+            0
+        );
+        client.cancel().await?;
+        stop_server(server).await
+    }
+
+    #[tokio::test]
+    async fn retained_package_service_pages_keep_their_first_context()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        for (root, version) in [(&main, "1.0.0"), (&linked, "2.0.0")] {
+            write_repository_package(root, version)?;
+        }
+        std::fs::write(
+            linked.join("lib.rs"),
+            "pub fn cedar() {}\npub fn spruce() {}\n",
+        )?;
+        let server = repository_server(&main).await?;
+        assert_repository_symbol(&repository_symbol(&server, &main, "amber").await?, "amber")?;
+        assert_repository_symbol(
+            &repository_symbol(&server, &linked, "cedar").await?,
+            "cedar",
+        )?;
+        let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://127.0.0.1:{}/api/mcp",
+            server.port()
+        ));
+        config.auth_header = Some(server.token().to_owned());
+        config.custom_headers.insert(
+            HeaderName::from_static(WORKSPACE_ROOT_HEADER),
+            HeaderValue::from_str(&main.to_string_lossy())?,
+        );
+        let client = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+        let query = "SELECT ?id { SERVICE :search { ?hit :pattern 'pub fn'; :scope 'local'; :target 'symbol'; :context 'worktree=linked&package=pkg:cargo/demo@2.0.0'; :symbol ?id } }";
+        let call = |page| {
+            CallToolRequestParams::new("search").with_arguments(serde_json::from_value(serde_json::json!({"query":query,"context":"worktree=.","max_results":1,"page":page})).expect("page arguments"))
+        };
+        let first = client
+            .call_tool(call(1))
+            .await?
+            .structured_content
+            .ok_or("first page")?;
+        assert_eq!(first["total"], 2, "{first}");
+        assert_eq!(
+            first["contexts"][0]["context"]["worktree"],
+            rift_history::fixture::printed_folder(&linked)
+        );
+        rift_history::fixture::commit_all(&linked, "record declarations");
+        let second = client
+            .call_tool(call(2))
+            .await?
+            .structured_content
+            .ok_or("second page")?;
+        assert_eq!(second["contexts"], first["contexts"]);
+        assert_ne!(second["answer"]["bindings"], first["answer"]["bindings"]);
+        client.cancel().await?;
+        stop_server(server).await
+    }
+
+    #[tokio::test]
+    async fn package_retrieval_skips_a_broken_implicit_configuration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        for (root, version) in [(&main, "1.0.0"), (&linked, "2.0.0")] {
+            write_repository_package(root, version)?;
+        }
+        let server = repository_server(&main).await?;
+        assert_repository_symbol(&repository_symbol(&server, &main, "amber").await?, "amber")?;
+        assert_repository_symbol(
+            &repository_symbol(&server, &linked, "cedar").await?,
+            "cedar",
+        )?;
+        let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://127.0.0.1:{}/api/mcp",
+            server.port()
+        ));
+        config.auth_header = Some(server.token().to_owned());
+        config.custom_headers.insert(
+            HeaderName::from_static(WORKSPACE_ROOT_HEADER),
+            HeaderValue::from_str(&main.to_string_lossy())?,
+        );
+        let client = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+        std::fs::write(main.join("rift.toml"), "not valid TOML = [")?;
+        let call = |context| {
+            CallToolRequestParams::new("search_retrieval").with_arguments(
+                serde_json::from_value(
+                    serde_json::json!({"query":"beacon","scope":"global","context":context}),
+                )
+                .expect("retrieval arguments"),
+            )
+        };
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("warn")
+            .install()?;
+        let response = client
+            .call_tool(call("package=pkg:cargo/demo@2.0.0"))
+            .await?;
+        assert_ne!(response.is_error, Some(true), "{response:?}");
+        let selected = response
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.0.get(crate::server::candidates::RETRIEVAL_CONTEXT_KEY))
+            .ok_or("selected retrieval context")?;
+        assert_eq!(
+            selected["worktree"],
+            rift_history::fixture::printed_folder(&linked)
+        );
+        drop(recorder);
+        assert!(
+            drain
+                .queued_records()
+                .iter()
+                .any(|record| record.message() == "a package context could not be read")
+        );
+        let refused = client
+            .call_tool(call("worktree=.&package=pkg:cargo/demo@2.0.0"))
+            .await?;
+        assert_eq!(refused.is_error, Some(true));
+        client.cancel().await?;
+        stop_server(server).await
+    }
+
+    #[tokio::test]
+    async fn an_opening_package_workspace_returns_the_preparing_refusal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        let mut registry = unserved_registry_of(&main, 2)?;
+        registry.common_directory = std::fs::canonicalize(main.join(".git"))?;
+        let registry = Arc::new(registry);
+        let gate = registry.build_gate.lock().await;
+        let deadline = crate::server::RequestDeadline::starting(Duration::ZERO);
+        let mut opening = Box::pin(registry.package_workspace(&linked, false, deadline));
+        std::future::poll_fn(|context| {
+            let std::task::Poll::Ready(answer) = opening.as_mut().poll(context) else {
+                panic!("a spent opening deadline must answer preparing");
+            };
+            match answer {
+                Err(refused) => assert_eq!(refused, super::WORKSPACE_PREPARING),
+                Ok(_) => panic!("the workspace is still opening"),
+            }
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(opening);
+        drop(gate);
+        registry
+            .shutdown(tokio::time::Instant::now() + STEP_MAX)
+            .await?;
+        Ok(())
     }
 
     /// The fields of the one `lock.wait` record among `records`.

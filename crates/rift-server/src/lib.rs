@@ -48,8 +48,9 @@ pub use read::{
     AddressEdges, AddressUses, AwaitedCommit, CandidateEdgeProjection, CapturedEdge, CapturedEdges,
     CommitPreparation, ComparisonInProgress, DependencyContextState, DependencyHolders,
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, NamedFacts, ProjectUse, ReadService,
-    ReadServiceBuild, RetainedViewLimits, SourceFiles, SourceStateSelection, SymbolPresence,
-    accept_page, accepted_limit, accepted_max_results, page_candidate_edges, source_refusal,
+    ReadServiceBuild, RetainedViewLimits, SourceFiles, SourceStateSelection, StagedSourceState,
+    SymbolPresence, accept_page, accepted_limit, accepted_max_results, page_candidate_edges,
+    source_refusal,
 };
 
 pub use recommendations::{LspRecommendation, LspRecommendationInputs, LspRecommendationStatus};

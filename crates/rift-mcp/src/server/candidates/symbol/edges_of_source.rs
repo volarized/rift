@@ -410,9 +410,9 @@ impl RiftMcp {
     /// with their files and lines, read in one request; a symbol that has none maps to none.
     /// They are those of the state of the files that a read of `source` at `revision` answers
     /// from: a commit or the staged files that the address of `source` names itself count as
-    /// well. The files of a submodule are not looked up, and the server log says so.
-    /// No symbol has a place when analysis
-    /// published no usable declarations of them, and the server log says so.
+    /// well. A submodule uses the selected child state and paths relative to the workspace.
+    /// A symbol has no place
+    /// when analysis published no usable declarations of it, and the server log says so.
     ///
     /// # Errors
     ///
@@ -426,25 +426,17 @@ impl RiftMcp {
         ),
         symbols: &[SymbolAddress],
     ) -> Result<BTreeMap<SymbolAddress, Vec<PlacedSource>>, ToolFailure> {
-        let named = super::git_state(source, None);
-        if named
-            .as_ref()
-            .is_some_and(|state| state.submodule.is_some())
-        {
-            rift_tracing::warn!(
-                component = "mcp",
-                operation = "read.edges",
-                symbols = symbols.len(),
-                "the places of the symbols that edges in a submodule reach are left out"
-            );
-            return Ok(BTreeMap::new());
-        }
-        let revision = if named.is_some() {
-            Some(rift_protocol::revision::Revision::staged())
-        } else if let Some(revision) = revision {
+        let revision = if let Some(revision) = revision {
             Some(revision.clone())
         } else {
             super::source_revision(source).map_err(super::super::read_failure)?
+        };
+        let git = crate::server::git_files(revision.as_ref());
+        let named = super::git_state(source, git.as_ref());
+        let revision = if named.as_ref().is_some_and(|state| state.cached) {
+            Some(rift_protocol::revision::Revision::staged())
+        } else {
+            revision
         };
         let lookup = serde_json::from_value::<SymbolsRequest>(serde_json::json!({
             "fqdn": symbols,
@@ -459,7 +451,17 @@ impl RiftMcp {
                     .error(),
             )
         })?;
-        let read = Box::pin(self.read_held_symbols(lookup)).await;
+        let read = async {
+            if let Some(selection) = named {
+                self.read_in_source_state(selection, move |reads, ended, _| {
+                    super::candidate_read(reads, &lookup, super::MissingSymbols::Places, ended)
+                })
+                .await
+            } else {
+                Box::pin(self.read_held_symbols(lookup)).await
+            }
+        };
+        let read = Box::pin(read).await;
         let Json(reads) = match read {
             Ok(reads) => reads,
             Err(error) => {
@@ -494,7 +496,10 @@ impl RiftMcp {
                         |source| match (source.uri.namespace(), source.uri.target()) {
                             (SourceNamespace::Local, SourceTarget::Path(path)) => {
                                 Some(PlacedSource {
-                                    path: path.clone(),
+                                    path: source.uri.selector("submodule").map_or_else(
+                                        || path.clone(),
+                                        |child| format!("{child}/{path}"),
+                                    ),
                                     line: source.line,
                                     source: source.uri,
                                 })
@@ -593,7 +598,9 @@ fn set_place(item: &mut SourceEdge, place: ReleasePlace) {
 /// source whose edges are shown.
 fn nearest_place(near: &SourceAddress, sources: &[PlacedSource]) -> (Option<String>, Option<u64>) {
     let nearest = match near.target() {
-        SourceTarget::Path(path) => sources.iter().find(|source| &source.path == path),
+        SourceTarget::Path(_) => sources
+            .iter()
+            .find(|source| source.source.target() == near.target()),
         _ => None,
     };
     nearest
@@ -617,6 +624,33 @@ mod tests {
 
     use super::super::super::read_failure;
     use super::is_collection_gap;
+
+    #[test]
+    fn a_child_place_matches_the_source_target_before_its_workspace_path() {
+        use rift_protocol::identity::SourceAddress;
+        let source = |path: &str| {
+            SourceAddress::parse(&format!(
+                "rift://source?namespace=local&submodule=child&path={path}"
+            ))
+            .expect("child source")
+        };
+        let sources = [
+            super::PlacedSource {
+                source: source("index.js"),
+                path: "child/index.js".into(),
+                line: Some(2),
+            },
+            super::PlacedSource {
+                source: source("index.ts"),
+                path: "child/index.ts".into(),
+                line: Some(3),
+            },
+        ];
+        assert_eq!(
+            super::nearest_place(&source("index.ts"), &sources),
+            (Some("child/index.ts".into()), Some(3))
+        );
+    }
 
     /// Only an analysis without usable results is a gap. A read that failed, or whose selection
     /// does not match, stays an error.

@@ -2588,6 +2588,7 @@ fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
             ("'./other.mjs'", "rift://symbol/javascript/other"),
             ("'./tasks.js'", "rift://symbol/javascript/tasks"),
             ("data", "rift://symbol/javascript/data.json#default"),
+            ("default", "rift://symbol/javascript/data.json#default"),
             (
                 "export { default as data } from './data.json';",
                 "rift://symbol/javascript/data.json"
@@ -2596,6 +2597,7 @@ fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
                 "export { run } from './tasks.js';",
                 "rift://symbol/javascript/tasks"
             ),
+            ("run", "rift://symbol/javascript/tasks#run"),
         ],
         "{:?}",
         labelled(&result)

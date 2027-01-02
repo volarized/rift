@@ -207,6 +207,16 @@ impl Default for QueryParams {
     }
 }
 
+/// The checkout selected by one package service, numbered from 1 in query order.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryServiceContext {
+    /// Position of the service in the query, from 1.
+    pub service: u64,
+    /// The package and checkout the service read.
+    pub context: crate::context::AnswerContext,
+}
+
 /// One page of bindings, a boolean, or RDF triples.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -214,6 +224,9 @@ pub struct QueryResult {
     /// What the answer read, as its context line names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<crate::context::AnswerContext>,
+    /// Package contexts selected independently by the query's services.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contexts: Vec<QueryServiceContext>,
     /// The result form selected by the query.
     pub answer: QueryAnswer,
     /// The captured read and its expiry.
@@ -238,6 +251,9 @@ pub struct QueryToolPage {
     /// What the answer read, as its context line names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<crate::context::AnswerContext>,
+    /// Package contexts selected independently by the query's services.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contexts: Vec<QueryServiceContext>,
     /// The result form selected by the query.
     pub answer: QueryAnswer,
     /// Rows in all pages.
@@ -287,6 +303,7 @@ impl From<&QueryReadResult> for QueryToolResult {
         match result {
             QueryReadResult::Results(result) => Self::Page(Box::new(QueryToolPage {
                 context: result.context.clone(),
+                contexts: result.contexts.clone(),
                 answer: result.answer.clone(),
                 total: result.pagination.as_ref().map(|page| page.total),
                 page: result.pagination.as_ref().map(|page| page.page),
@@ -314,6 +331,7 @@ impl QueryToolResult {
                 };
                 QueryReadResult::Results(Box::new(QueryResult {
                     context: page.context,
+                    contexts: page.contexts,
                     answer: page.answer,
                     view: None,
                     pagination,

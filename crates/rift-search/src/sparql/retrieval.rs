@@ -88,6 +88,12 @@ impl RetrievalSelection {
         request.registry = None;
     }
 
+    /// Whether both selections name the same service graph in one parsed query.
+    #[must_use]
+    pub fn same_service(&self, other: &Self) -> bool {
+        self.graph == other.graph
+    }
+
     /// Whether the service selects its scope itself, rather than the workspace for it.
     #[must_use]
     pub fn names_scope(&self) -> bool {

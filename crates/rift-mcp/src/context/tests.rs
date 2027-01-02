@@ -1127,3 +1127,16 @@ fn reftable_worktrees_select_live_files_and_refuse_commit_contexts() {
     .expect("linked connection");
     assert_eq!(live.reads(), &ContextReads::Live);
 }
+
+#[test]
+fn package_candidates_refuse_a_project_owned_by_another_connection() {
+    let directory = tempfile::tempdir().expect("workspace");
+    let listed = super::Checkouts::of(directory.path()).expect("checkout listing");
+    let context = ReadContext::parse("project=api&package=pkg:cargo/demo@1.0.0").expect("context");
+    let refused =
+        super::resolve_context_in(&listed, &context).expect_err("another project connection");
+    assert_eq!(
+        refused.slug(),
+        rift_error::errors::server::context_invalid::SLUG
+    );
+}

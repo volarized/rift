@@ -150,6 +150,19 @@ impl Repository {
         Self::open_noting(root, log_unread_object_format)
     }
 
+    /// The repository that versions `root`, or none for a folder that is read live only.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`], for a repository that cannot be opened.
+    pub fn discover(root: &Path) -> Result<Option<Self>, RiftError> {
+        match Self::open(root) {
+            Ok(repository) => Ok(Some(repository)),
+            Err(error) if crate::is_live_only(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// As [`Self::open`], handing a repository in an unread object format to `unread`.
     pub(crate) fn open_noting(
         root: &Path,
@@ -1628,6 +1641,29 @@ mod tests {
                 .context()
                 .any(|(key, value)| key == "requires" && value.contains("git init"))
         );
+    }
+
+    #[test]
+    fn test_discover_distinguishes_unversioned_and_unreadable_roots() {
+        let directory = tempfile::tempdir().expect("workspace");
+        assert!(
+            Repository::discover(directory.path())
+                .expect("unversioned folder")
+                .is_none()
+        );
+        crate::fixture::init(directory.path());
+        assert!(
+            Repository::discover(directory.path())
+                .expect("repository")
+                .is_some()
+        );
+        std::fs::write(directory.path().join(".git/config"), "[core\n")
+            .expect("invalid repository configuration");
+        let error = Repository::discover(directory.path()).expect_err("invalid configuration");
+        assert_eq!(error.slug(), errors::history::storage::SLUG);
+        let missing =
+            Repository::discover(&directory.path().join("absent")).expect_err("missing workspace");
+        assert_eq!(missing.slug(), errors::history::storage::SLUG);
     }
 
     #[test]

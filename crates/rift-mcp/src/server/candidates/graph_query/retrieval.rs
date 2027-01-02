@@ -33,6 +33,22 @@ impl RiftMcp {
         compared: Option<&ResolvedWorkspace>,
     ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, ToolFailure>
     {
+        if let Some(plan) = crate::server::request_plan::service_plan(selection) {
+            let mut selected = selection.clone();
+            selected.context = Some(plan.context.clone().without_owner());
+            return plan
+                .run(plan.server.query_retrieval_selected(&selected, None))
+                .await;
+        }
+        self.query_retrieval_selected(selection, compared).await
+    }
+
+    async fn query_retrieval_selected(
+        &self,
+        selection: &RetrievalSelection,
+        compared: Option<&ResolvedWorkspace>,
+    ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, ToolFailure>
+    {
         let mut request = selection.request.clone();
         if let Some(context) = &selection.context {
             rift_protocol::identity::candidate_context(Some(context)).map_err(read_failure)?;
@@ -42,7 +58,15 @@ impl RiftMcp {
                 .map_err(read_failure)?;
             // A release names no tree of the project, so a search under a package context
             // reads the served files; the query checks the release against the recorded one.
-            request.revision = commit;
+            request.revision = if request.scope == rift_protocol::read::SearchScope::Global
+                && context.package().is_some()
+            {
+                rift_protocol::identity::candidate_context(Some(context))
+                    .map_err(read_failure)?
+                    .1
+            } else {
+                commit
+            };
             if let Some(profile) = context.profile() {
                 request.scope = rift_protocol::read::SearchScope::ProfileLocal {
                     name: profile.to_owned(),

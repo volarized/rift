@@ -74,7 +74,7 @@ impl Repository {
             GitSourceState::Index => {
                 let index = self
                     .inner
-                    .index()
+                    .index_or_empty()
                     .map_err(|error| storage("read source index", error))?;
                 if index.is_sparse() {
                     return Err(unavailable(&self.root().display().to_string()));
@@ -106,7 +106,7 @@ impl Repository {
         let state = match state {
             GitSourceState::Index => SelectedState::Index(StagedFiles::new(
                 self.inner
-                    .index()
+                    .index_or_empty()
                     .map_err(|error| storage("read source index", error))?,
             )),
             GitSourceState::Commit(revision) => SelectedState::commit(revision),

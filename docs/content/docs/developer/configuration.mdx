@@ -1353,6 +1353,11 @@ uses these bounds for saved symbol and query answers. Symbol responses still hav
 retained_views = 256
 ```
 
+A staged service reads and ranks all its rows once, then sends them in retained parts.
+The captured Git index and `rift.toml` stat records select its input and policy. Working
+file edits keep that capture valid. All parts keep its first revision and count toward
+`retained_size`; a service that exceeds that bound is refused.
+
 - `retained_views` caps the views one server retains, 1 to 4096, default `256`.
 
 A new capture or publication that passes a bound releases the least recently used views first.

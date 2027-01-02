@@ -43,6 +43,7 @@ use adjacent::HeldEdges;
 pub use adjacent::{AddressEdges, AddressUses};
 pub use canonical::{
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, RetainedViewLimits,
+    StagedSourceState,
 };
 pub use captured::{CapturedEdge, CapturedEdges};
 pub(crate) use committed::CommitRules;
@@ -533,6 +534,16 @@ impl ReadService {
             cancelled,
         )
         .ok_or_else(|| errors::server::read_cancelled().error())
+    }
+
+    /// The packages of this publication, refreshed independently of its map structure.
+    #[must_use]
+    pub fn workspace_map_packages(&self) -> Vec<rift_protocol::map::MapPackage> {
+        self.context
+            .entries()
+            .iter()
+            .map(|entry| crate::map::map_package(&self.context, entry))
+            .collect()
     }
 
     /// Observes installed language servers for this snapshot's captured source catalog.

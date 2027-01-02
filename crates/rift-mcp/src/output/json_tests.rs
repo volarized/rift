@@ -109,6 +109,7 @@ fn query_diagnostics_are_logged_and_absent_from_both_representations() {
         "captured objects without established identities: 2",
     ];
     let query = QueryReadResult::Results(Box::new(QueryResult {
+        contexts: Vec::new(),
         context: None,
         answer: QueryAnswer::Boolean { value: true },
         view: None,

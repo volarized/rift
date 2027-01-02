@@ -150,7 +150,7 @@ pub(crate) fn build_workspace_map(
 /// with its kind and file, or else the version or requirement the entry states with the
 /// manifest or lockfile that states it. The requirement every release admits is no stated
 /// version, so it lists as `not_declared`, with no file.
-fn map_package(context: &DependencyContext, entry: &PackageContextEntry) -> MapPackage {
+pub(crate) fn map_package(context: &DependencyContext, entry: &PackageContextEntry) -> MapPackage {
     let (kind, version, file) = match context.declared_version(entry) {
         Some(declared) => (
             match declared.kind {
@@ -1484,6 +1484,27 @@ mod tests {
                     .map(|(name, references)| (name.to_owned(), references)),
                 "{path}"
             );
+        }
+        Ok(())
+    }
+
+    /// A named reexport uses the defining declaration as a named import does.
+    #[test]
+    fn a_named_reexport_counts_for_the_declaration_it_names() -> TestResult {
+        for (extension, imported) in [("mjs", "mjs"), ("ts", "js")] {
+            let defining = format!("one.{extension}");
+            let exporting = format!("index.{extension}");
+            let reexport = format!("export {{ one as exported }} from './one.{imported}';\n");
+            let (_directory, map) = served_map(&[
+                (&defining, "export function one() {}\n"),
+                (&exporting, &reexport),
+            ])?;
+            let one = map
+                .hubs
+                .iter()
+                .find(|hub| hub.symbol.as_str().ends_with("/one#one"))
+                .ok_or("the defining declaration is listed")?;
+            assert_eq!(one.references, 1, "{extension}");
         }
         Ok(())
     }

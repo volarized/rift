@@ -705,6 +705,67 @@ fn pressure_releases_other_views_while_two_queries_have_pages() {
 }
 
 #[test]
+fn pressure_keeps_staged_parts_for_each_reader_until_finish_or_release() {
+    let store = BoundedViews::with_limits(RetainedViewLimits::new(2, 1 << 20), [63; 32]);
+    let root = PathBuf::from(".");
+    let owner = SymbolNamespace::Local;
+    let selected = StagedSourceState {
+        index: None,
+        configuration: None,
+    };
+    let capture = |value| {
+        store
+            .capture_query_parts(
+                (root.clone(), owner.clone()),
+                vec![1],
+                vec![(0, vec![0]), (3, vec![value])],
+                (Some(selected), None),
+                store.limits,
+            )
+            .expect("staged parts")
+    };
+    let read = |view: &CapturedView, key: u8, value: u8| {
+        let (_, bytes, range) = store
+            .query_part_in_view(&view.id, &root, &owner, &[key], 3)
+            .expect("unread part");
+        assert_eq!(&bytes[range], &[value]);
+    };
+
+    // Both readers ask the same question but continue by their own view IDs.
+    let first = capture(10);
+    let second = capture(20);
+    assert!(!store.release_oldest());
+    read(&first, 1, 10);
+    store.finish_query_parts(&first.id);
+    assert!(store.release_oldest());
+    assert_eq!(
+        store.source_state(&first.id, &root, &owner, selected),
+        Err(SymbolUnavailableReason::ViewExpired)
+    );
+    read(&second, 1, 20);
+
+    store.finish_query_parts(&second.id);
+    let replaced = store
+        .replace_query_parts(
+            &second.id,
+            (&root, &owner),
+            vec![2],
+            vec![(0, vec![0]), (3, vec![30])],
+            store.limits,
+        )
+        .expect("replacement")
+        .expect("staged selection");
+    assert_eq!(replaced, second);
+    assert!(!store.release_oldest());
+    read(&second, 2, 30);
+    store.release(&second.id);
+    assert_eq!(
+        store.source_state(&second.id, &root, &owner, selected),
+        Err(SymbolUnavailableReason::ViewExpired)
+    );
+}
+
+#[test]
 fn full_store_releases_least_recently_used_view_and_admits_the_next() {
     let (_directory, reads, _) = fixture(true);
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -928,4 +989,210 @@ fn retained_view_limits_read_the_accepted_configuration() {
 #[should_panic(expected = "a retained view store must admit at least one view")]
 fn retained_view_limits_refuse_an_empty_store() {
     let _ = RetainedViewLimits::new(0, usize::MAX);
+}
+
+#[test]
+fn a_retrieval_page_past_the_byte_bound_is_refused_without_releasing_another_view() {
+    let (_directory, reads, _) = fixture(false);
+    let store = BoundedViews::with_limits(RetainedViewLimits::new(1, 4096), [7; 32]);
+    let view = store
+        .capture_at(captured_input(&reads), SystemTime::now())
+        .expect("capture")
+        .expect("view");
+    let error = store
+        .capture_query_parts(
+            (
+                reads.workspace_index().root().to_path_buf(),
+                reads.workspace_index().namespace().clone(),
+            ),
+            b"retrieval".to_vec(),
+            vec![(0, vec![0; 8192])],
+            (None, None),
+            store.limits,
+        )
+        .expect_err("oversized page");
+    assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+    for detail in [
+        "byte bound on retained views",
+        "4096 bytes",
+        "server.limits.memory",
+        "fewer results or narrower path filters",
+    ] {
+        assert!(error.to_string().contains(detail), "{error}");
+    }
+    assert!(
+        store
+            .captured_view_at(
+                &view.id,
+                reads.workspace_index().root(),
+                reads.workspace_index().namespace(),
+                SystemTime::now()
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_staged_view_releases_its_index_and_checks_the_recaptured_selection() {
+    let (directory, reads, _) = fixture(false);
+    let owner = reads.workspace_index().namespace().clone();
+    let root = reads.workspace_index().root().to_path_buf();
+    let weak = Arc::downgrade(&reads);
+    let path = directory.path().join("index");
+    std::fs::write(&path, "first").expect("index");
+    let stat = rift_protocol::file_identity::FileStat::of(&std::fs::metadata(&path).expect("stat"));
+    let selected = StagedSourceState {
+        index: Some(stat),
+        configuration: None,
+    };
+    let store = BoundedViews::with_limits(RetainedViewLimits::new(1, usize::MAX), [7; 32]);
+    let view = store
+        .capture_query_parts(
+            (root.clone(), owner.clone()),
+            vec![1],
+            vec![(0, vec![1])],
+            (Some(selected), None),
+            store.limits,
+        )
+        .expect("capture");
+    store.finish_query_parts(&view.id);
+    assert!(
+        store
+            .state
+            .lock()
+            .expect("store")
+            .views
+            .get(view.id.as_str())
+            .expect("capture state")
+            .query
+            .is_none()
+    );
+    drop(reads);
+    assert!(weak.upgrade().is_none());
+    assert!(
+        store
+            .source_state(&view.id, &root, &owner, selected)
+            .is_ok()
+    );
+    let foreign = SymbolNamespace::NamedLocal {
+        name: "api".to_owned(),
+    };
+    assert_eq!(
+        store
+            .source_state(&view.id, &root, &foreign, selected)
+            .expect_err("another owner"),
+        SymbolUnavailableReason::ViewContext
+    );
+    assert_eq!(
+        store
+            .source_state(&view.id, &root.join("other"), &owner, selected)
+            .expect_err("another root"),
+        SymbolUnavailableReason::ViewContext
+    );
+    assert_eq!(
+        store
+            .source_state(
+                &view.id,
+                &root,
+                &owner,
+                StagedSourceState {
+                    configuration: Some(stat),
+                    ..selected
+                }
+            )
+            .expect_err("another configuration"),
+        SymbolUnavailableReason::ViewContext
+    );
+    std::fs::write(&path, "second index").expect("changed index");
+    let changed = rift_protocol::file_identity::FileStat::of(
+        &std::fs::metadata(&path).expect("changed stat"),
+    );
+    assert_eq!(
+        store
+            .source_state(
+                &view.id,
+                &root,
+                &owner,
+                StagedSourceState {
+                    index: Some(changed),
+                    ..selected
+                }
+            )
+            .expect_err("another index"),
+        SymbolUnavailableReason::ViewContext
+    );
+}
+
+#[test]
+fn replacing_staged_parts_preserves_the_view_and_refuses_oversized_parts() {
+    let (_directory, reads, _) = fixture(false);
+    let root = reads.workspace_index().root().to_path_buf();
+    let owner = reads.workspace_index().namespace().clone();
+    let store = BoundedViews::with_limits(RetainedViewLimits::new(1, 4096), [7; 32]);
+    let selected = StagedSourceState {
+        index: None,
+        configuration: None,
+    };
+    let view = store
+        .capture_query_parts(
+            (root.clone(), owner.clone()),
+            vec![1],
+            vec![(0, vec![1])],
+            (Some(selected), None),
+            store.limits,
+        )
+        .expect("first parts");
+    store.finish_query_parts(&view.id);
+    let same = store
+        .replace_query_parts(
+            &view.id,
+            (&root, &owner),
+            vec![2],
+            vec![(0, vec![2, 3])],
+            store.limits,
+        )
+        .expect("next service")
+        .expect("available view");
+    assert_eq!(same, view);
+    let (_, bytes, range) = store
+        .query_part_in_view(&view.id, &root, &owner, &[2], 0)
+        .expect("retained parts");
+    assert_eq!(&bytes[range], &[2, 3]);
+    let error = store
+        .replace_query_parts(
+            &view.id,
+            (&root, &owner),
+            vec![3],
+            vec![(0, vec![0; 8192])],
+            store.limits,
+        )
+        .expect_err("oversized replacement");
+    assert!(
+        error
+            .to_string()
+            .contains("4096 bytes from server.limits.memory")
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("fewer results or narrower path filters")
+    );
+    assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+    let (_, bytes, range) = store
+        .query_part_in_view(&view.id, &root, &owner, &[2], 0)
+        .expect("original parts survive refusal");
+    assert_eq!(&bytes[range], &[2, 3]);
+    store.release(&view.id);
+    assert_eq!(
+        store
+            .replace_query_parts(
+                &view.id,
+                (&root, &owner),
+                vec![4],
+                vec![(0, vec![4])],
+                store.limits
+            )
+            .expect("a released capture is a view refusal"),
+        Err(SymbolUnavailableReason::ViewExpired)
+    );
 }

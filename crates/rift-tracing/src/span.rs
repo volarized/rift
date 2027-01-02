@@ -34,6 +34,7 @@ impl Span {
     /// Work on a thread with no ambient span, such as a `rayon` worker, runs
     /// under the span its caller held before handing the work off.
     pub fn in_scope<Value>(&self, work: impl FnOnce() -> Value) -> Value {
+        let _dispatcher = span_dispatch(&self.0);
         self.0.in_scope(work)
     }
 

@@ -541,8 +541,8 @@ pub(crate) fn address_folders(
 }
 
 /// The checkouts of the repository that holds one folder, as one listing found them.
-#[derive(Debug)]
-struct Checkouts {
+#[derive(Clone, Debug)]
+pub(crate) struct Checkouts {
     /// The folder of the project and the root of the checkout that holds it; `None` outside Git.
     project: Option<(PathBuf, PathBuf)>,
     worktrees: Vec<ContextWorktree>,
@@ -557,7 +557,7 @@ impl Checkouts {
         AddressWorktrees::holding(&self.worktrees, project)
     }
 
-    fn of(start: &Path) -> Result<Self, RiftError> {
+    pub(crate) fn of(start: &Path) -> Result<Self, RiftError> {
         let repository = match Repository::open(start) {
             Ok(repository) => repository,
             Err(error) if rift_history::is_live_only(&error) => {
@@ -579,6 +579,34 @@ impl Checkouts {
                 .map(ContextWorktree::from_git)
                 .collect(),
         })
+    }
+
+    /// Compares the canonical folder of a candidate with the one that was listed.
+    pub(crate) fn serves(&self, root: &Path) -> bool {
+        match &self.project {
+            Some((project, _)) => project == root,
+            None => self
+                .worktrees
+                .first()
+                .is_some_and(|tree| tree.root() == root),
+        }
+    }
+
+    pub(crate) fn package_worktrees(&self, context: &ReadContext, unnamed: bool) -> Vec<Worktree> {
+        if !unnamed {
+            return vec![context.worktree().clone()];
+        }
+        let mut names = self
+            .worktrees
+            .iter()
+            .map(|tree| tree.worktree.clone())
+            .collect::<Vec<_>>();
+        names.sort_by(|left, right| {
+            (left != &Worktree::Main)
+                .cmp(&(right != &Worktree::Main))
+                .then_with(|| left.as_str().cmp(right.as_str()))
+        });
+        names
     }
 
     /// The checkout `wanted` names, and the folder of the project in it.
@@ -658,13 +686,19 @@ pub(crate) fn resolve_context(
     start: &Path,
     context: &ReadContext,
 ) -> Result<ResolvedContext, RiftError> {
+    resolve_context_in(&Checkouts::of(start)?, context)
+}
+
+pub(crate) fn resolve_context_in(
+    checkouts: &Checkouts,
+    context: &ReadContext,
+) -> Result<ResolvedContext, RiftError> {
     if context.project().is_some() {
         return errors::server::context_invalid()
             .key("project")
             .violation("a registered project is read through the connection that registers it")
             .fail();
     }
-    let checkouts = Checkouts::of(start)?;
     // A branch, tag or commit has the same meaning in each checkout. Without a main
     // checkout, prefer the one holding the project: another may lack its folder or HEAD.
     let independent_commit = context
@@ -711,7 +745,7 @@ pub(crate) fn resolve_context(
         folder,
         reads,
         profile,
-        worktrees: checkouts.worktrees,
+        worktrees: checkouts.worktrees.clone(),
     })
 }
 

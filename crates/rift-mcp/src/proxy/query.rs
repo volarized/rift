@@ -1,6 +1,6 @@
 //! Routes graph queries and combines the existing project retrieval producers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use rift_error::{RiftError, errors};
 use rift_protocol::context::{PublicationAgreement, ReadContext};
 use rift_protocol::identity::context_owner;
-use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult};
+use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, QueryServiceContext};
 use rift_protocol::read::{
     ReadWarning, SearchParams, SearchParamsTarget, SearchResult, SearchScope,
 };
@@ -32,6 +32,8 @@ const VIEW_PREFIX: &str = "proxy.";
 /// Most sets of producer revisions whose combined revision the proxy remembers.
 const PRODUCER_SETS_MAX: usize = 64;
 
+type CollectedProducers = (Vec<SearchResult>, Vec<QueryServiceContext>);
+
 type Response = Result<CallToolResponse, rmcp::ErrorData>;
 
 #[derive(Debug)]
@@ -48,6 +50,11 @@ struct CombinedRevision {
     origin: String,
     serial: u64,
     producers: Vec<(u64, BTreeSet<Revision>)>,
+}
+
+tokio::task_local! {
+    static STAGED_INDEX_STATES: std::cell::RefCell<BTreeMap<std::path::PathBuf, Option<rift_protocol::file_identity::FileStat>>>;
+    static STAGED_CAPTURES: std::cell::RefCell<BTreeMap<std::path::PathBuf, rift_protocol::symbol_read::CapturedViewId>>;
 }
 
 /// One evaluated combined answer, keyed by its statement, selections, revision, and the
@@ -162,6 +169,7 @@ impl QueryRoutes {
 pub(super) enum ProducerFailure {
     Internal(RiftError),
     Forwarded(Box<Response>),
+    RestartStaged,
 }
 
 impl From<RiftError> for ProducerFailure {
@@ -259,6 +267,9 @@ impl RiftProxy {
         let parameters: rift_protocol::query::QueryToolParams =
             serde_json::from_value(request.arguments.clone().unwrap_or_default().into())
                 .map_err(|error| query_failure(&error.to_string()))?;
+        for service in query.retrieval_requests() {
+            accept_service_scope(service)?;
+        }
         self.accept_service_worktrees(&query).await?;
         // The project or profile the context names owns the read, also beside a package,
         // whose release that backend reads.
@@ -271,23 +282,35 @@ impl RiftProxy {
             let mut dispatched = request.clone();
             dispatched.arguments.get_or_insert_default().insert(
                 "context".into(),
-                serde_json::to_value(
-                    parameters
-                        .context
-                        .map(rift_protocol::context::ReadContext::without_owner),
-                )
-                .map_err(|_| query_failure("invalid source context"))?,
+                parameters
+                    .context
+                    .map_or(serde_json::Value::Null, |context| {
+                        let lacks = request
+                            .arguments
+                            .as_ref()
+                            .and_then(|arguments| arguments.get("context"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(ReadContext::search_lacks_worktree);
+                        serde_json::Value::String(super::package::written_context(
+                            &context.without_owner(),
+                            lacks,
+                        ))
+                    }),
             );
             return self.forward_query_to(&backend, dispatched).await;
         }
-        let mut combined = false;
+        // A named backend reaches this point only when a service reads elsewhere.
+        let mut combined = identity::backend_key(&route).is_some();
         for service in query.retrieval_requests() {
             let backends = self.candidate_backends(&service.request)?;
-            combined |= service
-                .context
-                .as_ref()
-                .is_some_and(|context| Some(context) != parameters.context.as_ref())
-                || backends.len() != 1
+            combined |= service.context.as_ref().is_some_and(|context| {
+                Some(context) != parameters.context.as_ref()
+                    && !(context.package().is_some()
+                        && (context.project(), context.profile())
+                            == parameters.context.as_ref().map_or((None, None), |default| {
+                                (default.project(), default.profile())
+                            }))
+            }) || backends.len() != 1
                 || backends[0].0 != "local";
         }
         if !combined {
@@ -407,6 +430,13 @@ impl RiftProxy {
             decode::<rift_protocol::query::QueryToolResult>(result)?.into_result(max_results);
         if let QueryReadResult::Results(result) = &mut answer {
             super::candidates::restore_owner(&mut result.context, backend);
+            for selected in &mut result.contexts {
+                let mut context = Some(selected.context.clone());
+                super::candidates::restore_owner(&mut context, backend);
+                if let Some(context) = context {
+                    selected.context = context;
+                }
+            }
         }
         let mut meta = result.meta.clone();
         let display = QueryOutput::take_display(&mut meta);
@@ -434,7 +464,7 @@ impl RiftProxy {
             rift_protocol::query::QUERY_MAX_RESULTS,
         )?;
         let context = self.combined_context(request).await?;
-        let selected = match self.collect_producers(&query).await? {
+        let (selected, contexts) = match self.collect_producers(&query).await? {
             Ok(selected) => selected,
             Err(response) => return Ok(*response),
         };
@@ -442,7 +472,7 @@ impl RiftProxy {
         crate::server::ToolTime::new("search", budget)
             .after_producers(|deadline| {
                 let limits = limits.with_evaluation_deadline(deadline, budget);
-                self.combined_answer(query, limits, params, context, selected)
+                self.combined_answer(query, limits, params, context, (selected, contexts))
             })
             .await?
     }
@@ -453,13 +483,14 @@ impl RiftProxy {
         limits: GraphLimits,
         params: QueryParams,
         context: rift_protocol::context::AnswerContext,
-        selected: Vec<SearchResult>,
+        (selected, contexts): CollectedProducers,
     ) -> Result<Response, RiftError> {
         let revision = self
             .query_routes
             .combined_revision(selected.iter().map(|result| result.revision.as_ref()))?;
         served_revision(params.revision.as_ref(), revision.as_ref())?;
-        let key = answer_key(&query, params.language, &context, &selected)?;
+        let mut key = answer_key(&query, params.language, &context, &selected)?;
+        key.extend(serde_json::to_vec(&contexts).map_err(encoding_failure)?);
         if let Some(response) = self
             .retained_page(&key, &params, &context, revision.as_ref())
             .await?
@@ -470,6 +501,7 @@ impl RiftProxy {
         let _guard = CancelQuery(cancellation.clone());
         let root = self.query_root()?;
         let memory = self.server.limits.memory.bytes();
+        let saved_contexts = contexts;
         let (mut answer, retained, retention) = self
             .query_routes
             .work(move || {
@@ -493,7 +525,7 @@ impl RiftProxy {
                     page: params.page,
                     max_results: params.max_results,
                     warnings,
-                    display: QueryDisplay::for_answer(&answer),
+                    display: QueryDisplay::for_answer(&answer).with_contexts(saved_contexts),
                 };
                 if params.page > 1 {
                     return Ok((unkept_page(&answer, options)?, None, retention));
@@ -562,49 +594,40 @@ impl RiftProxy {
     async fn collect_producers(
         &self,
         query: &GraphQuery,
-    ) -> Result<Result<Vec<SearchResult>, Box<Response>>, RiftError> {
+    ) -> Result<Result<CollectedProducers, Box<Response>>, RiftError> {
+        for _ in 0..crate::validation::INDEX_CAPTURE_ATTEMPTS_MAX {
+            match STAGED_INDEX_STATES
+                .scope(
+                    std::cell::RefCell::default(),
+                    STAGED_CAPTURES.scope(
+                        std::cell::RefCell::default(),
+                        self.collect_producers_in_capture(query),
+                    ),
+                )
+                .await
+            {
+                Ok(answer) => return Ok(answer),
+                Err(ProducerFailure::RestartStaged) => {}
+                Err(ProducerFailure::Internal(error)) => return Err(error),
+                Err(ProducerFailure::Forwarded(response)) => return Ok(Err(response)),
+            }
+        }
+        Err(query_failure(
+            "the staged files kept changing while the search was read",
+        ))
+    }
+
+    async fn collect_producers_in_capture(
+        &self,
+        query: &GraphQuery,
+    ) -> Result<Result<CollectedProducers, Box<Response>>, ProducerFailure> {
         let mut selected = Vec::new();
+        let mut contexts = Vec::new();
         let mut publication = PublicationAgreement::default();
         let staged = Revision::staged();
-        for service in query.retrieval_requests() {
-            let mut request = service.request.clone();
-            let mut reader = self;
-            let route = if let Some(context) = &service.context {
-                rift_protocol::identity::candidate_context(Some(context))?;
-                let mut routed = producer_request("search_retrieval", &request)?;
-                routed.arguments.get_or_insert_default().insert(
-                    "context".into(),
-                    serde_json::to_value(context).map_err(encoding_failure)?,
-                );
-                let route = self
-                    .call_route(&mut routed, &serde_json::Map::new())
-                    .await?;
-                let context = self.combined_context(&routed).await?;
-                // A release names no tree of the project, so a search under a package
-                // context reads the served files.
-                request.revision = if context.value.staged() {
-                    Some(staged.clone())
-                } else {
-                    let commit = context.commit.as_deref();
-                    commit.map(Revision::commit).transpose()?
-                };
-                if let Some(backend) = service
-                    .context
-                    .as_ref()
-                    .and_then(|own| identity::backend_key(&context_owner(own)))
-                {
-                    reader = self
-                        .backends
-                        .get(&backend)
-                        .ok_or_else(|| self.registrations.refusal(&backend, "search", "scope"))?;
-                    let root = route.as_ref().and_then(|call| call.route.root());
-                    request.scope = reader.scope_in_project(service, root).await?;
-                }
-                route
-            } else {
-                None
-            };
-            let producer = async {
+        for (index, service) in query.retrieval_requests().iter().enumerate() {
+            let (mut request, reader, route) = self.routed_producer(service, &staged).await?;
+            let producer = Box::pin(async {
                 if request.pattern.is_some() && request.scope == SearchScope::All {
                     reader.combined_pattern(service, &request).await
                 } else {
@@ -621,31 +644,115 @@ impl RiftProxy {
                         collection.await
                     }
                 }
+            });
+            let producer = async {
+                if let Some(context) = service
+                    .context
+                    .as_ref()
+                    .filter(|context| context.package().is_some())
+                {
+                    super::package::PRODUCER_CONTEXT
+                        .scope(
+                            Some(super::package::written_context(
+                                &context.clone().without_owner(),
+                                service.context_lacks_worktree,
+                            )),
+                            producer,
+                        )
+                        .await
+                } else {
+                    producer.await
+                }
             };
-            let producer = match route {
-                Some(route) => super::CALL_ROUTE.scope(route, producer).await,
-                None => producer.await,
-            };
+            let (producer, selected_context) = super::package::SELECTED_CONTEXT
+                .scope(std::cell::RefCell::default(), async {
+                    let result = match route {
+                        Some(route) => super::CALL_ROUTE.scope(route, producer).await,
+                        None => producer.await,
+                    };
+                    (
+                        result,
+                        super::package::SELECTED_CONTEXT.with(|context| context.borrow().clone()),
+                    )
+                })
+                .await;
+            if let Some(mut context) = selected_context {
+                if let Some(owner) = &service.context {
+                    context.value = context
+                        .value
+                        .with_project(owner.project())
+                        .with_profile(owner.profile());
+                }
+                contexts.push(QueryServiceContext {
+                    service: index as u64 + 1,
+                    context,
+                });
+            }
             let (mut result, observed) = match producer {
                 Ok(Ok(result)) => result,
                 Ok(Err(reason)) => {
                     return Ok(Err(Box::new(render(QueryReadResult::Unavailable(reason)))));
                 }
                 Err(ProducerFailure::Forwarded(response)) => return Ok(Err(response)),
-                Err(ProducerFailure::Internal(error)) => return Err(error),
+                Err(error) => return Err(error),
             };
             if let Err(reason) = publication.join(&observed) {
                 return Ok(Err(Box::new(render(unavailable(reason.reason())))));
             }
-            // Each read of the staged files names a tree of its own: a later page finds the
-            // answer of its first page without it.
+            // The shared capture checks the Git index state across services. Snapshot
+            // revisions belong to their individual reads.
             if request.revision.as_ref() == Some(&staged) {
                 result.revision = None;
                 result.text_revisions.clear();
             }
             selected.push(*result);
         }
-        Ok(Ok(selected))
+        Ok(Ok((selected, contexts)))
+    }
+
+    async fn routed_producer<'a>(
+        &'a self,
+        service: &RetrievalSelection,
+        staged: &Revision,
+    ) -> Result<(SearchParams, &'a Self, Option<super::CallRoute>), ProducerFailure> {
+        let mut request = service.request.clone();
+        let mut reader = self;
+        let route = if let Some(context) = &service.context {
+            rift_protocol::identity::candidate_context(Some(context))?;
+            let mut routed = producer_request("search_retrieval", &request)?;
+            routed.arguments.get_or_insert_default().insert(
+                "context".into(),
+                serde_json::to_value(context).map_err(encoding_failure)?,
+            );
+            let route = self
+                .call_route(&mut routed, &serde_json::Map::new())
+                .await?;
+            let context = self.combined_context(&routed).await?;
+            // A release names no tree of the project, so a search under a package
+            // context reads the served files.
+            request.revision = if context.value.staged() {
+                Some(staged.clone())
+            } else {
+                let commit = context.commit.as_deref();
+                commit.map(Revision::commit).transpose()?
+            };
+            if let Some(backend) = service
+                .context
+                .as_ref()
+                .and_then(|own| identity::backend_key(&context_owner(own)))
+            {
+                reader = self
+                    .backends
+                    .get(&backend)
+                    .ok_or_else(|| self.registrations.refusal(&backend, "search", "scope"))?;
+                let root = route.as_ref().and_then(|call| call.route.root());
+                request.scope = reader.scope_in_project(service, root).await?;
+            }
+            route
+        } else {
+            None
+        };
+        Ok((request, reader, route))
     }
 
     /// The scope `service` reads in the project or profile this connection serves from `root`,
@@ -759,14 +866,17 @@ impl RiftProxy {
                 dispatched.packages.clear();
             }
             service.restrict_files(&mut dispatched);
-            let collected = backend
-                .producer_answer(collect_retrieval(
-                    dispatched,
-                    matches,
-                    ProducerFailure::from,
-                    |page| backend.direct_producer(page),
-                ))
-                .await??;
+            let read = backend.producer_answer(collect_retrieval(
+                dispatched,
+                matches,
+                ProducerFailure::from,
+                |page| backend.direct_producer(page),
+            ));
+            let collected = if name == "local" {
+                read.await??
+            } else {
+                super::package::PRODUCER_CONTEXT.scope(None, read).await??
+            };
             let (mut result, observed) = match collected {
                 Ok(result) => result,
                 Err(reason) => return Ok(Err(reason)),
@@ -813,7 +923,14 @@ impl RiftProxy {
         &self,
         request: SearchParams,
     ) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
-        let ranking = request.pattern.is_none()
+        // Every project answers a search of scope `all`, so it goes to each of them as it does
+        // without a package.
+        let package = request.scope != SearchScope::All
+            && super::package::PRODUCER_CONTEXT
+                .try_with(Option::is_some)
+                .unwrap_or(false);
+        let ranking = !package
+            && request.pattern.is_none()
             && request.change.is_none()
             && request.revision.is_none()
             && request.target != SearchParamsTarget::Commit;
@@ -838,11 +955,276 @@ impl RiftProxy {
         &self,
         request: SearchParams,
     ) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
-        let response = self
-            .forward_read(producer_request("search_retrieval", &request)?)
-            .await?;
-        producer_result(response)
+        let staged = request.revision.as_ref() == Some(&Revision::staged());
+        let shared = staged && STAGED_CAPTURES.try_with(|_| ()).is_ok();
+        for attempt in 0..crate::validation::INDEX_CAPTURE_ATTEMPTS_MAX {
+            let answer = self.direct_producer_parts(request.clone()).await?;
+            let moved = matches!(
+                &answer.0,
+                SearchReadResult::Unavailable(SearchUnavailable::Unavailable {
+                    reason: SymbolUnavailableReason::ViewContext
+                        | SymbolUnavailableReason::ViewExpired,
+                    ..
+                })
+            );
+            if moved && shared {
+                // Earlier services may already have read this capture. Only a new whole
+                // collection may release it and read the first service again.
+                return Err(ProducerFailure::RestartStaged);
+            }
+            if moved
+                && request.view.is_none()
+                && attempt + 1 < crate::validation::INDEX_CAPTURE_ATTEMPTS_MAX
+            {
+                continue;
+            }
+            return Ok(answer);
+        }
+        unreachable!("the last capture returns its answer")
     }
+
+    async fn accept_staged_index(&self, root: &Path) -> Result<(), ProducerFailure> {
+        if STAGED_INDEX_STATES.try_with(|_| ()).is_err() {
+            return Ok(());
+        }
+        let root = root.to_path_buf();
+        let state = self
+            .query_routes
+            .work(move || {
+                let Some(repository) = rift_history::Repository::discover(&root)? else {
+                    return Ok(None);
+                };
+                let directory = repository.administrative_directory().to_path_buf();
+                let stat = match std::fs::metadata(directory.join("index")) {
+                    Ok(metadata) => Some(rift_protocol::file_identity::FileStat::of(&metadata)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => {
+                        return errors::server::read_unavailable()
+                            .operation("staged index identity")
+                            .detail(error.to_string())
+                            .fail();
+                    }
+                };
+                Ok(Some((directory, stat)))
+            })
+            .await?;
+        if let Some((directory, stat)) = state {
+            let accepted = STAGED_INDEX_STATES.with(|held| {
+                let mut held = held.borrow_mut();
+                match held.entry(directory) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get() == stat,
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(stat);
+                        true
+                    }
+                }
+            });
+            if !accepted {
+                return Err(ProducerFailure::RestartStaged);
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_producer_part(
+        &self,
+        request: &SearchParams,
+        capture: Option<&CapturedViewId>,
+        after: u64,
+    ) -> Result<(rmcp::model::CallToolResult, Option<u64>), ProducerFailure> {
+        let mut call = producer_request("search_retrieval", request)?;
+        if let Ok(Some(context)) = super::package::PRODUCER_CONTEXT.try_with(Clone::clone) {
+            call.arguments
+                .get_or_insert_default()
+                .insert("context".to_owned(), context.into());
+        }
+        if let Some(capture) = capture {
+            call.arguments.get_or_insert_default().insert(
+                "capture".to_owned(),
+                serde_json::to_value(capture).map_err(encoding_failure)?,
+            );
+        }
+        if after > 0 {
+            call.arguments
+                .get_or_insert_default()
+                .insert("after".to_owned(), after.into());
+        }
+        let result = completed_producer(self.forward_read(call).await?)?;
+        accept_selected_context(&result)?;
+        let next = result
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.0.get(crate::server::candidates::RETRIEVAL_AFTER_KEY))
+            .and_then(serde_json::Value::as_u64);
+        Ok((result, next))
+    }
+
+    async fn direct_producer_parts(
+        &self,
+        request: SearchParams,
+    ) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
+        let explicit_view = request.view.is_some();
+        let mut request = request;
+        let staged = request.revision.as_ref() == Some(&Revision::staged());
+        let root = self
+            .call_root()
+            .unwrap_or_else(|| Arc::clone(&self.root))
+            .to_path_buf();
+        if staged {
+            self.accept_staged_index(&root).await?;
+        }
+        let mut capture = staged
+            .then(|| {
+                STAGED_CAPTURES
+                    .try_with(|held| held.borrow().get(&root).cloned())
+                    .ok()
+                    .flatten()
+                    .or_else(|| request.view.clone())
+            })
+            .flatten();
+        let mut after = 0_u64;
+        let mut held: Option<Box<SearchResult>> = None;
+        let mut publication = PublicationAgreement::default();
+        loop {
+            let response = self
+                .read_producer_part(&request, capture.as_ref(), after)
+                .await;
+            if staged {
+                self.accept_staged_index(&root).await?;
+            }
+            let (result, next) = response?;
+            let observed = crate::server::candidates::retrieval_publication(&result)?;
+            if let Err(reason) = publication.join(&observed) {
+                let reason = match reason {
+                    rift_protocol::context::SelectionUnavailable::Stale => {
+                        SymbolUnavailableReason::ViewContext
+                    }
+                    other => other.reason(),
+                };
+                return Ok((
+                    SearchReadResult::Unavailable(unavailable_read(reason)),
+                    publication,
+                ));
+            }
+            let mut page = match decode(&result)? {
+                SearchReadResult::Results(page) => page,
+                unavailable @ SearchReadResult::Unavailable(_) => {
+                    return Ok((unavailable, publication));
+                }
+            };
+            page.text_revisions = crate::server::candidates::retrieval_text_revisions(&result)?;
+            if staged && capture.is_none() {
+                capture = page.view.as_ref().map(|view| view.id.clone());
+                if let Some(capture) = &capture {
+                    let _ = STAGED_CAPTURES
+                        .try_with(|held| held.borrow_mut().insert(root.clone(), capture.clone()));
+                }
+            }
+            if held.as_ref().is_some_and(|held| {
+                held.view != page.view
+                    || held.revision != page.revision
+                    || held.pagination != page.pagination
+            }) {
+                return Ok((
+                    SearchReadResult::Unavailable(unavailable_read(
+                        SymbolUnavailableReason::ViewContext,
+                    )),
+                    publication,
+                ));
+            }
+            accept_producer_offset(&page, after, next, staged)?;
+            if let Some(held) = &mut held {
+                held.results.append(&mut page.results);
+            } else {
+                request.view = page.view.as_ref().map(|view| view.id.clone());
+                held = Some(page);
+            }
+            if let Some(next) = next {
+                after = next;
+            } else {
+                let mut page =
+                    held.ok_or_else(|| query_failure("the retrieval page has no first part"))?;
+                if !explicit_view {
+                    page.view = None;
+                }
+                return Ok((SearchReadResult::Results(page), publication));
+            }
+        }
+    }
+}
+
+fn accept_selected_context(result: &rmcp::model::CallToolResult) -> Result<(), ProducerFailure> {
+    if let Some(context) = result
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.0.get(crate::server::candidates::RETRIEVAL_CONTEXT_KEY))
+    {
+        let context: rift_protocol::context::AnswerContext =
+            serde_json::from_value(context.clone()).map_err(encoding_failure)?;
+        let accepted = super::package::SELECTED_CONTEXT
+            .try_with(|held| {
+                let mut held = held.borrow_mut();
+                if let Some(previous) = &*held {
+                    previous == &context
+                } else {
+                    *held = Some(context);
+                    true
+                }
+            })
+            .unwrap_or(true);
+        if !accepted {
+            return Err(query_failure(
+                "the selected package checkout changed while the service was read",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn accept_producer_offset(
+    page: &SearchResult,
+    after: u64,
+    next: Option<u64>,
+    staged: bool,
+) -> Result<(), ProducerFailure> {
+    let count = u64::try_from(page.results.len())
+        .map_err(|_| query_failure("the row count exceeds the offset"))?;
+    if let Some(next) = next
+        && (count == 0
+            || after.checked_add(count) != Some(next)
+            || next > page.pagination.max_results
+            || (!staged && next > rift_protocol::read::PAGE_LIMIT_MAX))
+    {
+        return Err(query_failure("the next part does not follow the selected rows").into());
+    }
+    Ok(())
+}
+
+/// Refuses a service whose explicit project or profile selections disagree.
+fn accept_service_scope(service: &RetrievalSelection) -> Result<(), RiftError> {
+    if !service.names_scope() {
+        return Ok(());
+    }
+    let Some(context) = &service.context else {
+        return Ok(());
+    };
+    let Some(selected) = identity::backend_key(&context_owner(context)) else {
+        return Ok(());
+    };
+    let Some(scope) = service.request.scope.project_namespace() else {
+        return Ok(());
+    };
+    if identity::backend_key(&scope).as_ref() != Some(&selected) {
+        let scope = scope.local_scope()?;
+        return errors::server::read_invalid()
+            .field("scope")
+            .violation(format!(
+                "scope `{scope}` conflicts with context `{context}`"
+            ))
+            .fail();
+    }
+    Ok(())
 }
 
 /// Whether `service`, which reads `own`, reads packages and no file of a project. The scope
@@ -881,18 +1263,6 @@ fn producer_request(
         return Err(query_failure("producer request is not an object"));
     };
     Ok(CallToolRequestParams::new(name).with_arguments(arguments))
-}
-
-fn producer_result(
-    response: Response,
-) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
-    let result = completed_producer(response)?;
-    let mut result_value = decode(&result)?;
-    if let SearchReadResult::Results(page) = &mut result_value {
-        page.text_revisions = crate::server::candidates::retrieval_text_revisions(&result)?;
-    }
-    let publication = crate::server::candidates::retrieval_publication(&result)?;
-    Ok((result_value, publication))
 }
 
 fn completed_producer(response: Response) -> Result<rmcp::model::CallToolResult, ProducerFailure> {

@@ -423,7 +423,7 @@ fn workspace_refusal(
 }
 
 /// The workspace limit is a refused configuration, including during discovery.
-pub(super) fn workspace_limit_error(refusal: crate::http::WorkspaceRefusal) -> RiftError {
+pub(crate) fn workspace_limit_error(refusal: crate::http::WorkspaceRefusal) -> RiftError {
     errors::server::read_invalid()
         .field("server.workspaces")
         .violation(refusal.remedy())
