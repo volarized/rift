@@ -64,6 +64,20 @@ impl WorkspaceIndex {
         }
     }
 
+    /// Checks the address before a file filter can hide a namespace conflict.
+    ///
+    /// # Errors
+    /// Refuses a bare Rust address shared by several qualified declarations.
+    pub fn check_symbol_namespace(&self, address: &SymbolAddress) -> Result<(), RiftError> {
+        if self.declarations()?.rust_namespace_ambiguous(address) {
+            return rift_error::errors::server::read_unavailable()
+                .operation("symbols")
+                .detail("ambiguous Rust address requires a namespace or trait qualifier")
+                .fail();
+        }
+        Ok(())
+    }
+
     /// Retains the contributions `request`'s address names and its binding and source
     /// select, before response bounds.
     ///
@@ -77,12 +91,7 @@ impl WorkspaceIndex {
         #[cfg(any(test, feature = "fixtures"))]
         super::ROWS.set(super::ROWS.get() + 1);
         let address = &request.fqdn;
-        if self.declarations()?.rust_namespace_ambiguous(address) {
-            return rift_error::errors::server::read_unavailable()
-                .operation("symbols")
-                .detail("ambiguous Rust address requires a namespace or trait qualifier")
-                .fail();
-        }
+        self.check_symbol_namespace(address)?;
         // The declaration inventory the publication prepared for its reads carries the
         // coverage; a candidate read never walks the workspace again.
         let complete = !self.inventory_partial()

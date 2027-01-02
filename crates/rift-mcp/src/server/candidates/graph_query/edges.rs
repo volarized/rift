@@ -60,6 +60,8 @@ pub(super) struct AcquiredAdjacency {
     /// Captured occurrence records a walk reached, with the relation each step read.
     records: Vec<(StoredOccurrence, SymbolRelation)>,
     captured_inventory: Option<rift_search::sparql::SemanticInventory>,
+    /// A check that lost its caller may still occupy the workers needed for evaluation.
+    pub(super) check_expired: bool,
     /// The captured occurrence records an inventory projects, once its acquisition read them:
     /// every one, or those at the symbols with the constant names of the query.
     captured_records: Option<Arc<Vec<StoredOccurrence>>>,

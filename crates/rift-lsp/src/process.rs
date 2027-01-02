@@ -6,6 +6,8 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::task::JoinHandle;
+#[cfg(any(windows, test))]
+mod batch_path;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

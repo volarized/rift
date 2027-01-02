@@ -1,13 +1,79 @@
 //! Batch launchers use cmd.exe while retaining creation-time Job assignment.
 
+use crate::process::batch_path::{in_path, script_in_path};
 use crate::session::EngineLaunch;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use windows_spawn::Command;
+use windows_spawn::{Child, Command, SpawnOptions};
 
-pub(super) fn command(launch: &EngineLaunch) -> io::Result<Command> {
-    let Some(script) = script(launch)? else {
+/// Resolve a bare script only once the caller supplies the child's working directory.
+pub(super) struct Launcher<'a> {
+    launch: &'a EngineLaunch,
+    current: PathBuf,
+    environment: Option<&'a BTreeMap<String, String>>,
+}
+
+pub(super) fn command(launch: &EngineLaunch) -> io::Result<Launcher<'_>> {
+    Ok(Launcher {
+        launch,
+        current: std::env::current_dir()?,
+        environment: None,
+    })
+}
+
+impl<'a> Launcher<'a> {
+    pub(super) fn envs(mut self, environment: &'a BTreeMap<String, String>) -> Self {
+        self.environment = Some(environment);
+        self
+    }
+
+    pub(super) fn current_dir(self, root: &Path) -> EngineCommand {
+        EngineCommand(
+            resolve(self.launch, root, &self.current).map(|mut command| {
+                command
+                    .envs(self.environment.into_iter().flatten())
+                    .current_dir(root);
+                command
+            }),
+        )
+    }
+}
+
+/// Keep a lookup error until spawn, before any pipe can reach a child.
+pub(super) struct EngineCommand(io::Result<Command>);
+
+impl EngineCommand {
+    pub(super) fn stdin(mut self, file: File) -> Self {
+        if let Ok(command) = &mut self.0 {
+            command.stdin(file);
+        }
+        self
+    }
+
+    pub(super) fn stdout(mut self, file: File) -> Self {
+        if let Ok(command) = &mut self.0 {
+            command.stdout(file);
+        }
+        self
+    }
+
+    pub(super) fn stderr(mut self, file: File) -> Self {
+        if let Ok(command) = &mut self.0 {
+            command.stderr(file);
+        }
+        self
+    }
+
+    pub(super) fn spawn_with(self, options: SpawnOptions<'_>) -> io::Result<Child> {
+        self.0?.spawn_with(options)
+    }
+}
+
+fn resolve(launch: &EngineLaunch, root: &Path, current: &Path) -> io::Result<Command> {
+    let Some(script) = script(launch, root, current)? else {
         let mut command = Command::new(&launch.program);
         command.args(&launch.arguments);
         return Ok(command);
@@ -33,7 +99,7 @@ fn launch_variable(launch: &EngineLaunch, wanted: &str) -> Option<OsString> {
 /// The script to run, or nothing when the program is no script. A name without a folder is
 /// searched here: cmd.exe would first take a file of that name from the workspace. A name
 /// without an ending means a script when PATH holds one and no .exe of that name.
-fn script(launch: &EngineLaunch) -> io::Result<Option<String>> {
+fn script(launch: &EngineLaunch, root: &Path, current: &Path) -> io::Result<Option<String>> {
     let program = &launch.program;
     let name = Path::new(program);
     let batch = name
@@ -42,36 +108,28 @@ fn script(launch: &EngineLaunch) -> io::Result<Option<String>> {
     if name.file_name() != Some(name.as_os_str()) {
         return Ok(batch.then(|| program.clone()));
     }
+    let paths = [launch_variable(launch, "PATH"), std::env::var_os("PATH")];
+    if !batch
+        && (program.contains('.') || in_path(&paths, &format!("{program}.exe"), &[]).is_some())
+    {
+        return Ok(None);
+    }
+    let excluded = [root.canonicalize()?, current.canonicalize()?];
     let found = if batch {
-        let found = in_path(launch, program).ok_or_else(|| {
+        let found = in_path(&paths, program, &excluded).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("program not found: {program:?}"),
             )
         })?;
         Some(found)
-    } else if program.contains('.') || in_path(launch, &format!("{program}.exe")).is_some() {
-        None
     } else {
-        in_path(launch, &format!("{program}.bat"))
-            .or_else(|| in_path(launch, &format!("{program}.cmd")))
+        script_in_path(&paths, program, &excluded)
     };
     found
         .map(|file| file.into_os_string().into_string())
         .transpose()
         .map_err(|_| refusal(program))
-}
-
-/// The first `file` in the launch's PATH, then in Rift's own. Only absolute entries count,
-/// a relative one could name a folder of the workspace.
-fn in_path(launch: &EngineLaunch, file: &str) -> Option<PathBuf> {
-    [launch_variable(launch, "PATH"), std::env::var_os("PATH")]
-        .iter()
-        .flatten()
-        .flat_map(std::env::split_paths)
-        .filter(|folder| folder.is_absolute())
-        .map(|folder| folder.join(file))
-        .find(|path| path.is_file())
 }
 
 fn refusal(program: &str) -> io::Error {
@@ -155,7 +213,54 @@ mod tests {
     }
 
     #[test]
+    fn both_paths_exclude_absolute_workspace_and_current_folder_for_scripts() {
+        let folders = tempfile::tempdir().expect("folders");
+        let root = folders.path().join("project");
+        let current = folders.path().join("current");
+        let tools = folders.path().join("tools");
+        let file = "rift-test-installed.cmd";
+        for folder in [&root, &current, &tools] {
+            std::fs::create_dir(folder).expect("folder");
+            std::fs::write(folder.join(file), "").expect("script");
+        }
+        let excluded = [
+            root.canonicalize().expect("root"),
+            current.canonicalize().expect("current"),
+        ];
+        let path = std::env::join_paths([tools.join("..").join("project"), current.clone()])
+            .expect("path");
+        let safe = Some(tools.clone().into_os_string());
+        for paths in [[Some(path.clone()), safe], [None, Some(path.clone())]] {
+            let expected = paths[0].is_some().then(|| tools.join(file));
+            assert_eq!(in_path(&paths, file, &excluded), expected);
+        }
+        let lookup = launch("rift-test-installed", path.to_str().expect("path"));
+        assert_eq!(script(&lookup, &root, &current).expect("bare name"), None);
+        let explicit = launch(file, path.to_str().expect("path"));
+        let error = script(&explicit, &root, &current).expect_err("no safe script");
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn launcher_checks_the_child_directory_before_passing_a_script_to_cmd() {
+        let project = tempfile::tempdir().expect("project");
+        let file = "rift-test-project.cmd";
+        std::fs::write(project.path().join(file), "").expect("script");
+        let launch = launch(file, project.path().to_str().expect("path"));
+        let prepared = super::command(&launch)
+            .expect("launcher")
+            .envs(&launch.environment)
+            .current_dir(project.path());
+        assert_eq!(
+            prepared.0.expect_err("workspace script").kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[test]
     fn script_names_are_searched_in_absolute_path_entries_only() {
+        let current = Path::new(".");
+        let paths = |path: &str| [Some(path.into()), std::env::var_os("PATH")];
         // Cargo.toml and src/lib.rs exist relative to the folder this test runs in.
         for (file, path) in [
             ("Cargo.toml", ""),
@@ -163,25 +268,28 @@ mod tests {
             ("lib.rs", "src"),
             ("lib.rs", "\"src\""),
         ] {
-            assert_eq!(in_path(&launch(file, path), file), None, "{path:?}");
+            assert_eq!(in_path(&paths(path), file, &[]), None, "{path:?}");
         }
         let workspace = tempfile::tempdir().expect("workspace");
         let folder = workspace.path().join("one;two");
         std::fs::create_dir(&folder).expect("quoted folder");
         let path = format!("src;\"{}\"", folder.display());
-        let error = script(&launch("engine.cmd", &path)).expect_err("no script");
+        let error =
+            script(&launch("engine.cmd", &path), workspace.path(), current).expect_err("no script");
         assert_eq!(error.kind(), ErrorKind::NotFound);
         let file = folder.join("engine.cmd");
         std::fs::write(&file, "").expect("script");
-        let found = script(&launch("engine.cmd", &path)).expect("quoted entry");
+        let found =
+            script(&launch("engine.cmd", &path), workspace.path(), current).expect("quoted entry");
         assert_eq!(found.as_deref().map(Path::new), Some(&*file));
         // The system's cmd.exe stands in Rift's own PATH, which is read last.
         let file = folder.join("cmd.exe");
-        let system = in_path(&launch("cmd.exe", &path), "cmd.exe").expect("Rift's own PATH");
+        let system = in_path(&paths(&path), "cmd.exe", &[]).expect("Rift's own PATH");
         assert_ne!(system, file);
         std::fs::write(&file, "").expect("program");
-        assert_eq!(in_path(&launch("cmd.exe", &path), "cmd.exe"), Some(file));
-        let given = script(&launch("bin/engine.cmd", &path)).expect("name with a folder");
+        assert_eq!(in_path(&paths(&path), "cmd.exe", &[]), Some(file));
+        let given = script(&launch("bin/engine.cmd", &path), workspace.path(), current)
+            .expect("name with a folder");
         assert_eq!(given.as_deref(), Some("bin/engine.cmd"));
     }
 
@@ -190,12 +298,18 @@ mod tests {
         let folder = tempfile::tempdir().expect("folder");
         let file = folder.path().join("rift-test-engine.cmd");
         std::fs::write(&file, "").expect("script");
-        let path = folder.path().to_str().expect("folder name");
-        let launch = launch("rift-test-engine", path);
-        let found = script(&launch).expect("installed script");
+        let later = tempfile::tempdir().expect("later folder");
+        std::fs::write(later.path().join("rift-test-engine.bat"), "").expect("later script");
+        let path = std::env::join_paths([folder.path(), later.path()]).expect("search path");
+        let launch = launch("rift-test-engine", path.to_str().expect("folder names"));
+        let current = Path::new(".");
+        let found = script(&launch, current, current).expect("installed script");
         assert_eq!(found.as_deref().map(Path::new), Some(&*file));
         std::fs::write(file.with_extension("exe"), "").expect("program");
-        assert_eq!(script(&launch).expect("installed program"), None);
+        assert_eq!(
+            script(&launch, current, current).expect("installed program"),
+            None
+        );
     }
 
     #[test]

@@ -426,6 +426,15 @@ pub struct EngineSlot {
     reported_state: watch::Sender<LspState>,
 }
 
+impl Drop for EngineSlot {
+    fn drop(&mut self) {
+        // Shutdown can be cancelled while it waits on an earlier slot. Only
+        // the last owner closes the window of a slot shared across pools.
+        let requests = self.state.get_mut().restarts.counts().take_refused(None);
+        self.report_refusals(requests);
+    }
+}
+
 /// Changed files one slot owes its live session, one classification per path.
 ///
 /// A later change to the same path replaces the earlier one. Past
@@ -553,27 +562,73 @@ impl Drop for RequestSessionGuard<'_> {
 struct RestartBudget {
     started: bool,
     spent: VecDeque<Instant>,
-    refused_at: Option<Instant>,
-    refused: u64,
+    refusals: Arc<std::sync::Mutex<Refusals>>,
+    report: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl RestartBudget {
+impl Drop for RestartBudget {
+    fn drop(&mut self) {
+        self.cancel_report();
+    }
+}
+
+/// A timer can take the count even while a request owns the session.
+#[derive(Debug, Default)]
+struct Refusals {
+    refused_at: Option<Instant>,
+    refused: u64,
+    /// The first refusal can name an exchange failure that a later start replaces.
+    failure: Option<RiftError>,
+}
+
+impl Refusals {
     /// Counts a refused request, and answers whether it is the first in this window.
-    fn refuse(&mut self, now: Instant) -> bool {
+    fn refuse(&mut self, now: Instant, failure: Option<&RiftError>) -> bool {
         let first = self.refused_at.is_none();
-        self.refused_at.get_or_insert(now);
+        if first {
+            self.refused_at = Some(now);
+            self.failure = failure.cloned();
+        }
         self.refused = self.refused.saturating_add(1);
         first
     }
 
     /// Takes the count once the reporting window ends, or when the slot stops.
-    fn take_refused(&mut self, end: Option<(Instant, Duration)>) -> Option<u64> {
+    fn take_refused(&mut self, end: Option<(Instant, Duration)>) -> Option<Self> {
         let began = self.refused_at?;
         if end.is_some_and(|(now, window)| now.saturating_duration_since(began) < window) {
             return None;
         }
-        self.refused_at = None;
-        Some(std::mem::take(&mut self.refused))
+        Some(std::mem::take(self))
+    }
+
+    fn record(&self, workspace: &Path, engine: &str, program: &str, attempts: u64) {
+        let failure = self.failure.as_ref();
+        rift_tracing::warn!(
+            component = "engine",
+            workspace = %workspace.display(),
+            engine,
+            program,
+            attempts,
+            requests = self.refused,
+            error = failure.map_or_else(String::new, ToString::to_string),
+            cause = failure.map_or_else(String::new, start_cause),
+            "language engine restart budget is spent for this window"
+        );
+    }
+}
+
+impl RestartBudget {
+    fn counts(&self) -> std::sync::MutexGuard<'_, Refusals> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cancel_report(&mut self) {
+        if let Some(task) = self.report.take() {
+            task.abort();
+        }
     }
 
     /// Claims one start against `policy`, `false` when the budget is spent.
@@ -1021,9 +1076,8 @@ impl EngineSlot {
     /// down as a running session is.
     async fn end_session(self: Arc<Self>) {
         let mut held = self.hold().await;
-        if let Some(requests) = held.restarts.take_refused(None) {
-            self.record_restart_refusals(requests);
-        }
+        held.restarts.cancel_report();
+        self.report_refusals(held.restarts.counts().take_refused(None));
         // Both shutdowns are boxed: `EngineSession::shutdown` owns the session and its
         // bounded `shutdown` exchange (9,920 bytes on aarch64), and a request that
         // replaces a pool awaits this stop through `EnginePool::shutdown_replaced_by`.
@@ -1685,28 +1739,13 @@ impl EngineSlot {
             }
             let now = Instant::now();
             let window = self.configuration.restart.window();
-            if let Some(requests) = state.restarts.take_refused(Some((now, window))) {
-                self.record_restart_refusals(requests);
-            }
+            self.report_refusals(state.restarts.counts().take_refused(Some((now, window))));
             let discarded = std::mem::take(&mut state.discarded);
             if !discarded && !state.restarts.claim(&self.configuration.restart, now) {
                 self.report_state(LspState::Failed);
-                let engine = self.name();
                 let reported = self.last_start_failure().or(reported);
-                let surfaced = reported
-                    .as_ref()
-                    .map_or_else(String::new, ToString::to_string);
-                let cause = reported.as_ref().map_or_else(String::new, start_cause);
-                if state.restarts.refuse(now) {
-                    rift_tracing::warn!(
-                        component = "engine",
-                        engine,
-                        program = self.start_program(reported.as_ref()),
-                        attempts = self.configuration.restart.attempts,
-                        error = surfaced,
-                        cause,
-                        "language engine restart budget is spent for this window"
-                    );
+                if state.restarts.counts().refuse(now, reported.as_ref()) {
+                    self.schedule_report(&mut state.restarts, now, window, reported.as_ref());
                 }
                 if let Some(reported) = reported {
                     return reported.fail();
@@ -1718,15 +1757,43 @@ impl EngineSlot {
         }
     }
 
-    /// Records the requests refused in one reporting window, or before shutdown.
-    fn record_restart_refusals(&self, requests: u64) {
-        rift_tracing::info!(
-            component = "engine",
-            engine = self.name(),
-            program = self.start_program(self.last_start_failure().as_ref()),
-            requests,
-            "language engine requests refused by the restart budget"
-        );
+    /// The first refusal starts one timer. An earlier timer that wakes late
+    /// can only close the window that ended at its own deadline.
+    fn schedule_report(
+        &self,
+        budget: &mut RestartBudget,
+        now: Instant,
+        window: Duration,
+        failure: Option<&RiftError>,
+    ) {
+        budget.cancel_report();
+        let counts = Arc::clone(&budget.refusals);
+        let engine = self.name().to_owned();
+        let program = self.start_program(failure);
+        let attempts = self.configuration.restart.attempts;
+        let workspace = self.workspace_root.clone();
+        let end = now + window;
+        budget.report = Some(tokio::spawn(async move {
+            tokio::time::sleep_until(end).await;
+            let mut held = counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(refusals) = held.take_refused(Some((end, window))) {
+                refusals.record(&workspace, &engine, &program, attempts);
+            }
+        }));
+    }
+
+    /// A start at the boundary or a slot ending can reach the count before the timer.
+    fn report_refusals(&self, pending: Option<Refusals>) {
+        if let Some(refusals) = pending {
+            refusals.record(
+                &self.workspace_root,
+                self.name(),
+                &self.start_program(refusals.failure.as_ref()),
+                self.configuration.restart.attempts,
+            );
+        }
     }
 
     /// A failed handshake prevents the whole session from starting. Preserve the cause
@@ -2127,8 +2194,8 @@ mod tests {
             )
             .await
             .expect_err("a program that cannot start answers nothing");
-        drop(recorder);
         pool.shutdown().await;
+        drop(recorder);
         (failure, drain.queued_records())
     }
 
@@ -2416,8 +2483,136 @@ mod tests {
         );
     }
 
-    /// Every file can ask the same failed engine; the warning is per window and the summary
-    /// counts all requests refused before the slot stops.
+    async fn refuse_three_restarts(slot: &EngineSlot) -> tokio::sync::MutexGuard<'_, SlotState> {
+        let mut state = slot.state.lock().await;
+        state.restarts.started = true;
+        for _ in 0..3 {
+            assert!(
+                slot.start_within_budget(&mut state, None, read_deadline())
+                    .await
+                    .is_err()
+            );
+        }
+        state
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_pool_shutdown_reports_the_next_engines_refusals_once() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let first = LspProcessKey::named("a");
+        let next = LspProcessKey::named("b");
+        let mut configuration = table(MISSING_PROGRAM);
+        configuration.restart.attempts = 0;
+        let window = configuration.restart.window();
+        let pool = EnginePool::new(
+            directory.path(),
+            BTreeMap::from([
+                (first.clone(), configuration.clone()),
+                (next.clone(), configuration),
+            ]),
+            BTreeMap::new(),
+        );
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .install()
+            .expect("capture engine records");
+        let slot = pool.engine_by_key(&next).expect("second engine");
+        drop(refuse_three_restarts(slot).await);
+
+        let replacement = pool.reconfigure(directory.path(), BTreeMap::new(), BTreeMap::new());
+        let held = pool
+            .engine_by_key(&first)
+            .expect("first engine")
+            .state
+            .lock()
+            .await;
+        // Poll shutdown once while the first engine is busy, then cancel it.
+        tokio::select! {
+            biased;
+            () = pool.shutdown_replaced_by(&replacement) => panic!("the first engine is busy"),
+            () = std::future::ready(()) => {}
+        }
+        drop(held);
+        let mut reports = || {
+            drain
+                .queued_records()
+                .into_iter()
+                .filter(|record| record.message().contains("restart budget"))
+                .collect::<Vec<_>>()
+        };
+        assert!(reports().is_empty());
+        drop(pool);
+        let sent = reports();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].level(), "warn");
+        assert_eq!(fields(&sent[0])["engine"], "b");
+        assert_eq!(fields(&sent[0])["requests"], "3");
+        tokio::time::advance(window).await;
+        tokio::task::yield_now().await;
+        assert!(reports().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_engine_reports_refusals_at_the_end_of_the_window() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let key = LspProcessKey::named("rust");
+        let mut configuration = table(MISSING_PROGRAM);
+        configuration.restart.attempts = 0;
+        let window = configuration.restart.window();
+        let pool = EnginePool::new(
+            directory.path(),
+            BTreeMap::from([(key.clone(), configuration)]),
+            BTreeMap::from([("rust".to_owned(), key.clone())]),
+        );
+        let slot = pool.engine_by_key(&key).expect("engine");
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .install()
+            .expect("capture engine records");
+        let mut state = refuse_three_restarts(slot).await;
+        let message = "restart budget";
+        tokio::task::yield_now().await;
+        let before = drain.queued_records();
+        assert!(before.iter().all(|r| !r.message().contains(message)));
+        // A request can still own the slot. Reporting must need no exchange or shutdown.
+        tokio::time::advance(window + Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        let ended = drain.queued_records();
+        let report = naming(&ended, message);
+        assert_eq!(report.level(), "warn");
+        assert_eq!(
+            report.message(),
+            "language engine restart budget is spent for this window"
+        );
+        assert_eq!(fields(report)["requests"], "3");
+        assert_eq!(fields(report)["program"], MISSING_PROGRAM);
+        assert_eq!(fields(report)["engine"], "rust");
+        assert_eq!(
+            ended
+                .iter()
+                .filter(|r| r.message().contains(message))
+                .count(),
+            1
+        );
+        assert!(
+            slot.start_within_budget(&mut state, None, read_deadline())
+                .await
+                .is_err()
+        );
+        drop(state);
+        pool.shutdown().await;
+        tokio::time::advance(window + Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        let stopped = drain.queued_records();
+        assert_eq!(fields(naming(&stopped, message))["requests"], "1");
+        assert_eq!(
+            stopped
+                .iter()
+                .filter(|r| r.message().contains(message))
+                .count(),
+            1
+        );
+    }
+
+    /// A warning filtered by level still names the cause and the count for the whole window.
     #[tokio::test]
     async fn repeated_failed_engine_requests_share_one_warning_and_a_count() {
         let directory = tempfile::tempdir().expect("workspace");
@@ -2446,12 +2641,25 @@ mod tests {
         }
         pool.shutdown().await;
         let records = drain.queued_records();
-        let warnings = records.iter().filter(|record| {
-            record.message() == "language engine restart budget is spent for this window"
-        });
-        assert_eq!(warnings.count(), 1);
-        let summary = naming(&records, "requests refused by the restart budget");
-        assert_eq!(fields(summary)["requests"], "8");
+        let budget = records
+            .iter()
+            .filter(|record| record.message().contains("restart budget"))
+            .collect::<Vec<_>>();
+        let [warning] = budget.as_slice() else {
+            panic!("expected one restart budget record: {budget:?}");
+        };
+        assert_eq!(warning.level(), "warn");
+        assert_eq!(
+            warning.message(),
+            "language engine restart budget is spent for this window"
+        );
+        let counts = fields(warning);
+        assert_eq!(counts["requests"], "8");
+        assert_eq!(counts["attempts"], "0");
+        assert_eq!(counts["engine"], "rust");
+        assert_eq!(counts["program"], MISSING_PROGRAM);
+        assert_eq!(counts["workspace"], directory.path().display().to_string());
+        assert!(warning.fields().contains(&missing_program_cause()));
     }
 
     /// A program no restart can fix returns at once, and records before it does. That arm
@@ -3203,22 +3411,27 @@ done
 
     #[test]
     fn restart_refusals_are_counted_once_per_window_and_flushed_at_stop() {
-        let mut budget = RestartBudget::default();
+        let mut budget = Refusals::default();
         let start = Instant::now();
         let window = Duration::from_secs(60);
-        assert!(budget.refuse(start));
+        assert!(budget.refuse(start, None));
         for _request in 0..100 {
-            assert!(!budget.refuse(start));
+            assert!(!budget.refuse(start, None));
         }
-        assert_eq!(budget.take_refused(Some((start, window))), None);
+        assert!(budget.take_refused(Some((start, window))).is_none());
         assert_eq!(
-            budget.take_refused(Some((start + window, window))),
+            budget
+                .take_refused(Some((start + window, window)))
+                .map(|report| report.refused),
             Some(101)
         );
-        assert!(budget.refuse(start + window));
-        assert!(!budget.refuse(start + window));
-        assert_eq!(budget.take_refused(None), Some(2));
-        assert_eq!(budget.take_refused(None), None);
+        assert!(budget.refuse(start + window, None));
+        assert!(!budget.refuse(start + window, None));
+        assert_eq!(
+            budget.take_refused(None).map(|report| report.refused),
+            Some(2)
+        );
+        assert!(budget.take_refused(None).is_none());
     }
 
     #[test]

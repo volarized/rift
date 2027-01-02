@@ -359,11 +359,12 @@ impl<'facts> Compared<'facts> {
         }
     }
 
-    /// Loops and the scopes of expressions, which decide in what order the code inside runs.
+    /// Loops, assignment targets and expressions that determine evaluation order.
     fn scopes(&mut self) {
         let (moves, sides) = (self.moves, self.sides());
         for rows in [
             sides.map(|side| side.facts.loops()),
+            sides.map(|side| side.facts.assignments()),
             sides.map(|side| side.facts.expression_scopes()),
         ] {
             let rows = apart(rows, |range| *range, |old, new| moves.placed(*old, *new));

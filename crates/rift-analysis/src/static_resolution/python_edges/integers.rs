@@ -9,7 +9,7 @@ use super::annotations::{annotation_text, slice_range};
 use super::elements::{Type, call_arguments, call_at, call_of, single_argument};
 use super::lookups::Step;
 use super::star_imports::StarName;
-use super::{Read, Scope, ScopeLookup, Value, later_bindings};
+use super::{BindingOrder, Read, Scope, ScopeLookup, Value, binding_order};
 
 impl<'source> Index<'source> {
     /// Every link is a cached step, including names with several possible assignments.
@@ -91,7 +91,12 @@ impl<'source> Index<'source> {
         {
             return false;
         }
-        let later = later_bindings(file, &bindings, selected.scope, value.start, work);
+        let later = match binding_order(file, &bindings, selected.scope, value.start, work) {
+            BindingOrder::EarlierTarget(binding) => {
+                return self.python_integer_binding(file, binding, work);
+            }
+            BindingOrder::Later(later) => later,
+        };
         let mut found = false;
         for binding in bindings {
             work.charge();

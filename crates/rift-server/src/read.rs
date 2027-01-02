@@ -1501,52 +1501,19 @@ impl ReadService {
         history: HistoryConfiguration,
         (cache, documentation): (WorkspaceContentCache, rift_index::SnapshotDocumentation),
         (cancelled, file_read): (&(dyn Fn() -> bool + Sync), &(dyn Fn() + Sync)),
-        listing: &dyn Fn(usize) -> Result<(), RiftError>,
+        listing: &(dyn Fn(usize) -> Result<(), RiftError> + Sync),
     ) -> Result<Self, RiftError> {
-        rift_index::validate_project_owner(&owner)?;
-        let repository = Repository::open(root)?;
-        let submodule = selection.submodule.as_deref();
-        let (state, revision) = match &selection.revision {
-            None if !selection.cached => {
-                let Some(child) = submodule else {
-                    return errors::server::read_invalid()
-                        .field("source")
-                        .violation("a source state selects a revision, the index or a submodule")
-                        .fail();
-                };
-                let visible = rift_index::RevisionPaths::build(root, visibility)?.below(child)?;
-                let (repository, state) = repository.child_checkout(child)?;
-                return Self::in_source_state(
-                    (&repository, owner),
-                    (&state, None, selection),
-                    (&visible, limits, text_inclusion, languages),
-                    history,
-                    (cache, documentation),
-                    (cancelled, file_read),
-                    listing,
-                );
-            }
-            Some(rev) => {
-                let resolved = resolved_commit(&repository, rev)?;
-                let commit = RevisionId(resolved.commit_id());
-                (rift_history::GitSourceState::Commit(resolved), Some(commit))
-            }
-            None => (rift_history::GitSourceState::Index, None),
-        };
-        let mut visible = rift_index::RevisionPaths::build(root, visibility)?;
-        if let Some(child) = submodule {
-            visible = visible.below(child)?;
-        }
-        let (repository, state) = repository.selected_state(state, submodule)?;
-        Self::in_source_state(
-            (&repository, owner),
-            (&state, revision, selection),
-            (&visible, limits, text_inclusion, languages),
+        rift_index::repository_generation::complete(Self::source_state_in_turns(
+            (root, owner),
+            selection,
+            limits,
+            visibility,
+            (text_inclusion, languages),
             history,
             (cache, documentation),
-            (cancelled, file_read),
-            listing,
-        )
+            (&cancelled, &file_read),
+            (&listing, &|| false),
+        ))
     }
 
     /// The commit `rev` names now in the workspace at `root`: a branch or `HEAD` names
@@ -1559,42 +1526,74 @@ impl ReadService {
         Ok(RevisionId(resolved_commit(&repository, rev)?.commit_id()))
     }
 
-    /// Builds the snapshot of `state` in `repository`, the workspace's or a child's,
-    /// holding the files `visible` keeps.
-    fn in_source_state(
-        (repository, owner): (&Repository, rift_protocol::identity::SymbolNamespace),
-        (state, revision, selection): (
-            &rift_history::GitSourceState,
-            Option<RevisionId>,
-            &SourceStateSelection,
-        ),
-        (visible, limits, text_inclusion, languages): (
-            &rift_index::RevisionPaths,
-            WorkspaceIndexLimits,
-            &TextFileInclusion,
-            &LanguageFileSelections,
-        ),
+    /// Prepare a shared snapshot in file turns while borrowing a worker.
+    ///
+    /// # Errors
+    /// As for [`Self::at_source_state`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One Git snapshot and its preparation"
+    )]
+    pub async fn source_state_in_turns(
+        (root, owner): (&Path, rift_protocol::identity::SymbolNamespace),
+        selection: &SourceStateSelection,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        languages: (&TextFileInclusion, &LanguageFileSelections),
         history: HistoryConfiguration,
-        (cache, documentation): (WorkspaceContentCache, rift_index::SnapshotDocumentation),
-        (cancelled, file_read): (&(dyn Fn() -> bool + Sync), &(dyn Fn() + Sync)),
-        listing: &dyn Fn(usize) -> Result<(), RiftError>,
+        cache: (WorkspaceContentCache, rift_index::SnapshotDocumentation),
+        signals: (&(impl Fn() -> bool + Sync), &(impl Fn() + Sync)),
+        admission: (
+            &(impl Fn(usize) -> Result<(), RiftError> + Sync),
+            &(impl Fn() -> bool + Sync),
+        ),
     ) -> Result<Self, RiftError> {
-        let index = WorkspaceIndex::at_revision_with_owner_and_cache(
-            (repository, owner),
-            state,
+        rift_index::validate_project_owner(&owner)?;
+        let (root, state, revision, visible) = {
+            let repository = Repository::open(root)?;
+            let submodule = selection.submodule.as_deref();
+            let mut visible = rift_index::RevisionPaths::build(root, visibility)?;
+            if let Some(child) = submodule {
+                visible = visible.below(child)?;
+            }
+            let (repository, state, revision) = match &selection.revision {
+                None if !selection.cached => {
+                    let Some(child) = submodule else {
+                        return errors::server::read_invalid()
+                            .field("source")
+                            .violation(
+                                "a source state selects a revision, the index or a submodule",
+                            )
+                            .fail();
+                    };
+                    let (repository, state) = repository.child_checkout(child)?;
+                    (repository, state, None)
+                }
+                revision => {
+                    let (state, revision) = match revision {
+                        Some(rev) => {
+                            let resolved = resolved_commit(&repository, rev)?;
+                            let commit = RevisionId(resolved.commit_id());
+                            (rift_history::GitSourceState::Commit(resolved), Some(commit))
+                        }
+                        None => (rift_history::GitSourceState::Index, None),
+                    };
+                    let (repository, state) = repository.selected_state(state, submodule)?;
+                    (repository, state, revision)
+                }
+            };
+            (repository.root().to_path_buf(), state, revision, visible)
+        };
+        let index = WorkspaceIndex::revision_in_turns(
+            (&root, owner),
+            (state, &visible),
             limits,
-            visible,
-            (text_inclusion, languages),
-            &|_| true,
-            &mut |file, bytes_max| {
-                let bytes = repository.blob_bytes(file, bytes_max)?;
-                file_read();
-                Ok(Some(bytes))
-            },
-            (cache, documentation),
-            (cancelled, cancelled),
-            listing,
-        )?;
+            languages,
+            cache,
+            signals,
+            admission,
+        )
+        .await?;
         let tree_revision = index.tree_revision();
         Ok(Self {
             index: Arc::new(index),

@@ -1231,7 +1231,10 @@ impl<'source> Index<'source> {
             ),
         };
 
-        let later = later_bindings(file, bindings, scope, position, work);
+        let later = match binding_order(file, bindings, scope, position, work) {
+            BindingOrder::EarlierTarget(binding) => return Some(binding),
+            BindingOrder::Later(later) => later,
+        };
         let candidates = bindings.iter().copied().filter(|binding| {
             Scope::of(file, binding) == scope
                 && !later.contains(&binding.name.start)
@@ -1470,18 +1473,25 @@ impl File<'_> {
     }
 }
 
-/// Bindings of one name that cannot have run before a read at `position`.
+enum BindingOrder<'source> {
+    /// A target in this assignment has already replaced all earlier bindings.
+    EarlierTarget(&'source StaticBinding),
+    /// The positions of bindings that cannot have run before the read.
+    Later(BTreeSet<u64>),
+}
+
+/// Which bindings of one name can have run before a read at `position`.
 ///
 /// In the body of the callable whose scope holds the name, and in module code outside callable
 /// bodies and annotations, a binding that starts after the read cannot have run yet unless a
 /// loop holds both, or the read sits in a lambda, comprehension or generator expression.
-fn later_bindings(
+fn binding_order<'source>(
     file: &File<'_>,
-    bindings: &[&StaticBinding],
+    bindings: &[&'source StaticBinding],
     scope: Scope,
     position: u64,
     work: &mut Work,
-) -> BTreeSet<u64> {
+) -> BindingOrder<'source> {
     let mut later = BTreeSet::new();
     let end = position.saturating_add(1);
     let callable = file.enclosing_callable(ByteRange {
@@ -1498,20 +1508,30 @@ fn later_bindings(
         || (scope.module && !in_body && !file.in_python_annotation(position)))
         && file.python_expressions.resolve(position, end).is_none();
     if !ordered {
-        return later;
+        return BindingOrder::Later(later);
     }
+    let mut earlier: Option<&StaticBinding> = None;
     for &binding in bindings {
         work.charge();
+        if Scope::of(file, binding) != scope || binding.available_from <= position {
+            continue;
+        }
+        if file.python_earlier_target(binding, position) {
+            if earlier.is_none_or(|last| last.name.start < binding.name.start) {
+                earlier = Some(binding);
+            }
+            continue;
+        }
         let repeated = file
             .facts
             .loops()
             .iter()
             .any(|range| range.contains(position) && range.contains(binding.name.start));
-        if Scope::of(file, binding) == scope && binding.available_from > position && !repeated {
+        if !repeated {
             later.insert(binding.name.start);
         }
     }
-    later
+    earlier.map_or(BindingOrder::Later(later), BindingOrder::EarlierTarget)
 }
 
 impl File<'_> {
@@ -1633,9 +1653,23 @@ impl File<'_> {
         checks.into_iter().flatten().copied()
     }
 
+    /// Targets are written left to right, before the usual end of the statement. A
+    /// binding inside a target expression (such as a walrus) ends inside it instead.
+    fn python_earlier_target(&self, binding: &StaticBinding, position: u64) -> bool {
+        binding.name.end <= position
+            && position < binding.available_from
+            && self
+                .python_targets
+                .resolve(binding.name.start, position.saturating_add(1))
+                .is_some_and(|targets| targets.end < binding.available_from)
+    }
+
     /// Whether the read at `position` stands in the value `binding` takes, or in the iterable
     /// of its loop. Python evaluates both before it binds the name.
     fn python_read_first(&self, binding: &StaticBinding, position: u64) -> bool {
+        if self.python_earlier_target(binding, position) {
+            return false;
+        }
         binding.available_from > position
             || self.target_at(binding.name).is_some_and(|target| {
                 // Only an assignment starts with the name it binds and holds a value.

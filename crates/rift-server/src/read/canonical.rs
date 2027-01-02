@@ -610,16 +610,24 @@ impl LocalSymbolViewInput {
             window.descending,
             |id, stated| matches_symbol(selection, SymbolNode::Established(id), stated),
             check,
-            |id, sole| {
-                if sole {
-                    if window.project(id.as_str(), false, false) {
-                        dataset.insert(GraphFact::SymbolName {
-                            symbol: id,
-                            name: &name,
-                        })?;
-                    }
-                    return Ok(());
+            |count, at, candidate| {
+                let page = window.project_blanks(count, |range| {
+                    // The run counter charges the blank_node envelope. Each IRI
+                    // uses seven fewer bytes in the retained JSON answer.
+                    let (first, through) = at(range.start);
+                    let bytes = at(range.end - 1).1 - through + first.as_str().len();
+                    bytes - range.len() * ("blank_node".len() - "iri".len())
+                });
+                for i in page {
+                    check()?;
+                    dataset.insert(GraphFact::SymbolName {
+                        symbol: &at(i).0,
+                        name: &name,
+                    })?;
                 }
+                let Some(id) = candidate else {
+                    return Ok(());
+                };
                 let catalog = symbol_contributions(reads, id)?;
                 let Some(first) = catalog.contributions().next() else {
                     return Ok(());
@@ -817,9 +825,6 @@ impl LocalSymbolViewInput {
         use rift_protocol::identity::{SourceNamespace, SourceTarget};
         use rift_search::sparql::SymbolSelection;
         let index = &self.material.index;
-        if let SymbolSelection::Identified(selected) = selection {
-            return Ok(vec![SymbolAddress::parse(selected)?]);
-        }
         if let Some(unit) = unit {
             let (SourceNamespace::Local, SourceTarget::Path(path)) =
                 (unit.namespace(), unit.target())
@@ -829,21 +834,40 @@ impl LocalSymbolViewInput {
             let path = rift_core::ProjectPath::new(path)?;
             let mut selected = BTreeSet::new();
             let source = rift_core::SourceUnitId::for_project(&path)?;
-            selected.extend(reads.index().file_module_at(&path));
+            // An implicit module has no syntax subtree. Include it only when
+            // this file also contributes a declaration under that address.
+            let module = reads.index().file_module_at(&path);
             for layer in reads
                 .index()
                 .graph_layers()
-                .filter(|layer| layer.answers(&source))
+                .filter(|layer| layer.holds(&path))
             {
                 for &position in layer.graph().file_record_positions(&source).iter() {
-                    if let Some((_, Some(id))) = layer.graph().record_state(position)
-                        && index.established_identity(id).is_some()
+                    let Some((_, Some(id))) = layer.graph().record_state(position) else {
+                        continue;
+                    };
+                    if let SymbolSelection::Identified(address) = selection {
+                        if id.as_str() == address {
+                            return Ok(vec![id.clone()]);
+                        }
+                    } else if module.as_ref() == Some(id)
+                        || index.established_identity(id).is_some()
                     {
                         selected.insert(id.clone());
                     }
                 }
             }
+            // The file holds only qualified addresses for a field and method
+            // of the same name. A bare address must still be refused.
+            if let SymbolSelection::Identified(address) = selection {
+                reads
+                    .index()
+                    .check_symbol_namespace(&SymbolAddress::parse(address)?)?;
+            }
             return Ok(selected.into_iter().collect());
+        }
+        if let SymbolSelection::Identified(selected) = selection {
+            return Ok(vec![SymbolAddress::parse(selected)?]);
         }
         let mut selected = Vec::new();
         for (id, symbol) in selected_objects(index, selection) {

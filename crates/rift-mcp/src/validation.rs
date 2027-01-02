@@ -20266,6 +20266,13 @@ pub(crate) mod tests {
         check_queued_edit(Some(1)).await
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_is_searchable_between_files_of_the_first_commit() -> TestResult {
+        // Queue the edit after a batch of the first commit. A writer that
+        // yields only between commits has already stored that entire commit.
+        tokio::time::timeout(Duration::from_secs(120), queued_edit(Some(0), 64)).await?
+    }
+
     fn hold_one_batch(
         lane: &LexicalLane,
         turn: usize,
@@ -20284,17 +20291,24 @@ pub(crate) mod tests {
     }
 
     async fn check_queued_edit(commits: Option<usize>) -> TestResult {
-        tokio::time::timeout(Duration::from_secs(120), queued_edit(commits)).await?
+        tokio::time::timeout(Duration::from_secs(120), queued_edit(commits, 0)).await?
     }
 
-    async fn queued_edit(commits: Option<usize>) -> TestResult {
+    async fn queued_edit(commits: Option<usize>, historical_files: usize) -> TestResult {
         let import = commits.is_some();
         let directory = pinned_workspace()?;
         let root = directory.path();
         rift_history::fixture::init(root);
         fs::write(root.join("d.rs"), "pub fn later() {}\n")?;
         if import {
+            let path = |number| root.join(format!("old{number}.rs"));
+            for number in 0..historical_files {
+                fs::write(path(number), "pub fn previous() {}")?;
+            }
             rift_history::fixture::commit_all(root, "first");
+            for number in 0..historical_files {
+                fs::remove_file(path(number))?;
+            }
         }
         write_three_files(root)?;
         if import {
@@ -20305,7 +20319,7 @@ pub(crate) mod tests {
         let lane = context.lexical.clone().ok_or("missing writer")?;
         // Pause outside the worker, just before the save poll, then again
         // before any further import or search batch can run.
-        let turn = 1 + commits.unwrap_or_default();
+        let turn = 1 + commits.unwrap_or_default() + usize::from(historical_files > 0);
         let (started, resume) = hold_one_batch(&lane, turn);
         let (waiting, release) = hold_one_batch(&lane, turn + 1);
         let reader = HeldContextReader::install(&mut context);

@@ -956,7 +956,19 @@ impl WorkspaceIndex {
             }
             selected.insert(identity.clone(), choice);
         }
+        // Old names split the base's ordered runs even when a declaration
+        // was removed or its replacement has a different name.
+        let previous_names = below
+            .records
+            .as_ref()
+            .map_or_else(RecordNames::default, |records| {
+                let positions = selected
+                    .keys()
+                    .flat_map(|id| base.index.candidate_reads.positions(graph, id));
+                RecordNames::of(graph, &records.rows, positions)
+            });
         declarations.under = Some(DeclarationsUnder {
+            previous_names,
             base: Arc::clone(below),
             shadowed: Arc::clone(shadowed),
             selected,
@@ -2057,6 +2069,8 @@ pub(super) struct DeclarationsUnder {
     /// The object of every symbol the base's directory alone cannot answer for: one the
     /// overlay holds a record of, and one with a declaration in a shadowed path.
     selected: BTreeMap<SymbolAddress, Selected>,
+    /// Names on the base records affected by this layer.
+    previous_names: RecordNames,
     /// Failed assemblies have no declaration name to look up.
     failures: Vec<SymbolAddress>,
 }
@@ -2120,10 +2134,15 @@ struct RecordNames {
 }
 
 impl RecordNames {
-    fn of(graph: &rift_provider::NormalizedGraph, rows: &[RecordObject]) -> Self {
+    fn of(
+        graph: &rift_provider::NormalizedGraph,
+        rows: &[RecordObject],
+        positions: impl Iterator<Item = usize>,
+    ) -> Self {
         let mut names = Self::default();
-        let mut first = Vec::with_capacity(graph.record_count());
-        for (pos, row) in rows.iter().enumerate() {
+        let mut first = Vec::with_capacity(positions.size_hint().0);
+        for pos in positions {
+            let row = &rows[pos];
             let Some((_, id)) = graph.record_state(pos) else {
                 continue;
             };
@@ -2166,6 +2185,8 @@ impl RecordNames {
         mut add: impl FnMut(&usize),
     ) {
         let first = |pos: usize| {
+            #[cfg(any(test, feature = "fixtures"))]
+            super::symbol_view::count_name_entry();
             graph
                 .record_member_facts(pos)
                 .find_map(|(_, facts)| facts.map(rift_core::PortableSymbolFacts::name))
@@ -2208,7 +2229,7 @@ impl RecordObjects {
         for position in groups.filter_map(|(_, position)| position) {
             rows[position].unique = true;
         }
-        let names = RecordNames::of(graph, &rows);
+        let names = RecordNames::of(graph, &rows, 0..rows.len());
         Self {
             semantics: Arc::clone(semantics),
             sources: OnceLock::new(),
@@ -2562,6 +2583,26 @@ impl SymbolDeclarations {
                 })
             }
         }
+    }
+
+    /// Addresses that this overlay can add to or remove from a name page.
+    pub(super) fn changed_named<'a>(&'a self, name: &str, out: &mut BTreeSet<&'a SymbolAddress>) {
+        let Some(under) = &self.under else { return };
+        let mut include = |records: &'a RecordObjects, names: &RecordNames| {
+            let graph = records.semantics.graph();
+            names.visit(graph, &[name], |&pos| {
+                if let Some((_, Some(id))) = graph.record_state(pos) {
+                    out.insert(id);
+                }
+            });
+        };
+        if let Some(records) = &self.records {
+            include(records, &records.names);
+        }
+        if let Some(records) = &under.base.records {
+            include(records, &under.previous_names);
+        }
+        out.extend(&under.failures);
     }
 
     pub(super) fn named<'a>(

@@ -31,7 +31,7 @@ pub(crate) use write::CommitWindow;
 
 /// Drive the same write on a caller that owns its thread. These futures
 /// only suspend at explicit turn boundaries, never on an external event.
-pub(crate) fn complete<T>(write: impl Future<Output = T>) -> T {
+pub fn complete<T>(write: impl Future<Output = T>) -> T {
     let mut write = std::pin::pin!(write);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     loop {

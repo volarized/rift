@@ -69,6 +69,7 @@ pub(super) struct CommitSnapshot {
     pub(super) reads: OnceLock<Result<Arc<ReadService>, RiftError>>,
     pub(super) changed: tokio::sync::Notify,
     pub(super) files: Arc<AtomicUsize>,
+    pub(super) readers: Arc<AtomicUsize>,
     pub(super) build: Mutex<Option<CommitBuild>>,
     pub(super) started: std::sync::atomic::AtomicBool,
 }
@@ -141,6 +142,15 @@ impl CommitSnapshot {
     }
 
     pub(super) async fn wait(&self, end: Instant) -> Result<Arc<ReadService>, ToolFailure> {
+        struct Reader<'a>(&'a AtomicUsize);
+        impl Drop for Reader<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+
+        self.readers.fetch_add(1, Ordering::AcqRel);
+        let _reader = Reader(&self.readers);
         let ready = async {
             loop {
                 let changed = self.changed.notified();
@@ -156,7 +166,12 @@ impl CommitSnapshot {
                 }
                 #[cfg(test)]
                 let _ = tests::WAITING.try_with(|waiting| waiting.notify_one());
-                changed.await;
+                tokio::select! {
+                    () = &mut changed => {},
+                    () = crate::blocking::request_ended() => {
+                        return errors::server::read_cancelled().error().mcp().tool_failure(wire::ErrorPhase::Read).fail();
+                    }
+                }
             }
         };
         Box::pin(tokio::time::timeout_at(end, ready))
@@ -287,7 +302,7 @@ impl CommitSnapshots {
                     resolved,
                     wanted.selection.clone(),
                     wanted.documentation,
-                    Arc::clone(&wanted.files),
+                    (Arc::clone(&wanted.files), Arc::clone(&wanted.readers)),
                     wanted.policy,
                     wanted.source_key.clone(),
                 )
@@ -478,6 +493,7 @@ mod tests {
             reads: OnceLock::new(),
             changed: tokio::sync::Notify::new(),
             files: Arc::default(),
+            readers: Arc::default(),
             build: Mutex::new(None),
             started: std::sync::atomic::AtomicBool::new(false),
         }
@@ -783,7 +799,7 @@ mod tests {
                     &resolved,
                     snapshot.selection.clone(),
                     snapshot.documentation,
-                    Arc::clone(&snapshot.files),
+                    (Arc::clone(&snapshot.files), Arc::clone(&snapshot.readers)),
                     snapshot.policy,
                     snapshot.source_key.clone(),
                 )?;
@@ -951,7 +967,7 @@ mod tests {
                 &resolved,
                 selection,
                 rift_index::SnapshotDocumentation::Collected,
-                Arc::default(),
+                (Arc::default(), Arc::default()),
                 server.validation.commit_policy.load(Ordering::SeqCst),
                 staged,
             )?;
@@ -1051,7 +1067,7 @@ mod tests {
                 &resolved,
                 wanted.selection.clone(),
                 wanted.documentation,
-                Arc::clone(&wanted.files),
+                (Arc::clone(&wanted.files), Arc::clone(&wanted.readers)),
                 wanted.policy,
                 wanted.source_key.clone(),
             )?;
@@ -1150,6 +1166,98 @@ mod tests {
         if let Some(task) = another {
             task.await?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_revision_returns_the_worker_between_files() -> TestResult {
+        borrowed_revision(true).await
+    }
+
+    #[tokio::test]
+    async fn a_revision_without_a_reader_stops_borrowing() -> TestResult {
+        borrowed_revision(false).await
+    }
+
+    async fn borrowed_revision(wait_for_file: bool) -> TestResult {
+        use futures_util::FutureExt as _;
+        use rift_protocol::configuration::{ByteSize, ServerConfiguration};
+
+        let (directory, mut server, resolved) = fixture("").await?;
+        let root = directory.path();
+        for n in 0..3 {
+            std::fs::write(root.join(format!("more{n}.ts")), "export const beacon = 1;")?;
+        }
+        rift_history::fixture::commit_all(root, "more files");
+        let commit = rift_history::Repository::open(root)?
+            .resolve("HEAD")?
+            .commit_id();
+        let mut settings = ServerConfiguration::default();
+        settings.limits.cpu = 1;
+        settings.limits.memory =
+            ByteSize::from_bytes(rift_search::sparql::COMPUTED_BYTES_MAX as u64);
+        server.lanes = crate::blocking::WorkerLanes::for_configuration(&settings, None)?;
+        let snapshot = wanted(&commit);
+        let mut job = server.build_source_state(
+            &resolved,
+            snapshot.selection.clone(),
+            rift_index::SnapshotDocumentation::Collected,
+            (Arc::clone(&snapshot.files), Arc::clone(&snapshot.readers)),
+            server.validation.commit_policy.load(Ordering::SeqCst),
+            SourceStateKey::Commit,
+        )?;
+        let files = Arc::clone(&snapshot.files);
+        let collection = server.lanes.collection.clone();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (offer, turns) = std::sync::mpsc::channel();
+        let (first, borrowed) = tokio::sync::oneshot::channel();
+        let build = tokio::spawn(async move {
+            collection
+                .run("file turns", move || {
+                    let _ = entered.send(());
+                    turns.recv().expect("offer first turn");
+                    rift_index::read_turn();
+                    let _ = first.send(files.load(Ordering::Acquire));
+                    turns.recv().expect("offer second turn");
+                    rift_index::read_turn();
+                    Ok(files.load(Ordering::Acquire))
+                })
+                .await
+        });
+        started.await?;
+        let mut reader = Some(Box::pin(
+            snapshot.wait(Instant::now() + Duration::from_secs(60)),
+        ));
+        assert!(
+            reader
+                .as_mut()
+                .expect("reader")
+                .as_mut()
+                .now_or_never()
+                .is_none()
+        );
+        assert!(job.as_mut().now_or_never().is_none());
+        if !wait_for_file {
+            drop(reader.take());
+        }
+        offer.send(())?;
+        let expected = usize::from(wait_for_file);
+        assert_eq!(borrowed.await?, expected, "files read on the first loan");
+        assert!(job.as_mut().now_or_never().is_none());
+        drop(reader);
+        let count = Arc::clone(&snapshot.files);
+        let mut current = Box::pin(
+            server
+                .lanes
+                .read
+                .run_while_awaited("current symbol", move |_| Ok(count.load(Ordering::Acquire))),
+        );
+        assert!(current.as_mut().now_or_never().is_none());
+        offer.send(())?;
+        assert_eq!(build.await??, expected);
+        assert_eq!(current.await?, expected);
+        job.await?;
+        assert!(snapshot.files.load(Ordering::Acquire) >= 3);
         Ok(())
     }
 }

@@ -25,6 +25,10 @@ use rift_error::{RiftError, errors};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StartupFailure {
+    /// The election file was locked when the child tried to claim it.
+    ServerAlreadyServing,
+    /// The server cannot write its state on this file system.
+    ReadOnlyFileSystem,
     /// The configured port is occupied.
     PortInUse {
         /// The occupied loopback port.
@@ -51,7 +55,9 @@ impl StartupFailure {
                 .parse()
                 .ok()
         };
-        if error.slug() == errors::mcp::http_port_in_use::SLUG {
+        if error.slug() == errors::cli::server_already_serving::SLUG {
+            Some(Self::ServerAlreadyServing)
+        } else if error.slug() == errors::mcp::http_port_in_use::SLUG {
             Some(Self::PortInUse {
                 port: port("port")?,
             })
@@ -60,6 +66,14 @@ impl StartupFailure {
                 port_min: port("port_min")?,
                 port_max: port("port_max")?,
             })
+        } else if matches!(
+            error.slug(),
+            errors::mcp::election_storage_failed::SLUG | errors::index::database_failed::SLUG
+        ) && std::error::Error::source(error)
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .is_some_and(|source| source.kind() == io::ErrorKind::ReadOnlyFilesystem)
+        {
+            Some(Self::ReadOnlyFileSystem)
         } else {
             None
         }
@@ -67,6 +81,15 @@ impl StartupFailure {
 
     pub(crate) fn error(self) -> RiftError {
         match self {
+            Self::ServerAlreadyServing => errors::cli::server_already_serving().error(),
+            Self::ReadOnlyFileSystem => errors::mcp::election_storage_failed()
+                .operation("write server state")
+                .path(Path::new(rift_core::constants::RIFT_STATE_DIRECTORY))
+                .source(io::Error::new(
+                    io::ErrorKind::ReadOnlyFilesystem,
+                    "Read-only file system",
+                ))
+                .error(),
             Self::PortInUse { port } => errors::mcp::http_port_in_use().port(port).error(),
             Self::PortsExhausted { port_min, port_max } => errors::mcp::http_ports_exhausted()
                 .port_min(port_min)
@@ -151,7 +174,7 @@ fn detached_command_with_owner(
 ///
 /// The child runs this same binary with `root` as its working directory and
 /// inherits this process's environment - it serves the workspace the caller
-/// addressed - with stdin and stdout null, stderr on the file this start
+/// addressed - with stdin null, stderr on the file this start
 /// creates, and its own process group, so it survives the caller's exit
 /// and its terminal. The returned handle is this process's view of its own
 /// child: the caller polls the published lock document for the server, and
@@ -171,8 +194,8 @@ fn detached_command_with_owner(
 /// Returns the underlying failure when this binary's path cannot be read
 /// or the process cannot be spawned; callers classify it for their own
 /// surface. A stderr file that cannot be created is reported and the
-/// child's stderr is discarded, so a full or read-only `.rift` never stops
-/// a start.
+/// child's stderr is discarded. In that case the child reports a startup
+/// refusal on stdout, which otherwise goes to null.
 pub fn spawn_detached_server(root: &Path, state: &Path) -> Result<SpawnedServer, io::Error> {
     spawn_with_stderr_file(detached_command(root)?, state)
 }
@@ -237,14 +260,22 @@ fn spawn_with_stderr_output(
     path: PathBuf,
 ) -> Result<SpawnedServer, io::Error> {
     let stderr = destination.is_some().then_some(path);
+    if stderr.is_none() {
+        command.arg("--startup-report").stdout(Stdio::piped());
+    }
     command.stderr(destination.map_or_else(Stdio::null, Stdio::from));
-    let child = spawn_detached(&mut command)?;
+    let mut child = spawn_detached(&mut command)?;
+    let reason = startup_report(&mut child);
     record_spawn(
         child.id(),
-        "null",
+        if reason.is_some() { "piped" } else { "null" },
         if stderr.is_some() { "file" } else { "null" },
     );
-    Ok(SpawnedServer { child, stderr })
+    Ok(SpawnedServer {
+        child,
+        stderr,
+        reason,
+    })
 }
 
 /// Records one detached server this process spawned: its process identifier and where
@@ -333,6 +364,8 @@ pub struct SpawnedServer {
     child: Child,
     /// The stderr file this start created for the child, when it could.
     stderr: Option<PathBuf>,
+    /// The same typed refusals as the proxy receives, when there is no log.
+    reason: Option<std::thread::JoinHandle<Option<StartupFailure>>>,
 }
 
 impl SpawnedServer {
@@ -406,13 +439,17 @@ fn capture_command(mut command: Command) -> Result<StartupCapture, io::Error> {
     };
     let mut capture = StartupCapture::spawn(stderr);
     capture.pid = Some(child.id());
-    capture.reason = child.stdout.take().map(|stream| {
+    capture.reason = startup_report(&mut child);
+    Ok(capture)
+}
+
+fn startup_report(child: &mut Child) -> Option<std::thread::JoinHandle<Option<StartupFailure>>> {
+    child.stdout.take().map(|stream| {
         std::thread::spawn(move || {
             let report = drain_until_closed(stream, 256);
             serde_json::from_str(&report.text).ok()
         })
-    });
-    Ok(capture)
+    })
 }
 
 /// A spawned server's captured standard error, read on a background
@@ -504,8 +541,7 @@ fn drain_until_closed(mut stream: impl Read, capture_bytes: usize) -> CapturedSt
 /// How one spawned server's start ended, once it exited.
 #[derive(Debug)]
 pub enum StartExit<Failure> {
-    /// Its claim met a lock on the election file and it exited on its own,
-    /// printing the `server_already_serving` refusal; carries what it printed.
+    /// Its claim met a lock on the election file and it exited on its own.
     LostElection {
         /// The server's stderr, as far as the caller kept it.
         stderr: String,
@@ -515,10 +551,9 @@ pub enum StartExit<Failure> {
 }
 
 impl<Failure> StartExit<Failure> {
-    /// The exit `stderr` names: a lost start election when it carries the
-    /// `server_already_serving` refusal, and `failure` otherwise.
-    fn classified(stderr: String, failure: Failure) -> Self {
-        if lost_start_election(&stderr) {
+    /// The child reports a lost election through the startup pipe or its stderr file.
+    fn classified(stderr: String, reason: Option<StartupFailure>, failure: Failure) -> Self {
+        if reason == Some(StartupFailure::ServerAlreadyServing) || lost_start_election(&stderr) {
             Self::LostElection { stderr }
         } else {
             Self::Failed(failure)
@@ -571,6 +606,7 @@ impl StartedServer for StartupCapture {
         record_exit(self.pid, None);
         Some(StartExit::classified(
             stderr.text.clone(),
+            reason,
             StartupRefusal { stderr, reason },
         ))
     }
@@ -581,8 +617,7 @@ impl StartedServer for StartupCapture {
 pub struct ExitedServer {
     /// Its process identifier.
     pub pid: u32,
-    /// The failure it printed on its stderr before it exited; `None` when its stderr was
-    /// discarded or names none.
+    /// The failure reported through the startup pipe or the stderr file, if available.
     pub reported: Option<String>,
 }
 
@@ -599,9 +634,15 @@ fn reported_failure(stderr: &str) -> Option<String> {
 impl StartedServer for SpawnedServer {
     type Failure = ExitedServer;
 
-    /// The child's exit status is the exit, and the tail of the stderr file
-    /// this start created for it names the cause.
+    /// The child's exit status is the exit. Its stderr file or startup pipe names the cause.
     fn observed_exit(&mut self) -> Option<StartExit<ExitedServer>> {
+        if self
+            .reason
+            .as_ref()
+            .is_some_and(|reason| !reason.is_finished())
+        {
+            return None;
+        }
         let exit_code = match self.child.try_wait() {
             Ok(None) => return None,
             Ok(Some(status)) => status.code(),
@@ -609,11 +650,18 @@ impl StartedServer for SpawnedServer {
         };
         record_exit(Some(self.pid()), exit_code);
         let stderr = self.stderr.as_deref().map(stderr_tail).unwrap_or_default();
+        let reason = self
+            .reason
+            .take()
+            .and_then(|reader| reader.join().ok())
+            .flatten();
         let exited = ExitedServer {
             pid: self.pid(),
-            reported: reported_failure(&stderr),
+            reported: reason
+                .map(|failure| failure.error().to_string())
+                .or_else(|| reported_failure(&stderr)),
         };
-        Some(StartExit::classified(stderr, exited))
+        Some(StartExit::classified(stderr, reason, exited))
     }
 }
 
@@ -856,6 +904,98 @@ mod tests {
     const EXIT_POLL_ATTEMPT_COUNT: u32 = 100;
 
     #[test]
+    fn read_only_startup_reports_only_the_storage_reason() -> TestResult {
+        use super::{StartupFailure, errors, io};
+        use crate::failure::{McpErrorExt, WireFailure};
+        let failure = |kind| {
+            errors::mcp::election_storage_failed()
+                .operation("open election file")
+                .path(std::path::Path::new("hidden-workspace"))
+                .source(io::Error::new(kind, "hidden diagnostic"))
+                .error()
+        };
+        let original = failure(io::ErrorKind::ReadOnlyFilesystem);
+        let reason = StartupFailure::of(&original).ok_or("missing storage reason")?;
+        let report = serde_json::to_string(&reason)?;
+        assert_eq!(report, r#"{"reason":"read_only_file_system"}"#);
+        let received: StartupFailure = serde_json::from_str(&report)?;
+        let error = received.error();
+        assert_eq!(error.slug(), original.slug());
+        let reply = error
+            .mcp()
+            .tool_error(rift_protocol::error::ErrorPhase::Read);
+        assert!(reply.message.contains("Read-only file system"), "{reply:?}");
+        assert!(!serde_json::to_string(&reply)?.contains("hidden"));
+        assert!(StartupFailure::of(&failure(io::ErrorKind::PermissionDenied)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn lost_election_report_retries_without_captured_stderr() -> TestResult {
+        let refusal = super::errors::cli::server_already_serving()
+            .detail("the holder has not published its lock")
+            .error();
+        let reason = super::StartupFailure::of(&refusal).ok_or("missing election reason")?;
+        let report = serde_json::to_string(&reason)?;
+        assert_eq!(report, r#"{"reason":"server_already_serving"}"#);
+        let mut spawns = exited_with(b"");
+        spawns.running().ok_or("missing child")?.reason = Some(std::thread::spawn(move || {
+            serde_json::from_str(&report).ok()
+        }));
+        poll_until_exit_observed(&mut spawns, true);
+        assert!(spawns.can_replace_lost_child());
+        assert!(matches!(
+            spawns.poll::<u32>(None, false),
+            SpawnPollOutcome::ElectionUnheld
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lost_election_report_retries_when_the_log_is_a_directory() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        std::fs::create_dir_all(stderr_file_path(directory.path())?)?;
+        let child = run_detached_script(
+            directory.path(),
+            r#"[ "$0" = --startup-report ] && echo '{"reason":"server_already_serving"}'; exit 1"#,
+        )?;
+        let mut spawns = StartSpawns::behind_holder();
+        spawns.spawn(|| Ok(child))?;
+        for _ in 0..2 {
+            assert!(matches!(
+                spawns.poll::<u32>(None, true),
+                SpawnPollOutcome::Waiting
+            ));
+        }
+        assert!(matches!(
+            spawns.poll::<u32>(None, false),
+            SpawnPollOutcome::ElectionUnheld
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_startup_reaches_the_cli_without_a_log_file() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join(".rift"), b"no log here")?;
+        let mut server = run_detached_script(
+            directory.path(),
+            r#"[ "$0" = --startup-report ] && echo '{"reason":"read_only_file_system"}'; exit 1"#,
+        )?;
+        let Some(StartExit::Failed(exit)) = server.observed_exit() else {
+            return Err("expected a startup refusal".into());
+        };
+        assert!(
+            exit.reported
+                .ok_or("missing reason")?
+                .contains("Read-only file system")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn detached_owner_scope_uses_the_shared_spelling_without_allocating_state() -> TestResult {
         use rift_protocol::identity::SymbolNamespace;
 
@@ -985,7 +1125,12 @@ mod tests {
         let mut spawned = spawn_detached_script(root, script)?;
         assert!(spawned.pid() > 0);
         for _ in 0..EXIT_POLL_ATTEMPT_COUNT {
-            if !spawned.is_running() {
+            if !spawned.is_running()
+                && spawned
+                    .reason
+                    .as_ref()
+                    .is_none_or(std::thread::JoinHandle::is_finished)
+            {
                 return Ok(spawned);
             }
             std::thread::sleep(PRESENCE_POLL_INTERVAL);

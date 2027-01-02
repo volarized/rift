@@ -708,6 +708,7 @@ impl RiftMcp {
             reads: std::sync::OnceLock::new(),
             changed: tokio::sync::Notify::new(),
             files: Arc::default(),
+            readers: Arc::default(),
             build: std::sync::Mutex::new(None),
             started: std::sync::atomic::AtomicBool::new(false),
         };

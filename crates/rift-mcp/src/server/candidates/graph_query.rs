@@ -837,7 +837,9 @@ impl RiftMcp {
         }
         let answer =
             Box::pin(self.evaluate_queries(&resolved, queries, limits, deadline, &params, key))
-                .await;
+                .await
+                .transpose()
+                .ok_or_else(captured_edges_busy)?;
         let answered = answer
             .as_ref()
             .is_ok_and(|output| !matches!(output.result, QueryReadResult::Unavailable(_)));
@@ -874,6 +876,8 @@ impl RiftMcp {
     }
 
     /// Reads what `queries` select from `resolved`, and evaluates them over it.
+    /// No worker for the captured edges returns `None`. Checking the tree again
+    /// on the same workers would spend the rest of the request in their queue.
     async fn evaluate_queries(
         &self,
         resolved: &super::super::ResolvedWorkspace,
@@ -882,7 +886,7 @@ impl RiftMcp {
         deadline: RequestDeadline,
         params: &QueryParams,
         key: QueryKey,
-    ) -> Result<QueryOutput, ToolFailure> {
+    ) -> Result<Option<QueryOutput>, ToolFailure> {
         edges::retained::QuerySources::begin();
         let snapshots = Arc::new(rift_history_store::StoreSnapshots::default());
         let prepared = super::super::GRAPH_HISTORY.scope(
@@ -893,8 +897,12 @@ impl RiftMcp {
         let prepared: futures_util::future::BoxFuture<'_, _> = Box::pin(prepared);
         let graphs = match prepared.await? {
             Ok(graphs) => graphs,
-            Err(reason) => return Ok(QueryReadResult::Unavailable(reason).into()),
+            Err(GraphUnavailable::WorkersBusy) => return Ok(None),
+            Err(GraphUnavailable::Search(reason)) => {
+                return Ok(Some(QueryReadResult::Unavailable(reason).into()));
+            }
         };
+        let captured = graphs.iter().any(|(_, graph)| graph.acquired.check_expired);
         let paging = (params.page, params.max_results, params.include.clone());
         let views = Arc::clone(&self.local_views);
         let lists_few_hits = lists_few_hits(&graphs);
@@ -916,11 +924,9 @@ impl RiftMcp {
             } else {
                 self.lanes.run_graph_query("graph query", evaluate).await
             }
-        };
-        answered_by(deadline.at(), Box::pin(answer))
-            .await
-            .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
             .map_err(read_failure)
+        };
+        graph_worker(deadline, captured, Box::pin(answer)).await
     }
 
     async fn prepare_graphs(
@@ -930,7 +936,7 @@ impl RiftMcp {
         limits: GraphLimits,
         deadline: RequestDeadline,
         params: &QueryParams,
-    ) -> Result<Result<Vec<(GraphQuery, AcquiredGraph)>, SearchUnavailable>, ToolFailure> {
+    ) -> Result<Result<Vec<(GraphQuery, AcquiredGraph)>, GraphUnavailable>, ToolFailure> {
         let requested = params.revision.as_ref();
         let mut graphs = Vec::new();
         for query in queries {
@@ -1020,7 +1026,7 @@ impl RiftMcp {
         deadline: RequestDeadline,
         requested_revision: Option<&rift_protocol::revision::Revision>,
         context: &rift_protocol::identity::SymbolNamespace,
-    ) -> Result<Result<AcquiredGraph, SearchUnavailable>, ToolFailure> {
+    ) -> Result<Result<AcquiredGraph, GraphUnavailable>, ToolFailure> {
         let selected = query.adjacency_selection();
         let reads_local = selected.is_none() || query.names_local_graph();
         let local_semantics = reads_local.then(|| query.semantic_inventory()).flatten();
@@ -1044,9 +1050,11 @@ impl RiftMcp {
         .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
         {
             Ok(Ok(exact)) => exact,
-            Ok(Err(reason)) => return Ok(Err(reason)),
+            Ok(Err(reason)) => return Ok(Err(GraphUnavailable::Search(reason))),
             Err(error) if error.slug() == errors::server::search_coverage_unavailable::SLUG => {
-                return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
+                return Ok(Err(GraphUnavailable::Search(unavailable(
+                    SymbolUnavailableReason::NoResultsFound,
+                ))));
             }
             Err(error) => return Err(read_failure(error)),
         };
@@ -1070,36 +1078,26 @@ impl RiftMcp {
             .await?
         {
             Ok(acquired) => acquired,
-            Err(reason) => return Ok(Err(reason)),
+            Err(reason) => return Ok(Err(GraphUnavailable::Search(reason))),
         };
         let reads_current_tree =
             resolved.read != StoreRead::Commits && !resolved.published.serves_git_files();
         // The searches take over the publication this query compared with the tree only where
         // the comparison after them starts the query over for a tree that moved meanwhile.
         let compared = reads_current_tree.then_some(resolved);
-        let retrieved = match answered_by(
-            deadline.at(),
-            // A search of its own deadline would outlast this one, and a request to the global
-            // index that ends here leaves no failure for the next read.
-            Box::pin(crate::server::LIST_DEADLINE.scope(
-                deadline,
-                self.prepare_retrievals(resolved, compared, query, deadline),
-            )),
-        )
-        .await
-        .map_err(|late| read_failure(late_failure(late, deadline.budget())))??
-        {
-            Ok(retrieved) => retrieved,
-            Err(reason) => return Ok(Err(reason)),
-        };
-        if !retrieved.is_empty()
-            && reads_current_tree
-            && !self.searched_tree_matches(resolved, deadline).await?
-        {
-            return Err(read_failure(refuse_moved_tree("search")));
-        }
+        // A SERVICE search can need the same workers as the final evaluation.
+        let search = crate::server::LIST_DEADLINE.scope(
+            deadline,
+            self.prepare_retrievals(resolved, compared, query, deadline),
+        );
+        let retrieved =
+            match graph_worker(deadline, acquired.check_expired, Box::pin(search)).await? {
+                Some(Ok(retrieved)) => retrieved,
+                Some(Err(reason)) => return Ok(Err(GraphUnavailable::Search(reason))),
+                None => return Ok(Err(GraphUnavailable::WorkersBusy)),
+            };
         if let Err(reason) = accept_acquired_publications(&acquired, exact.as_ref(), &retrieved) {
-            return Ok(Err(unavailable(reason.reason())));
+            return Ok(Err(GraphUnavailable::Search(unavailable(reason.reason()))));
         }
         let reads = Arc::clone(&resolved.published.reads);
         let mut warnings = acquired.take_warnings();
@@ -1240,6 +1238,12 @@ impl RiftMcp {
                 publication,
             });
         }
+        if !retrieved.is_empty()
+            && compared.is_some()
+            && !self.searched_tree_matches(resolved, deadline).await?
+        {
+            return Err(read_failure(refuse_moved_tree("search")));
+        }
         Ok(Ok(retrieved))
     }
 
@@ -1318,6 +1322,47 @@ impl RiftMcp {
             Err(error) => Err(read_failure(error)),
         }
     }
+}
+
+#[derive(Debug)]
+enum GraphUnavailable {
+    Search(SearchUnavailable),
+    WorkersBusy,
+}
+
+/// An abandoned check can still hold every worker. Give both retrieval and
+/// evaluation the same cutoff for admission. Running work keeps its deadline.
+async fn graph_worker<T>(
+    deadline: RequestDeadline,
+    captured: bool,
+    answer: impl Future<Output = Result<T, ToolFailure>>,
+) -> Result<Option<T>, ToolFailure> {
+    let read = async {
+        if captured {
+            let reserve = deadline.at() - deadline.graph_check_end();
+            crate::blocking::admitted_by(deadline.at() - reserve / 2, answer).await
+        } else {
+            Some(answer.await)
+        }
+    };
+    answered_by(deadline.at(), read)
+        .await
+        .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
+        .transpose()
+}
+
+fn captured_edges_busy() -> ToolFailure {
+    let error = errors::server::read_unavailable()
+        .operation("graph query")
+        .detail("the language server check took too long and no worker was free to evaluate the captured edges")
+        .error();
+    rift_tracing::warn!(
+        component = "read",
+        operation = "read.edges",
+        %error,
+        "no worker was free to evaluate the captured edges"
+    );
+    read_failure(error)
 }
 
 /// Whether evaluating `graphs` only turns the few hits of one search into rows.
