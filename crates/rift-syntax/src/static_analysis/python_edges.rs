@@ -47,6 +47,12 @@ enum TargetPlace {
     Other,
 }
 
+/// All whole targets in a chain share the same operations on the right side.
+struct AssignmentValue<'tree> {
+    node: Option<Node<'tree>>,
+    whole: Option<StaticBindingKind>,
+}
+
 pub(super) struct EdgePythonKinds {
     identifier: u16,
     none: u16,
@@ -230,7 +236,6 @@ struct Enclosing {
     pattern: Option<usize>,
     reference: ReferenceContext,
     literal: bool,
-    assigns_none: bool,
 }
 
 impl EdgePythonKinds {
@@ -289,15 +294,6 @@ impl EdgePythonKinds {
                 .patterns
                 .contains(&id)
                 .then(|| context.pattern.unwrap_or(at));
-        }
-        let element = visited.syntax_element();
-        if element.kind_id() == self.assignment[0] && visited.outer().is_none() {
-            let mut value = element.child_by_field_id(self.right);
-            while let Some(next) = value.filter(|value| value.kind_id() == self.assignment[0]) {
-                value = next.child_by_field_id(self.right);
-            }
-            context.assigns_none =
-                value.is_some_and(|value| value.kind_id() == self.none && !value.is_missing());
         }
         names.path.push(context);
     }
@@ -358,7 +354,9 @@ impl EdgePythonKinds {
             self.edge_parameters(visited, source, facts, names)?;
         } else if self.assignment.contains(&id) {
             if let Some(target) = syntax_element.child_by_field_id(self.left) {
-                self.edge_shadow(target, visited, source, facts, names)?;
+                if id != self.assignment[0] || visited.outer().is_none() {
+                    self.edge_shadow(target, visited, source, facts, names)?;
+                }
                 self.edge_direct_local(visited, target, source, names)?;
             }
         } else if id == self.named {
@@ -1021,16 +1019,47 @@ impl EdgePythonKinds {
         Ok(())
     }
 
-    fn edge_shadow<'source>(
+    /// Python writes the targets of a chain in order, all from the final right side.
+    /// Keep their span separate from the value, which runs before any target.
+    fn edge_targets<'tree>(
         &self,
-        target: Node<'_>,
-        visited: Visited<'_, '_>,
+        statement: Node<'tree>,
+        target: Node<'tree>,
+        pending: &mut Vec<(Node<'tree>, TargetPlace)>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<Option<Node<'tree>>, RiftError> {
+        pending.push((target, TargetPlace::Whole));
+        if statement.kind_id() != self.assignment[0] {
+            return Ok(None);
+        }
+        let mut last = target;
+        let mut value = statement.child_by_field_id(self.right);
+        while let Some(next) = value.filter(|value| value.kind_id() == self.assignment[0]) {
+            if let Some(left) = next.child_by_field_id(self.left) {
+                last = left;
+                pending.push((left, TargetPlace::Whole));
+            }
+            value = next.child_by_field_id(self.right);
+        }
+        if last != target || self.patterns.contains(&target.kind_id()) {
+            facts.assignments.push(ByteRange {
+                start: byte_range(target)?.start,
+                end: byte_range(last)?.end,
+            });
+        }
+        pending.reverse();
+        Ok(value)
+    }
+
+    fn edge_shadow<'source, 'tree>(
+        &self,
+        target: Node<'tree>,
+        visited: Visited<'_, 'tree>,
         source: &'source str,
         facts: &mut StaticFactsParts,
         names: &mut Names<'source>,
     ) -> Result<(), RiftError> {
         let context = names.path.last().expect("entered assignment");
-        let assigns_none = context.assigns_none;
         let owner = if visited.syntax_element().kind_id() == self.named {
             context.outer
         } else {
@@ -1048,7 +1077,11 @@ impl EdgePythonKinds {
             .filter(|body| !body.is_missing())
             .map(byte_range)
             .transpose()?;
-        let mut pending = vec![(target, TargetPlace::Whole)];
+        let mut pending = Vec::new();
+        let mut value = AssignmentValue {
+            node: self.edge_targets(statement, target, &mut pending, facts)?,
+            whole: None,
+        };
         while let Some((target, place)) = pending.pop() {
             if target.kind_id() == self.identifier {
                 if let Some(body) = loop_body {
@@ -1060,9 +1093,8 @@ impl EdgePythonKinds {
                         names::BodyBindingKind::Local,
                     );
                 }
-                let kind =
-                    self.edge_assignment_kind(visited, target, place, facts, assigns_none)?;
-                let available = self.edge_available(statement, scope, place, kind)?;
+                let kind = self.edge_assignment_kind(visited, target, place, facts, &mut value)?;
+                let available = self.edge_available(statement, scope, place, kind, value.node)?;
                 facts
                     .bindings
                     .push(self.scoped_binding(target, scope, available, kind)?);
@@ -1081,8 +1113,7 @@ impl EdgePythonKinds {
                         },
                     )?);
                 }
-                let kind =
-                    self.edge_assignment_kind(visited, target, place, facts, assigns_none)?;
+                let kind = self.edge_assignment_kind(visited, target, place, facts, &mut value)?;
                 if kind != StaticBindingKind::Shadow {
                     facts.bindings.push(self.scoped_binding(
                         target,
@@ -1128,14 +1159,20 @@ impl EdgePythonKinds {
         scope: Node<'_>,
         place: TargetPlace,
         kind: StaticBindingKind,
+        value: Option<Node<'_>>,
     ) -> Result<u64, RiftError> {
         let is_plain = place == TargetPlace::Whole
-            && statement.kind_id() == self.assignment[0]
-            && statement
-                .child_by_field_id(self.right)
-                .is_some_and(|value| self.operations.is_plain(value));
+            && value.is_some_and(|value| self.operations.is_plain(value));
         let is_function = [self.scopes[1], self.scopes[3]].contains(&scope.kind_id());
         Ok(match kind {
+            // Even when the new value is unknown, Python reads the right side before
+            // rebinding the name. A loop target takes effect inside the loop instead.
+            StaticBindingKind::Shadow
+                if statement.kind_id() == self.named
+                    || self.assignment[..2].contains(&statement.kind_id()) =>
+            {
+                byte_range(statement)?.end
+            }
             StaticBindingKind::PythonUnpacked { .. }
             | StaticBindingKind::PythonEmptyList
             | StaticBindingKind::PythonNone { .. } => byte_range(statement)?.end,
@@ -1189,7 +1226,7 @@ impl EdgePythonKinds {
         target: Node<'_>,
         place: TargetPlace,
         facts: &mut StaticFactsParts,
-        assigns_none: bool,
+        assigned: &mut AssignmentValue<'_>,
     ) -> Result<StaticBindingKind, RiftError> {
         let assignment = visited.syntax_element();
         let position = match place {
@@ -1218,7 +1255,7 @@ impl EdgePythonKinds {
             return Ok(StaticBindingKind::Shadow);
         }
         if let Some(position) = position {
-            return match assignment.child_by_field_id(self.right) {
+            return match assigned.node {
                 Some(value) if self.operations.is_display(value) => {
                     match self.operations.displayed(value, position) {
                         Some(part) => self.edge_value_kind(part, facts),
@@ -1239,29 +1276,30 @@ impl EdgePythonKinds {
                 annotation: byte_range(annotation)?,
             });
         }
-        if assigns_none {
-            let branch = self.edge_branch(visited.outer().unwrap_or(visited))?;
-            return Ok(StaticBindingKind::PythonNone { branch });
+        if let Some(kind) = assigned.whole {
+            return Ok(kind);
         }
-        let chained = visited
-            .parent()
-            .is_some_and(|parent| parent.syntax_element().kind_id() == self.assignment[0]);
-        if target.kind_id() == self.identifier
-            && !chained
-            && assignment
-                .child_by_field_id(self.right)
-                .is_some_and(|value| {
-                    value.kind_id() == self.list
-                        && value.named_child_count() == 0
-                        && !value.has_error()
-                })
-        {
-            return Ok(StaticBindingKind::PythonEmptyList);
-        }
-        match assignment.child_by_field_id(self.right) {
-            Some(value) => self.edge_value_kind(value, facts),
-            None => Ok(StaticBindingKind::Shadow),
-        }
+        let kind = match assigned.node {
+            Some(value) if value.kind_id() == self.none && !value.is_missing() => {
+                StaticBindingKind::PythonNone {
+                    branch: self.edge_branch(visited)?,
+                }
+            }
+            // Only a list with one owner can be tracked through its appends.
+            Some(value)
+                if target.kind_id() == self.identifier
+                    && value.kind_id() == self.list
+                    && value.named_child_count() == 0
+                    && !value.has_error()
+                    && assignment.child_by_field_id(self.right) == Some(value) =>
+            {
+                StaticBindingKind::PythonEmptyList
+            }
+            Some(value) => self.edge_value_kind(value, facts)?,
+            None => StaticBindingKind::Shadow,
+        };
+        assigned.whole = Some(kind);
+        Ok(kind)
     }
 
     /// What a name holds that `value` is assigned to.

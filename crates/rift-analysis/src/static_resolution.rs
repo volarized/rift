@@ -1417,6 +1417,8 @@ struct FileTables<'source> {
     python_deletions: BTreeMap<(&'source str, ByteRange), Vec<&'source PythonDeletion>>,
     /// The end of each part that the enclosing scope evaluates, by scope and start.
     python_evaluated_outside: BTreeMap<(ByteRange, u64), u64>,
+    /// Python assignment targets, including the whole left side of a chain.
+    python_targets: EnclosingDefinitions<ByteRange>,
     /// The Python lambdas, comprehensions and generator expressions around a position.
     python_expressions: EnclosingDefinitions<ByteRange>,
     /// The unread ranges of a Rust file, or of a Python file with an error, around a position.
@@ -1682,6 +1684,7 @@ impl<'source> FileTables<'source> {
             python_whole: python_edges::WholeFile::Module,
             python_deletions: BTreeMap::new(),
             python_evaluated_outside: BTreeMap::new(),
+            python_targets: EnclosingDefinitions::new([]),
             python_expressions: EnclosingDefinitions::new([]),
             unread_ranges: EnclosingDefinitions::new([]),
             python_loops: EnclosingDefinitions::new([]),
@@ -2124,6 +2127,15 @@ impl<'source> File<'source> {
         for &signature in self.facts.type_signatures() {
             work.charge();
             self.type_signatures.insert(signature);
+        }
+        if self.language == Some(ShippedLanguage::Python) {
+            let mut targets = Vec::new();
+            for &range in self.facts.assignments() {
+                work.charge();
+                targets.push((range.start, range.end, range));
+            }
+            self.python_targets = EnclosingDefinitions::new(targets);
+            return Some(());
         }
         let mut assignments = AssignmentTargets::default();
         for (ordinal, range) in self.facts.assignments().iter().enumerate() {

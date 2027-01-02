@@ -9,9 +9,9 @@
 //! `export_bindings()` and `has_errors()`; on [`StaticFacts`]: `bindings()`, `calls()`,
 //! `heritage_edges()`, `python_initializers()`, `python_deletions()`, `non_none_guards()`,
 //! `class_checks()`, `python_returns()`, `python_operations()`, `loops()`,
-//! `expression_scopes()`, `evaluated_outside()` and `unsupported_bindings()`. The rows left
-//! out here (references, keyword arguments, the lists of local reads) are read by the passes
-//! over their own file alone, which run again after every edit.
+//! `assignments()`, `expression_scopes()`, `evaluated_outside()` and `unsupported_bindings()`.
+//! The rows left out here (references, keyword arguments, the lists of local reads) are read
+//! by the passes over their own file alone, which run again after every edit.
 //!
 //! Every row outside the edited body has to stand as before. Of those inside, the rows that
 //! can answer another file have to: member writes and attribute targets, `global` and
@@ -284,6 +284,7 @@ struct Rows<'facts> {
     class_checks: Vec<PythonClassCheck>,
     returns: Vec<&'facts PythonReturn>,
     loops: Vec<ByteRange>,
+    targets: Vec<ByteRange>,
     expressions: Vec<ByteRange>,
     evaluated_outside: Vec<(ByteRange, ByteRange)>,
 }
@@ -666,6 +667,7 @@ impl<'facts> Side<'facts> {
             class_checks,
             returns,
             loops: ranges(self.facts.loops()),
+            targets: ranges(self.facts.assignments()),
             expressions: ranges(self.facts.expression_scopes()),
             evaluated_outside: evaluated_outside
                 .filter(|(scope, _)| around(*scope))
@@ -879,6 +881,7 @@ impl Moves {
                 self.returned(old, new)
             })
             && ranges(&old.loops, &new.loops)
+            && ranges(&old.targets, &new.targets)
             && ranges(&old.expressions, &new.expressions)
             && pairs(
                 &old.evaluated_outside,
