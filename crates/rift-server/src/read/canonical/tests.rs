@@ -1412,6 +1412,109 @@ fn syntax_unit_reads_only_the_selected_file_with_or_without_a_name() {
 }
 
 #[test]
+fn syntax_unit_reads_only_catalogs_with_a_declaration_in_the_file() -> Result<(), RiftError> {
+    use rift_search::sparql::{
+        GraphAnswer, GraphDataset, GraphLimits, GraphQuery, QueryCancellation,
+    };
+
+    let root = tempfile::tempdir().expect("workspace");
+    for file in ["chosen.js", "other.js"] {
+        std::fs::write(root.path().join(file), "export function shared() {}\n")
+            .expect("declaration");
+    }
+    let reads = ReadService::build(
+        root.path(),
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+        HistoryConfiguration::default(),
+    )?;
+    reads.prepare_reads();
+    let input = captured_input(&reads);
+    let limits = GraphLimits::default();
+    let cancellation = QueryCancellation::new();
+    for (symbol, expected) in [
+        ("?s", 1),
+        ("<rift://symbol/javascript/chosen#shared>", 1),
+        ("<rift://symbol/javascript/other#shared>", 0),
+    ] {
+        let query = GraphQuery::parse(
+            &format!(
+                "SELECT DISTINCT ?e {{ ?e :of {symbol}; :index 0; :range [ :unit <rift://source?namespace=local&path=chosen.js> ] . }} ORDER BY ?e"
+            ),
+            &limits,
+        )?;
+        let mut dataset = GraphDataset::builder(limits);
+        let before = rift_index::symbol_rows_read();
+        input.project_syntax_elements(
+            &reads,
+            query.syntax_element_selection().expect("file selection"),
+            &mut dataset,
+            &cancellation,
+            std::time::Instant::now() + Duration::from_secs(60),
+        )?;
+        let read = rift_index::symbol_rows_read() - before;
+        assert_eq!(read, expected, "{symbol} read {read} catalogs");
+        let Ok(GraphAnswer::Solutions(table)) = dataset.build().evaluate(&query, &cancellation)?
+        else {
+            panic!("expected elements");
+        };
+        assert_eq!(table.rows.len(), expected, "{symbol}");
+    }
+    Ok(())
+}
+
+#[test]
+fn syntax_unit_refuses_a_bare_rust_field_and_method_address()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rift_search::sparql::{GraphDataset, GraphLimits, GraphQuery, QueryCancellation};
+
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname='beacon'\nversion='1.0.0'\n",
+    )?;
+    std::fs::create_dir(root.path().join("src"))?;
+    std::fs::write(
+        root.path().join("src/lib.rs"),
+        "pub struct View { head: u32 }\nimpl View { pub fn head(&self) -> u32 { self.head } }\n",
+    )?;
+    let reads = ReadService::build(
+        root.path(),
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+        HistoryConfiguration::default(),
+    )?;
+    let input = captured_input(&reads);
+    let limits = GraphLimits::default();
+    for suffix in ["@field", "@value", ""] {
+        let query = GraphQuery::parse(
+            &format!(
+                "SELECT DISTINCT ?e {{ ?e :of <rift://symbol/rust/beacon#View/head{suffix}>; :index 0; :range [ :unit <rift://source?namespace=local&path=src/lib.rs> ] . }} ORDER BY ?e"
+            ),
+            &limits,
+        )?;
+        let before = rift_index::symbol_rows_read();
+        let result = input.project_syntax_elements(
+            &reads,
+            query.syntax_element_selection().expect("file selection"),
+            &mut GraphDataset::builder(limits),
+            &QueryCancellation::new(),
+            std::time::Instant::now() + Duration::from_secs(60),
+        );
+        if suffix.is_empty() {
+            let error = result.expect_err("the field and method require a qualifier");
+            assert!(error.detail().contains("ambiguous Rust address"), "{error}");
+        } else {
+            result?;
+            assert_eq!(rift_index::symbol_rows_read() - before, 1, "{suffix}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn syntax_unit_keeps_typescript_facts_of_the_javascript_implementation() {
     use rift_search::sparql::{
         GraphAnswer, GraphDataset, GraphLimits, GraphQuery, GraphTerm, QueryCancellation,
