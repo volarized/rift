@@ -5119,7 +5119,7 @@ impl LexicalWrite {
     /// Whether this write would leave the stored set exactly as it is, so the store owes
     /// nothing for it and no transaction opens.
     ///
-    /// Only an empty change set reaches this: it shares its predecessor's snapshot, so the
+    /// An empty change set and a build that kept its predecessor's revision reach this: the
     /// stamp already names the tree revision the candidate answers under.
     pub(crate) fn is_empty(&self) -> bool {
         match self {
@@ -8971,11 +8971,17 @@ pub(crate) fn capture_rebuild_with(
     // The store keeps the rows of one derivation apart from those of another, so the first
     // publication under a new one writes every file.
     let write = if candidate.configuration.index_configuration()
-        == previous.configuration.index_configuration()
+        != previous.configuration.index_configuration()
     {
-        lexical_write(&candidate, &change_set)
-    } else {
         lexical_write(&candidate, &ChangeSet::Full)
+    } else if matches!(change_set, ChangeSet::Incremental(_))
+        && candidate.revision == previous.revision
+    {
+        // A file that keeps changing is left out again. Its rows stand, and a
+        // new write would keep every search waiting.
+        LexicalWrite::Paths(BTreeSet::new())
+    } else {
+        lexical_write(&candidate, &change_set)
     };
     Ok(CapturedRebuild::Candidate {
         published: candidate,
@@ -13969,6 +13975,62 @@ pub(crate) mod tests {
             return Err("a write outside a repository carries its units".into());
         };
         assert!(change.replaced().iter().eq(&edited));
+        Ok(())
+    }
+
+    /// Every write makes searches wait, so a file that never stops changing must not owe
+    /// one for each build that leaves it out again.
+    #[test]
+    fn a_file_left_out_again_owes_the_lexical_lane_no_write() -> TestResult {
+        let limits = WorkspaceIndexLimits::default();
+        let path = rift_core::ProjectPath::new("lib.rs")?;
+        for repository in [true, false] {
+            let directory = pinned_workspace()?;
+            let root = directory.path();
+            fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+            fs::write(root.join("other.rs"), "pub fn harbor() {}\n")?;
+            if repository {
+                rift_history::fixture::init(root);
+                rift_history::fixture::commit_all(root, "seed");
+            }
+            let (validation, _receiver) = IndexValidation::new(limits.files_max());
+            let state = RwLock::new(IndexState {
+                current: stable_candidate(root, 0)?,
+                failure: None,
+            });
+            let mut owed = Vec::new();
+            for round in 0..3 {
+                fs::write(
+                    root.join("lib.rs"),
+                    format!("pub fn beacon_{round}() {{}}\n"),
+                )?;
+                validation.observe_named_paths(
+                    [path.clone()],
+                    true,
+                    std::iter::once(path.clone()),
+                )?;
+                let request = validation.take_pending();
+                let capture = super::workspace_capture();
+                let outcome = super::capture_rebuild_with(
+                    root,
+                    limits,
+                    &state,
+                    &validation,
+                    request,
+                    capture,
+                )?;
+                let super::CapturedRebuild::Candidate {
+                    published, write, ..
+                } = outcome
+                else {
+                    return Err("a file left out publishes a candidate".into());
+                };
+                assert!(published.reads.file_warning(&path).is_some());
+                owed.push(!write.is_empty());
+                state.blocking_write().current = published;
+            }
+            assert_eq!(owed, [true, false, false], "repository: {repository}");
+        }
         Ok(())
     }
 
