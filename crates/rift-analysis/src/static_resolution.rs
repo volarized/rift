@@ -4183,9 +4183,11 @@ impl<'source> Index<'source> {
         file.text(callee_range)?;
         let range = SourceRange::new(range.start, range.end).ok()?;
         file.document.facts.source_identity()?;
+        let (target_binding, target_revision) = target.pin.map(|pin| *pin).unzip();
+        let declared = target_binding.is_some();
         Some(ExternalOccurrence {
-            target_binding: None,
-            target_revision: None,
+            target_binding,
+            target_revision,
             binding: DeclarationBinding::new(file.document.placement.unit().clone(), range),
             target: target.address,
             target_owner: target.owner,
@@ -4194,7 +4196,7 @@ impl<'source> Index<'source> {
             role,
             edge_from: None,
             edge_kind: None,
-            declared: false,
+            declared,
         })
     }
 
