@@ -9,6 +9,7 @@ mod extern_crates;
 mod field_sites;
 mod file_headers;
 mod file_steps;
+mod generic_calls;
 mod imports;
 mod iterated;
 mod late;
@@ -31,8 +32,11 @@ mod returns;
 pub(super) mod sorted_map;
 mod stated_rows;
 mod test_build;
+pub(super) use test_build::Admissions;
 mod trait_implementations;
 mod trait_scope;
+
+const METHODS_MAX: usize = 4096;
 mod value_reads;
 mod value_types;
 
@@ -682,6 +686,7 @@ impl<'source> Namespaces<'source> {
             { Arc::new(crate::analyzer::module::cargo_targets(input, files)) }
         );
         namespaces.cargo_targets = Arc::clone(&targets);
+        let configurations = RustConfigurations::new(input);
         let modules = modules.map(|modules| PriorModules {
             manifests: modules.manifests.with_targets(modules.targets, &targets),
             ..modules
@@ -728,7 +733,13 @@ impl<'source> Namespaces<'source> {
                             shared,
                             modules.as_ref().map(|prior| prior.selection.as_ref()),
                         );
-                        namespaces.state_rows(files, admitted_binding, work, previous);
+                        namespaces.state_rows(
+                            files,
+                            admitted_binding,
+                            work,
+                            previous,
+                            &configurations,
+                        );
                     }
                 );
             }
@@ -746,7 +757,7 @@ impl<'source> Namespaces<'source> {
             { namespaces.place_aliases(files, work, modules.as_ref()) }
         );
         let capture = input.namespace().is_local();
-        let opening = Opening::new(RustConfigurations::new(input), admitted_binding);
+        let opening = Opening::new(configurations, admitted_binding);
         let steps = (capture, is_in_pass);
         let earlier = (&tables, modules.as_ref());
         namespaces.prepare_tables(files, work, earlier, (&opening, steps))?;
@@ -924,10 +935,23 @@ impl<'source> Namespaces<'source> {
         }
         self.reselected = held.map(|_| reselected);
         work.used = work.used.saturating_add(selection.used());
+        for path in selection.normal_only() {
+            if let Some(file) = files.get(path.as_str()) {
+                file.rust_placement
+                    .get_or_init(|| crate::analyzer::module::RustAdmission {
+                        normal: Some(true),
+                        test: Some(false),
+                    });
+            }
+        }
         let keys = selection.keys().filter_map(|(path, keys)| {
             let (&path, file) = files.get_key_value(path.as_str())?;
             if keys.first().is_some_and(|key| test_build::is_test(key)) {
-                file.rust_test_module.get_or_init(|| ());
+                file.rust_placement
+                    .get_or_init(|| crate::analyzer::module::RustAdmission {
+                        normal: Some(false),
+                        test: Some(true),
+                    });
             }
             Some((path, keys.clone()))
         });
@@ -945,6 +969,7 @@ impl<'source> Namespaces<'source> {
         admitted: &impl Fn(Target<'source>) -> bool,
         work: &mut Work,
         previous: Option<(&Arc<StatedRows>, &[ProjectPath])>,
+        configurations: &RustConfigurations<'_>,
     ) {
         let rust = |file: &&File<'source>| file.language == Some(ShippedLanguage::Rust);
         let every = || {
@@ -969,6 +994,7 @@ impl<'source> Namespaces<'source> {
                 (keys, selected),
                 &self.module_selection,
                 admitted,
+                configurations,
             )
         };
         let sources = Sources {
@@ -1299,7 +1325,8 @@ impl<'source> Namespaces<'source> {
             .0
             .iter()
             .map(|(&path, file)| {
-                let configuration = configurations.file(path);
+                let configuration =
+                    configurations.for_file(path, file.document.placement.rust_package());
                 let fresh = File::new(
                     file.document,
                     file.facts,
@@ -1390,20 +1417,13 @@ impl<'source> Namespaces<'source> {
         field: Target<'source>,
         work: &mut Work,
     ) -> Option<NamedType<'source>> {
-        // Function-pointer annotations describe an invocation's return owner,
-        // not a nominal value stored in the field itself.
-        if field
-            .symbol
-            .name_range
-            .is_some_and(|name| file.declared_types.contains_key(&name))
-        {
+        let [annotation] = file.facts.rust_pattern_bindings(field.symbol.name_range?) else {
             return None;
-        }
-        let reference = file.facts.references().iter().find(|reference| {
-            reference.role == rift_core::ReferenceRole::Type
-                && field.symbol.item_range.encloses(reference.target)
-        })?;
-        self.named_edge_type(file, reference.target, work)
+        };
+        let rift_syntax::StaticRustPatternSource::Type(head) = annotation.source else {
+            return None;
+        };
+        self.named_edge_type(file, head, work)
     }
 
     /// The nominal type of the field `field` at `path`, read in the crate `declared` that
@@ -2145,7 +2165,7 @@ impl<'source> Namespaces<'source> {
         }
         let mut path = self.reader_path(file, position, owner)?;
         path.push(member.to_owned());
-        self.visible_method((file, position, site), self.methods_at(&path), work)
+        self.visible_method((file, position, site), self.candidate_methods(&path)?, work)
     }
 
     fn declaration_visible(

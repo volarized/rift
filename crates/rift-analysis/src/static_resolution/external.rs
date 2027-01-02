@@ -10,7 +10,7 @@ use rift_syntax::EcmaScriptExtension;
 use rift_syntax::ShippedLanguage;
 use rift_syntax::{EcmaScriptKeyword, EcmaScriptWellKnownName};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId};
 use rift_dependency::StandardLibrary;
@@ -30,7 +30,7 @@ use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
     ModuleReader, PACKAGE_MANIFEST, PackageFileField, PackageRoutes,
 };
-use crate::analyzer::module::{CargoManifest, CargoManifests};
+use crate::analyzer::module::{CargoManifest, CargoManifests, RustConfigurations};
 
 mod names;
 mod sites;
@@ -579,11 +579,87 @@ impl PackageOwners {
     }
 }
 
+/// A lookup is specific to the borrowed publication set of one resolution.
+/// Cache failures too, including ambiguous paths. Rust witnesses have no dialect.
+#[derive(Clone)]
+enum Witness {
+    Missing,
+    Ambiguous,
+    Found(Arc<Admitted>),
+}
+
+struct Admitted {
+    written: SymbolAddress,
+    defining: SymbolAddress,
+    value: bool,
+    binding: Option<DeclarationBinding>,
+    revision: rift_protocol::revision::Revision,
+}
+
+#[derive(Default)]
+struct Publications<'source> {
+    entries: Vec<crate::PackageDependency<'source>>,
+    paths: Mutex<BTreeMap<Vec<String>, Witness>>,
+}
+
+impl Publications<'_> {
+    fn lookup(&self, tail: &[String], language: &Language, spent: &mut usize) -> Witness {
+        let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(answer) = paths.get(tail) {
+            return answer.clone();
+        }
+        let mut answer = Witness::Missing;
+        for dependency in &self.entries {
+            let mut path = vec![dependency.name().to_owned()];
+            path.extend_from_slice(tail);
+            let Some((written, declaration, _)) = dependency.target(&path, language, spent) else {
+                continue;
+            };
+            if !matches!(answer, Witness::Missing) {
+                answer = Witness::Ambiguous;
+                break;
+            }
+            let defining = dependency.defining(written.clone(), spent);
+            let contribution = if defining == written {
+                Some(declaration)
+            } else {
+                dependency.declaration(&defining, spent).map(|(row, _)| row)
+            };
+            let value = contribution.is_some_and(|row| {
+                matches!(
+                    row.syntax_element_kind.as_deref(),
+                    Some(
+                        "const_item"
+                            | "static_item"
+                            | "function_item"
+                            | "enum_variant"
+                            | "struct_item"
+                    )
+                )
+            });
+            let binding = contribution.and_then(|row| {
+                let unit = SourceUnitId::parse(row.unit.as_str()).ok()?;
+                let range = SourceRange::new(row.range.start, row.range.end).ok()?;
+                Some(DeclarationBinding::new(unit, range))
+            });
+            answer = Witness::Found(Arc::new(Admitted {
+                written,
+                defining,
+                value,
+                binding,
+                revision: dependency.publication().revision.clone(),
+            }));
+        }
+        paths.insert(tail.to_vec(), answer.clone());
+        answer
+    }
+}
+
 /// Dependency owners named by the manifests captured with one selection.
 pub(super) struct Owners<'source> {
     cancellation: Option<&'source std::sync::atomic::AtomicBool>,
     owner: SymbolNamespace,
-    dependencies: &'source [crate::PackageDependency<'source>],
+    dependencies: BTreeMap<SymbolNamespace, Publications<'source>>,
     cargo: CargoPackages,
     /// What the npm and Python manifests state.
     pub(super) packages: Arc<PackageOwners>,
@@ -621,10 +697,18 @@ impl<'source> Owners<'source> {
             None => Arc::new(PackageOwners::read(namespace)?),
         };
         work.used = work.used.saturating_add(packages.used);
+        let mut dependencies = BTreeMap::<_, Publications<'_>>::new();
+        for dependency in namespace.dependencies() {
+            dependencies
+                .entry(dependency.publication().namespace.clone())
+                .or_default()
+                .entries
+                .push(*dependency);
+        }
         let mut owners = Self {
             cancellation: namespace.package_cancellation,
             owner: namespace.namespace().clone(),
-            dependencies: namespace.dependencies(),
+            dependencies,
             cargo: CargoPackages::default(),
             packages,
             installed: Table::new(TableName::PythonInstalledRoots),
@@ -704,12 +788,15 @@ impl<'source> Owners<'source> {
     }
 
     /// Owner and public path of a Rust path whose root no selected source declares.
-    fn rust(&self, file: &str, path: &[String]) -> Option<(SymbolNamespace, Vec<String>)> {
+    fn rust(&self, file: &File<'_>, path: &[String]) -> Option<(SymbolNamespace, Vec<String>)> {
         let (head, tail) = path.split_first()?;
         if names::RUST_RUNTIME_CRATES.contains(&head.as_str()) {
             return Some((StandardLibrary::Rust.symbol_namespace(), path.to_vec()));
         }
-        let directory = file.rsplit_once('/').map_or("", |(directory, _)| directory);
+        let directory = RustConfigurations::lookup_directory(
+            file.document.path.as_str(),
+            file.document.placement.rust_package(),
+        );
         record_answer(TableName::CargoPackages, || {
             Key::Pair(directory.to_owned(), head.clone())
         });
@@ -814,10 +901,14 @@ impl<'source> Owners<'source> {
         work: &mut Work,
     ) -> Option<ExternalTarget> {
         if spelled.len() == 1 {
+            if role == ReferenceRole::Read {
+                return None;
+            }
             return self.identity(owner, language, &SymbolPath::from_module(spelled));
         }
         if matches!(owner, SymbolNamespace::Runtime { .. }) {
             let namespace_len = match (prelude, spelled.len(), role) {
+                (_, _, ReferenceRole::Read) => names::rust_value_boundary(&spelled)?,
                 (true, 3.., _) | (false, 3, _) => 2,
                 (false, 4, ReferenceRole::Call) if names::rust_formatting_trait(&spelled) => 2,
                 (false, 2, ReferenceRole::Import) => {
@@ -833,44 +924,34 @@ impl<'source> Owners<'source> {
                 &SymbolPath::declaration(namespace.to_vec(), declarations.to_vec()),
             );
         }
-        let mut spent = 0usize;
-        let mut found = None;
-        let mut ambiguous = false;
-        for dependency in self.dependencies {
-            spent = spent.saturating_add(1);
-            if dependency.publication().namespace != owner {
-                continue;
-            }
-            let mut path = spelled.clone();
-            dependency.name().clone_into(path.first_mut()?);
-            if let Some((target, _, _)) = dependency.target(&path, language, &mut spent)
-                && found
-                    .replace(ExternalTarget {
-                        owner: owner.clone(),
-                        address: target,
-                    })
-                    .is_some()
-            {
-                ambiguous = true;
-                break;
+        if let Some(publications) = self.dependencies.get(&owner) {
+            let mut spent = 0;
+            let answer = publications.lookup(&spelled[1..], language, &mut spent);
+            work.used = work.used.saturating_add(spent);
+            match answer {
+                Witness::Found(row) => {
+                    if role == ReferenceRole::Read && (!row.value || row.binding.is_none()) {
+                        return None;
+                    }
+                    return Some(ExternalTarget {
+                        owner,
+                        address: row.written.clone(),
+                    });
+                }
+                Witness::Ambiguous => return None,
+                Witness::Missing => {}
             }
         }
-        work.used = work.used.saturating_add(spent);
-        if ambiguous {
-            return None;
+        if matches!(role, ReferenceRole::Call | ReferenceRole::Type)
+            && let [root, name] = spelled.as_slice()
+        {
+            return self.identity(
+                owner,
+                language,
+                &SymbolPath::declaration(vec![root.clone()], vec![name.clone()]),
+            );
         }
-        found.or_else(|| {
-            if matches!(role, ReferenceRole::Call | ReferenceRole::Type)
-                && let [root, name] = spelled.as_slice()
-            {
-                return self.identity(
-                    owner,
-                    language,
-                    &SymbolPath::declaration(vec![root.clone()], vec![name.clone()]),
-                );
-            }
-            None
-        })
+        None
     }
 
     fn identity(
@@ -1239,7 +1320,7 @@ impl<'source> Index<'source> {
         match file.language {
             Some(ShippedLanguage::Rust) => match call.callee {
                 StaticCallee::Direct | StaticCallee::Qualified => {
-                    self.external_rust(file, call.callee_range, position, true, work)
+                    self.external_rust(file, call.callee_range, position, ReferenceRole::Call, work)
                 }
                 _ => None,
             },
@@ -1333,7 +1414,7 @@ impl<'source> Index<'source> {
         }
         match file.language {
             Some(ShippedLanguage::Rust) => {
-                self.external_rust(file, range, range.start, false, work)
+                self.external_rust(file, range, range.start, ReferenceRole::Type, work)
             }
             Some(ShippedLanguage::Python) => {
                 self.external_python(file, file.text(range)?, range.start, work)
@@ -1345,12 +1426,12 @@ impl<'source> Index<'source> {
         }
     }
 
-    fn external_rust(
+    pub(super) fn external_rust(
         &self,
         file: &File<'source>,
         range: ByteRange,
         position: u64,
-        value: bool,
+        role: ReferenceRole,
         work: &mut Work,
     ) -> Option<ExternalTarget> {
         if super::rust::replaced_item_use(file, range) {
@@ -1358,14 +1439,9 @@ impl<'source> Index<'source> {
         }
         let text = file.text(range)?;
         let text = without_generic_arguments(text, work)?;
-        let parts = self
-            .rust()
-            .spelled_path(file, position, &text, value, work)?;
-        let role = if value {
-            ReferenceRole::Call
-        } else {
-            ReferenceRole::Type
-        };
+        let parts =
+            self.rust()
+                .spelled_path(file, position, &text, role != ReferenceRole::Type, work)?;
         self.rust_external_path(file, &parts, role, work)
     }
 
@@ -1376,7 +1452,7 @@ impl<'source> Index<'source> {
         role: ReferenceRole,
         work: &mut Work,
     ) -> Option<ExternalTarget> {
-        let (owner, spelled) = self.owners.rust(file.document.path.as_str(), parts)?;
+        let (owner, spelled) = self.owners.rust(file, parts)?;
         let prelude = owner == StandardLibrary::Rust.symbol_namespace()
             && parts.first().is_some_and(|head| {
                 names::rust_prelude(head).is_some_and(|path| {
@@ -1840,55 +1916,29 @@ fn python_repeated_import(
 /// Replaces spelled Rust identities with the defining identities admitted dependency
 /// publications declare.
 pub(super) fn admit_declared(
-    namespace: &ModulePlacementInput<'_>,
+    owners: &Owners<'_>,
     occurrences: &mut OccurrenceRows<ExternalOccurrence>,
 ) {
-    if namespace.dependencies().is_empty() {
+    if owners.dependencies.is_empty() {
         return;
     }
     let mut work = 0usize;
-    let names_dependency = |row: &ExternalOccurrence| {
-        namespace
-            .dependencies()
-            .iter()
-            .any(|dep| dep.publication().namespace == row.target_owner)
-    };
+    let names_dependency =
+        |row: &ExternalOccurrence| owners.dependencies.contains_key(&row.target_owner);
     occurrences.change(names_dependency, |occurrence| {
+        let publications = &owners.dependencies[&occurrence.target_owner];
         let Ok(identity) = SymbolAddress::parse(occurrence.target.as_str()) else {
             return;
         };
-        for dependency in namespace.dependencies() {
-            if occurrence.target_owner != dependency.publication().namespace {
-                continue;
-            }
-            let mut path = identity.qualified_path();
-            if let Some(root) = path.first_mut() {
-                dependency.name().clone_into(root);
-            }
-            let Some((target, contribution, _)) =
-                dependency.target(&path, &identity.language(), &mut work)
-            else {
-                continue;
-            };
-            let defining = dependency.defining(target.clone(), &mut work);
-            let contribution = if defining == target {
-                Some(contribution)
-            } else {
-                dependency
-                    .declaration(&defining, &mut work)
-                    .map(|(contribution, _)| contribution)
-            };
-            occurrence.target_binding = contribution.and_then(|contribution| {
-                let unit = SourceUnitId::parse(contribution.unit.as_str()).ok()?;
-                let range =
-                    SourceRange::new(contribution.range.start, contribution.range.end).ok()?;
-                Some(DeclarationBinding::new(unit, range))
-            });
-            let revision = &dependency.publication().revision;
-            occurrence.target_revision = revision
-                .answers_for(&dependency.publication().namespace)
-                .then(|| revision.clone());
-            occurrence.target = defining;
+        let path = identity.qualified_path();
+        let Some(tail) = path.get(1..) else { return };
+        if let Witness::Found(row) = publications.lookup(tail, &identity.language(), &mut work) {
+            occurrence.target_binding.clone_from(&row.binding);
+            occurrence.target_revision = row
+                .revision
+                .answers_for(&occurrence.target_owner)
+                .then(|| row.revision.clone());
+            occurrence.target.clone_from(&row.defining);
             occurrence.declared = true;
         }
     });
@@ -1941,4 +1991,23 @@ fn installed_answers_ignore_unselected_keys_and_meter_patterns() {
         Some(("a.cjs".to_owned(), "javascript"))
     );
     assert_eq!(answer(after, Loader::CommonJs), None);
+}
+
+#[test]
+fn rust_publications_memoize_both_hits_and_misses() {
+    crate::input::with_dependency_fixture(|dependency, input| {
+        let mut publications = Publications::default();
+        publications.entries.push(dependency);
+        for (name, found) in [("Serialize", true), ("Absent", false)] {
+            let tail = [name.to_owned()];
+            let mut spent = 0;
+            let answer = publications.lookup(&tail, input.language(), &mut spent);
+            assert_eq!(matches!(answer, Witness::Found(_)), found);
+            assert!(spent > 0);
+            let mut repeated = 0;
+            let again = publications.lookup(&tail, input.language(), &mut repeated);
+            assert_eq!(matches!(again, Witness::Found(_)), found);
+            assert_eq!(repeated, 0);
+        }
+    });
 }

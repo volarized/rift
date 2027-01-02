@@ -250,7 +250,28 @@ fn invalid_ranges(
         }
         let range = extract::byte_range(syntax_element)?;
         let recovered_root = rules.rust_root && syntax_element == root && root.is_error();
+        let anonymous = rules.rust_root
+            && ((syntax_element.kind_id() == RustGrammarSyntaxKind::ModItem.id()
+                && syntax_element
+                    .child_by_field_name("name")
+                    .is_none_or(|name| name.is_missing() || name.has_error()))
+                || (syntax_element.child(0).is_some_and(|open| {
+                    open.kind() == "{" || open.kind_id() == RustGrammarSyntaxKind::Block.id()
+                }) && std::iter::successors(syntax_element.prev_named_sibling(), |node| {
+                    node.prev_named_sibling()
+                })
+                .find(|node| !node.is_extra() || node.is_error())
+                .is_some_and(|previous| {
+                    let mut cursor = previous.walk();
+                    previous.is_error()
+                        && previous
+                            .children(&mut cursor)
+                            .filter(|child| !child.is_extra())
+                            .last()
+                            .is_some_and(|token| crate::RustKeyword::Mod.matches(token.kind()))
+                })));
         let in_error = in_error
+            || anonymous
             || (syntax_element.is_error()
                 && !recovered_root
                 && (syntax_element != root || !rules.root_items))
@@ -452,6 +473,40 @@ fn opaque_macro_body(element: Node<'_>) -> bool {
         .filter(|child| !RustGrammarSyntaxKind::Semicolon.matches(child.kind()))
         .last()
         .is_some_and(|last| last.kind() == close && !last.is_missing())
+}
+
+/// Only complete file items before the first loose token have a known parent.
+pub(crate) fn rust_prefix(root: Node<'_>) -> usize {
+    use RustGrammarSyntaxKind as K;
+    let mut cursor = root.walk();
+    root.children(&mut cursor)
+        .take_while(|child| {
+            !child.has_error()
+                && (child.is_extra()
+                    || matches!(
+                        K::from_id(child.kind_id()),
+                        Some(
+                            K::FunctionItem
+                                | K::ModItem
+                                | K::StructItem
+                                | K::EnumItem
+                                | K::UnionItem
+                                | K::TraitItem
+                                | K::ImplItem
+                                | K::TypeItem
+                                | K::StaticItem
+                                | K::ConstItem
+                                | K::MacroDefinition
+                                | K::ForeignModItem
+                                | K::ExternCrateDeclaration
+                                | K::UseDeclaration
+                                | K::AttributeItem
+                                | K::InnerAttributeItem
+                        )
+                    ))
+        })
+        .last()
+        .map_or(root.start_byte(), |child| child.end_byte())
 }
 
 #[cfg(test)]

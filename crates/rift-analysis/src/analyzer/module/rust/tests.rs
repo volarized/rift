@@ -7917,3 +7917,161 @@ fn a_child_module_must_be_enabled_in_the_same_build_as_its_parent() {
     assert_eq!(admitted["parent"], tests);
     assert_eq!(admitted["child"], Admission::both(Some(false)));
 }
+
+#[test]
+fn unnamed_modules_cannot_place_children_in_the_parent_directory() {
+    for source in [
+        "mod { mod child; } pub fn kept() {}",
+        r#"#[path "a.rs"] mod child; pub fn kept() {}"#,
+        "mod /* note */ { pub fn lost() {} mod child; } pub fn kept() {}",
+    ] {
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[("src/lib.rs", source), ("src/child.rs", "pub fn lost() {}")],
+            None,
+            false,
+        );
+        assert!(found["src/lib.rs"].contains_key("kept"));
+        assert!(!found.contains_key("src/child.rs"));
+    }
+}
+
+#[test]
+fn shared_module_paths_follow_the_features_of_each_compiling_package() {
+    const COMMON: &str = r#"#[cfg_attr(feature="wide", path="wide.rs")]
+        #[cfg_attr(not(feature="wide"), path="narrow.rs")]
+        pub mod leaf;"#;
+    for (library, test, wide) in [
+        (
+            r#"#[path="right/src/shared.rs"] pub mod shared;"#,
+            "pub fn check() {}",
+            "outer/shared/leaf#Wide",
+        ),
+        (
+            "pub fn helper() {}",
+            r#"#[path="../right/src/shared.rs"] pub mod shared;"#,
+            "check/shared/leaf#Wide",
+        ),
+    ] {
+        let prepared = prepared_workspace(
+            &[
+                ("Cargo.toml", "[workspace]\nmembers=['left','left/right']\n"),
+                (
+                    "left/Cargo.toml",
+                    "[package]\nname='left'\nversion='0.1.0'\n[lib]\nname='outer'\npath='lib.rs'\n[features]\nwide=[]\ndefault=['wide']\n",
+                ),
+                (
+                    "left/right/Cargo.toml",
+                    "[package]\nname='right'\nversion='0.1.0'\n[features]\nwide=[]\n",
+                ),
+            ],
+            &[
+                ("left/lib.rs", library),
+                ("left/tests/check.rs", test),
+                ("left/right/src/lib.rs", "pub mod shared;"),
+                ("left/right/src/shared.rs", COMMON),
+                ("left/right/src/wide.rs", "pub struct Wide;"),
+                ("left/right/src/narrow.rs", "pub struct Narrow;"),
+            ],
+        );
+        assert_addresses(
+            &prepared,
+            &[
+                ("left/right/src/wide.rs", "Wide", wide),
+                (
+                    "left/right/src/narrow.rs",
+                    "Narrow",
+                    "right/shared/leaf#Narrow",
+                ),
+            ],
+        );
+        assert_projected(&prepared, "left/right/src/wide.rs", "Wide", &[]);
+        assert_projected(&prepared, "left/right/src/narrow.rs", "Narrow", &[]);
+    }
+}
+
+#[test]
+fn the_crate_root_distinguishes_a_test_and_library_named_check() {
+    let prepared = prepared_workspace(
+        &[
+            ("Cargo.toml", "[workspace]\nmembers=['a','a/b']\n"),
+            (
+                "a/Cargo.toml",
+                "[package]\nname='a'\nversion='0.1.0'\n[features]\nwide=[]\ndefault=['wide']\n",
+            ),
+            (
+                "a/b/Cargo.toml",
+                "[package]\nname='b'\nversion='0.1.0'\n[lib]\nname='check'\n[features]\nwide=[]\n",
+            ),
+        ],
+        &[
+            ("a/src/lib.rs", "pub fn a() {}"),
+            (
+                "a/tests/check.rs",
+                r#"#[path="../b/src/common.rs"] pub mod taken;"#,
+            ),
+            ("a/b/src/lib.rs", "pub mod common;"),
+            (
+                "a/b/src/common.rs",
+                r#"#[cfg_attr(feature="wide", path="wide.rs")]
+                #[cfg_attr(not(feature="wide"), path="narrow.rs")] pub mod leaf;"#,
+            ),
+            ("a/b/src/wide.rs", "pub struct Wide;"),
+            ("a/b/src/narrow.rs", "pub struct Narrow;"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("a/b/src/wide.rs", "Wide", "check/taken/leaf#Wide"),
+            ("a/b/src/narrow.rs", "Narrow", "check/common/leaf#Narrow"),
+        ],
+    );
+    assert_projected(&prepared, "a/b/src/wide.rs", "Wide", &[]);
+    assert_projected(&prepared, "a/b/src/narrow.rs", "Narrow", &[]);
+    assert_eq!(prepared.rust_packages["a/b/src/wide.rs"], "a");
+    assert_eq!(prepared.rust_packages["a/b/src/narrow.rs"], "a/b");
+}
+
+#[test]
+fn dependency_value_reads_share_the_defining_binding_in_both_passes() {
+    use rift_protocol::read::{EdgeDerivation, EdgeKind};
+    let target = local_alias_analysis(
+        &[
+            ("src/lib.rs", "pub mod imp; pub use crate::imp::FLAG;"),
+            (
+                "src/imp.rs",
+                "pub const FLAG: u8 = 1; pub trait NotValue {}",
+            ),
+        ],
+        "[package]\nname='serde_core'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n",
+    );
+    let manifest = "[package]\nname='serde'\nversion='1.0.228'\n[lib]\npath='src/lib.rs'\n[dependencies]\nserde_core='=1.0.228'\n";
+    let source = "fn take(_: u8) {} pub fn run() { let _ = serde_core::FLAG; take(serde_core::FLAG); let _ = serde_core::imp::FLAG; let _ = serde_core::MISSING; let _ = serde_core::imp::NotValue; }";
+    for admitted in [false, true, false] {
+        let analysis = external_alias_analysis(
+            target.publication(),
+            &[("src/lib.rs", source)],
+            manifest,
+            admitted,
+        );
+        let reads = analysis
+            .publication()
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kinds.contains(&EdgeKind::Reads) && edge.to.as_str().contains("/serde_core")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reads.len(), if admitted { 3 } else { 0 });
+        for edge in reads {
+            assert_eq!(edge.to.as_str(), "rift://symbol/rust/serde_core/imp#FLAG");
+            assert_eq!(edge.derivation, EdgeDerivation::Resolution);
+            assert!(edge.target_source.is_some());
+            assert_eq!(
+                edge.target_revision.as_ref(),
+                Some(&target.publication().revision)
+            );
+        }
+    }
+}

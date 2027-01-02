@@ -143,6 +143,35 @@ impl<'source> Namespaces<'source> {
         let mut mode = None;
         let mut constructor = None;
         for step in steps {
+            if *step == Step::Iterate {
+                let (container, iterated) = self.iterated_value(file, selected.written.1, work)?;
+                let written = self.written_container(file, container, work)?;
+                let mut references = if let Some(method) = iterated {
+                    match method {
+                        rift_syntax::RustIteratorMethod::Iter => vec![Reference::Shared],
+                        rift_syntax::RustIteratorMethod::IterMut => vec![Reference::Unique],
+                        rift_syntax::RustIteratorMethod::IntoIter => self
+                            .value_references(file, container, work)
+                            .known()?
+                            .to_vec(),
+                        _ => return None,
+                    }
+                } else {
+                    self.value_references(file, selected.written.1, work)
+                        .known()
+                        .unwrap_or_default()
+                        .to_vec()
+                };
+                let (element, inner, _) =
+                    self.element_type_at(written, &super::iterated::CONTAINERS, work)?;
+                references.extend(inner);
+                selected = PatternType {
+                    written: element,
+                    references,
+                    expression: false,
+                };
+                continue;
+            }
             self.normalize_pattern(&mut selected, &mut behind, work)?;
             match *step {
                 Step::Ref | Step::RefMut => {
@@ -199,7 +228,7 @@ impl<'source> Namespaces<'source> {
                     };
                 }
                 Step::Alternative { .. } => {}
-                Step::Payload(_) => return None,
+                Step::Iterate | Step::Payload { .. } => return None,
             }
         }
         self.normalize_pattern(&mut selected, &mut behind, work)?;
@@ -448,6 +477,69 @@ impl<'source> Namespaces<'source> {
         Some(PatternType::new(file, Source::Type(range)))
     }
 
+    /// The annotation selected by a tuple index. A tuple struct already has
+    /// ordered payloads for destructuring. A tuple has no named owner at all.
+    pub(super) fn numbered_field_type<'index>(
+        &'index self,
+        file: &'index File<'source>,
+        value: ByteRange,
+        work: &mut Work,
+    ) -> Option<Written<'index, 'source>> {
+        let (receiver, member) = file.text(value)?.rsplit_once('.')?;
+        let member = member.trim();
+        let position = member.parse::<u32>().ok()?;
+        if member.starts_with('+') || (member.len() > 1 && member.starts_with('0')) {
+            return None;
+        }
+        let receiver = subrange(file, value, receiver.trim_end())?;
+        if let Some(ReceiverOwner::Target(owner, declared)) =
+            self.receiver_owner(file, receiver, work)
+            && RustSymbolKind::Struct.matches(owner.symbol.kind)
+        {
+            if !self.is_read_in_own_crate(declared, owner) {
+                return None;
+            }
+            let field = self.pattern_payload(owner, (position, false))?.written;
+            let fields = field
+                .0
+                .facts
+                .rust_pattern_bindings(owner.symbol.name_range?);
+            let row = fields.get(usize::try_from(position).ok()?)?;
+            let [Step::Payload { visibility, .. }] = row.steps.as_slice() else {
+                return None;
+            };
+            let visibility = visibility.and_then(|range| field.0.text(range));
+            let source = self.module(file, value.start, work)?;
+            let namespace = self.module_of(owner, work)?;
+            if !super::namespace_visible(source, namespace, visibility) {
+                return None;
+            }
+            // Use the same parameter environment as a tuple-struct pattern.
+            // Keep the written references of concrete fields for method probing.
+            if let Some(written) = self.written_container(file, receiver, work) {
+                let mut behind = BehindAliases::new(written);
+                self.pattern_references(&mut behind, work)?;
+                self.enter_constructor(&mut behind, owner, work)?;
+                behind.written = field;
+                while behind.take_argument(work)? {}
+                return Some(behind.written);
+            }
+            return Some(field);
+        }
+        let written = if file.text(receiver)?.contains('.')
+            && self.initializer(file, receiver).unique().is_none()
+        {
+            let field = self.access(file, receiver, work)?;
+            self.field_type_text(field)?
+        } else {
+            self.written_container(file, receiver, work)?
+        };
+        let behind = self.type_behind(written, work)?;
+        let (declaration, range) = behind.written;
+        let tuple = PatternType::new(declaration, Source::Type(range));
+        Some(tuple_selection(&tuple, position, false)?.written)
+    }
+
     fn pattern_payload<'index>(
         &'index self,
         owner: Target<'source>,
@@ -464,7 +556,7 @@ impl<'source> Namespaces<'source> {
             position
         };
         let field = fields.get(at)?;
-        matches!(field.steps.as_slice(), [Step::Payload(_)]).then_some(())?;
+        matches!(field.steps.as_slice(), [Step::Payload { .. }]).then_some(())?;
         let Source::Type(range) = field.source else {
             return None;
         };

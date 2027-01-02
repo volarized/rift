@@ -1687,6 +1687,14 @@ mod tests {
     }
 
     fn rust_document(path: &ProjectPath, source: &str) -> SyntaxDocument {
+        rust_document_with_limits(path, source, SyntaxLimits::default())
+    }
+
+    fn rust_document_with_limits(
+        path: &ProjectPath,
+        source: &str,
+        limits: SyntaxLimits,
+    ) -> SyntaxDocument {
         let fixture_file_key_1 = rift_core::FileKey::released(
             concat!(module_path!(), "::rust_document").to_owned(),
             "1".to_owned(),
@@ -1701,7 +1709,7 @@ mod tests {
                     text: source,
                     identity: Some(&fixture_file_key_1),
                 },
-                SyntaxLimits::default(),
+                limits,
             )
             .expect("the Rust fixture parses")
     }
@@ -2104,6 +2112,33 @@ mod tests {
             fresh.rust_macro_invocation_ranges(INVOCATIONS_SOURCE, count - 1),
             None
         );
+    }
+
+    #[test]
+    fn custom_limits_keep_the_ranges_of_a_trait_with_empty_bounds() {
+        const SOURCE: &str = "#![allow(dead_code)]\npub trait T: where Self: Sized { fn open(&self); }\nfn run() { open!(); }\n";
+        let path = ProjectPath::new("src/lib.rs").expect("valid path");
+        let limits = SyntaxLimits::new(SOURCE.len(), 256, 64).expect("positive limits");
+        let document = rust_document_with_limits(&path, SOURCE, limits);
+        assert!(!document.has_errors());
+        let facts = document.facts();
+        assert!(facts.macro_invocation_ranges.0.get().is_some());
+        assert!(facts.inner_attribute_ranges.0.get().is_some());
+
+        let copy = facts.clone();
+        let calls = facts
+            .rust_macro_invocation_ranges(SOURCE, 1)
+            .expect("macro");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            copy.rust_macro_invocation_ranges(SOURCE, 1).as_deref(),
+            Some(calls.as_ref())
+        );
+        let attributes = facts
+            .rust_inner_attribute_ranges(SOURCE)
+            .expect("attribute");
+        assert_eq!(attributes.len(), 1);
+        assert_eq!(copy.rust_inner_attribute_ranges(SOURCE), Some(attributes));
     }
 
     #[test]

@@ -1118,3 +1118,77 @@ fn trait_object_and_opaque_receivers_keep_their_bound_ranges() {
         .collect::<Vec<_>>();
     assert_eq!(written, ["dyn Go", "impl Go + Other", "Box"]);
 }
+
+#[test]
+fn test_rust_break_values_keep_their_calls() {
+    use rift_syntax::StaticCallee::{Direct, Qualified};
+
+    let identity = rift_core::FileKey::released(
+        concat!(module_path!(), "::test_rust_break_values_keep_their_calls").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let path = ProjectPath::new("src/lib.rs").expect("path");
+
+    for (expression, expected) in [
+        (
+            "'found: { break 'found &mut list[size()]; }",
+            &[("size()", Direct)][..],
+        ),
+        ("loop { break &mut list[size()]; }", &[("size()", Direct)]),
+        (
+            "'found: { break 'found &raw mut list[size()]; }",
+            &[("size()", Direct)],
+        ),
+        (
+            "'found: { break 'found &mut Item { v: late() }; }",
+            &[("Item { v: late() }", Qualified), ("late()", Direct)],
+        ),
+        (
+            "'found: { break 'found [late(), late()]; }",
+            &[("late()", Direct), ("late()", Direct)],
+        ),
+        (
+            "'found: { break 'found <Item>::build(late()); }",
+            &[("<Item>::build(late())", Qualified), ("late()", Direct)],
+        ),
+        (
+            "'found: { break 'found &mut *make(list); }",
+            &[("make(list)", Direct)],
+        ),
+    ] {
+        let source = format!("fn run() {{ {expression}; following(); }}");
+        let document = RustSyntaxProvider::default()
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: &source,
+                    identity: Some(&identity),
+                },
+                SyntaxLimits::default(),
+            )
+            .expect("syntax");
+        assert!(!document.has_errors(), "{expression}");
+        let mut calls = document
+            .facts()
+            .static_facts()
+            .expect("static facts")
+            .calls()
+            .iter()
+            .collect::<Vec<_>>();
+        calls.sort_unstable_by_key(|call| call.range.start);
+        let actual = calls
+            .iter()
+            .map(|call| {
+                let start = usize::try_from(call.range.start).expect("call start");
+                let end = usize::try_from(call.range.end).expect("call end");
+                (&source[start..end], call.callee)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            [expected, &[("following()", Direct)]].concat(),
+            "{expression}"
+        );
+    }
+}

@@ -194,6 +194,12 @@ pub struct StaticRustFieldSite {
 /// One Rust operator between two operands, or in front of one, that a type can implement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticRustOperator {
+    /// The complete expression, including a closing index bracket.
+    pub range: ByteRange,
+    /// The original right operand, including any literal suffix.
+    pub argument: Option<ByteRange>,
+    /// Whether this expression forms part of a mutable place.
+    pub mutable: bool,
     /// The written operator.
     pub token: ByteRange,
     /// The expression the left or only operand has its value from.
@@ -1291,6 +1297,8 @@ pub struct StaticFactsParts {
     /// Rust `if` and `match` expressions a receiver or a local has its value from, in source
     /// order, with the expression each branch that gives a value takes it from.
     pub rust_branch_values: Vec<(ByteRange, Vec<ByteRange>)>,
+    /// Parsed argument expressions, parameter types and generic lists.
+    pub rust_lists: Vec<(ByteRange, Vec<ByteRange>)>,
     /// Rust operators with a readable left operand that is no literal.
     pub rust_operators: Vec<StaticRustOperator>,
     /// Rust pattern paths and complete annotations, retained before releasing the tree.
@@ -1386,6 +1394,7 @@ crate::extract::row_lists! {
         python_operations,
         closure_calls,
         rust_branch_values,
+        rust_lists,
         rust_operators,
         rust_pattern_bindings,
     } values {
@@ -2037,7 +2046,24 @@ impl StaticFacts {
         Some(&rows[at].1)
     }
 
-    /// Rust operators whose left operand is no literal and has a readable type.
+    /// The parsed generic arguments or parameters following this path.
+    #[must_use]
+    pub fn rust_generics(&self, path: ByteRange) -> Option<&[ByteRange]> {
+        let rows = &self.0.rust_lists;
+        let index = rows.partition_point(|(range, _)| range.start < path.end);
+        let (range, items) = rows.get(index)?;
+        (range.start == path.end).then_some(items)
+    }
+
+    /// The parsed parameter types of a function or arguments of a call.
+    #[must_use]
+    pub fn rust_list(&self, range: ByteRange) -> Option<&[ByteRange]> {
+        let rows = &self.0.rust_lists;
+        let index = rows.binary_search_by_key(&range, |row| row.0).ok()?;
+        Some(&rows[index].1)
+    }
+
+    /// The operators in source order.
     #[must_use]
     pub fn rust_operators(&self) -> &[StaticRustOperator] {
         &self.0.rust_operators
@@ -2458,7 +2484,9 @@ impl StaticFacts {
         let fields = self.python_initializers().iter();
         let paths = self.rust_uses().iter();
         let arguments = self.0.closure_calls.iter();
-        let arguments = arguments.chain(&self.0.rust_branch_values);
+        let arguments = arguments
+            .chain(&self.0.rust_branch_values)
+            .chain(&self.0.rust_lists);
         fields
             .map(|row| vector_capacity(&row.fields))
             .chain(paths.map(|row| vector_capacity(&row.path)))
@@ -2580,6 +2608,7 @@ impl StaticFacts {
             vector_capacity(&self.0.skippable),
             vector_capacity(&self.0.closure_calls),
             vector_capacity(&self.0.rust_branch_values),
+            vector_capacity(&self.0.rust_lists),
             vector_capacity(&self.0.rust_operators),
             vector_capacity(&self.0.rust_pattern_bindings),
         ]
@@ -2588,8 +2617,8 @@ impl StaticFacts {
         .saturating_add(self.retained_nested_bytes())
     }
 
-    fn validate_counts(&self, limits: &SyntaxLimits) -> Result<(), RiftError> {
-        let lengths = [
+    fn fact_counts(&self) -> impl Iterator<Item = usize> {
+        [
             self.commonjs_export()
                 .map_or(0, |export| export.initialized.len()),
             self.typescript_module_imports().len(),
@@ -2679,11 +2708,16 @@ impl StaticFacts {
             self.skippable().len(),
             self.closure_calls().len(),
             self.0.rust_branch_values.len(),
+            self.0.rust_lists.len(),
             self.rust_operators().len(),
             self.0.rust_pattern_bindings.len(),
-        ];
-        if lengths
-            .into_iter()
+        ]
+        .into_iter()
+    }
+
+    fn validate_counts(&self, limits: &SyntaxLimits) -> Result<(), RiftError> {
+        if self
+            .fact_counts()
             .any(|length| !limits.accepts_rows(length))
         {
             return errors::syntax::facts_count_exceeded().fail();
@@ -2726,10 +2760,12 @@ impl StaticFacts {
                 valid(*call) && valid(*argument) && contains(*call, *argument)
             })
             && self.0.rust_branch_values.is_sorted()
+            && self.0.rust_lists.is_sorted()
             && self
                 .closure_calls()
                 .iter()
                 .chain(&self.0.rust_branch_values)
+                .chain(&self.0.rust_lists)
                 .all(|(call, arguments)| {
                     valid(*call)
                         && limits.accepts_rows(arguments.len())
@@ -2804,7 +2840,15 @@ impl StaticFacts {
                         && operator.token.end <= value.start
                 }
             };
-            valid(operator.token) && valid(operator.left) && is_ordered
+            valid(operator.range)
+                && operator.range.encloses(operator.token)
+                && operator.range.encloses(operator.left)
+                && operator
+                    .argument
+                    .is_none_or(|value| valid(value) && operator.range.encloses(value))
+                && valid(operator.token)
+                && valid(operator.left)
+                && is_ordered
         })
     }
 
@@ -3573,7 +3617,21 @@ impl<'source> Capture<'source> {
             Grammar::Rust(kinds, ..) => {
                 #[cfg(test)]
                 ANCESTOR_VISITS.set(ANCESTOR_VISITS.get() + 1);
-                blocked |= syntax_element.is_error() || syntax_element.is_missing();
+                // An error at the root may still have complete items before the
+                // unfinished function. record_error marks the unread tail first.
+                let root_error = visited.enclosing(0).syntax_element().is_error();
+                blocked |= syntax_element.is_missing()
+                    || (syntax_element.is_error() && visited.position() != 0)
+                    || (root_error
+                        && self
+                            .facts
+                            .0
+                            .unsupported_bindings
+                            .first()
+                            .is_some_and(|tail| {
+                                u64::try_from(syntax_element.end_byte())
+                                    .is_ok_and(|end| end > tail.start)
+                            }));
                 if blocked || kinds.opaque(syntax_element) {
                     self.opaque.get_or_insert(depth);
                 }

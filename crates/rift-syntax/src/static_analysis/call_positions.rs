@@ -38,6 +38,30 @@ impl<'source> StaticCallLookup<'source> {
         self.positions.find(self.calls, range, false)
     }
 
+    /// The call that uses precisely this expression as its receiver.
+    #[must_use]
+    pub fn on_receiver(self, receiver: ByteRange) -> Option<&'source StaticCall> {
+        fn find<'s, T: Copy>(
+            calls: &'s [StaticCall],
+            rows: &[T],
+            receiver: ByteRange,
+            index: fn(T) -> usize,
+        ) -> Option<&'s StaticCall> {
+            let at =
+                rows.partition_point(|&row| calls[index(row)].callee_range.start < receiver.start);
+            let mut matching = rows[at..].iter().map(|&row| &calls[index(row)])
+                .take_while(|call| call.callee_range.start == receiver.start)
+                .filter(|call| matches!(call.callee, StaticCallee::Member { receiver: held, .. } if held == receiver));
+            let call = matching.next()?;
+            matching.next().is_none().then_some(call)
+        }
+        let start = self.positions.members_start;
+        match &self.positions.ordinals {
+            Ordinals::Compact(rows) => find(self.calls, &rows[start..], receiver, |i| i as usize),
+            Ordinals::Wide(rows) => find(self.calls, &rows[start..], receiver, |i| i),
+        }
+    }
+
     /// Finds member calls by their complete callee range.
     #[must_use]
     pub fn member(self, range: ByteRange) -> StaticCallMatch<'source> {

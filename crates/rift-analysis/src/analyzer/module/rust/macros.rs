@@ -1348,12 +1348,7 @@ pub(super) fn children<'a>(
     let configuration = configurations.file(file.path.as_str());
     // An ordinary use binds this file module. Its children need their own import.
     scope.registry_cfg_if = false;
-    let registry_cfg_if = configuration.registry_cfg_if()
-        && !file.syntax.symbols().iter().any(|symbol| {
-            symbol.container.is_none()
-                && symbol.name == RustMacroName::CFG_IF
-                && symbol.kind == RustSymbolKind::MODULE
-        });
+    let registry_cfg_if = configuration.registry_cfg_if() && allows_registry_path(file.syntax);
     let context = Context {
         inventory,
         originals,
@@ -1526,8 +1521,20 @@ fn top_level(file: &SelectedFile<'_>, range: ByteRange) -> bool {
 /// `use .. as cfg_if` other than the import of the cfg-if macro or crate itself, an
 /// `extern crate .. as cfg_if`, or a glob import, whose names are unknown. Missing facts
 /// count as such a name.
-fn binds_cfg_if(file: &SelectedFile<'_>, range: ByteRange) -> bool {
-    let Some(facts) = file.syntax.static_facts() else {
+pub(super) fn allows_registry_path(syntax: &rift_syntax::SyntaxFacts) -> bool {
+    !syntax.symbols().iter().any(|symbol| {
+        symbol.container.is_none()
+            && symbol.name == RustMacroName::CFG_IF
+            && symbol.kind == RustSymbolKind::MODULE
+    })
+}
+
+pub(super) fn binds_cfg_if(
+    syntax: &rift_syntax::SyntaxFacts,
+    source: &str,
+    range: ByteRange,
+) -> bool {
+    let Some(facts) = syntax.static_facts() else {
         return true;
     };
     let encloses = |scope: ByteRange| scope.start <= range.start && range.end <= scope.end;
@@ -1536,7 +1543,7 @@ fn binds_cfg_if(file: &SelectedFile<'_>, range: ByteRange) -> bool {
         .iter()
         .any(|imported| imported.glob && imported.scope.encloses(range))
         || facts.bindings().iter().any(|binding| {
-            let named = text_range(file.source, binding.name).is_none_or(|name| {
+            let named = text_range(source, binding.name).is_none_or(|name| {
                 name.strip_prefix("r#").unwrap_or(name) == RustMacroName::CFG_IF
             });
             named
@@ -1545,7 +1552,7 @@ fn binds_cfg_if(file: &SelectedFile<'_>, range: ByteRange) -> bool {
                     // The cfg-if crate's macro import binds only the macro namespace, and a
                     // group's `self` binds the crate `cfg_if` itself.
                     rift_syntax::StaticBindingKind::RustUse { path } => {
-                        !names_cfg_if(file, path, true)
+                        !names_cfg_if(syntax, source, path, true)
                     }
                     rift_syntax::StaticBindingKind::RustExternCrate { .. } => true,
                     _ => false,
@@ -1563,7 +1570,7 @@ fn cfg_if_macro_imports(file: &SelectedFile<'_>) -> Vec<ByteRange> {
             .filter_map(|binding| match binding.kind {
                 rift_syntax::StaticBindingKind::RustUse { path }
                     if text_range(file.source, binding.name) == Some(RustMacroName::CFG_IF)
-                        && names_cfg_if(file, path, false) =>
+                        && names_cfg_if(file.syntax, file.source, path, false) =>
                 {
                     Some(path)
                 }
@@ -1577,8 +1584,13 @@ fn cfg_if_macro_imports(file: &SelectedFile<'_>) -> Vec<ByteRange> {
 /// is `cfg_if::cfg_if` or `::cfg_if::cfg_if`, as in `use cfg_if::{self, cfg_if};`. With
 /// `itself`, the group's `self` that names the crate `cfg_if` counts too, as do `use cfg_if;`
 /// and `use ::cfg_if;`.
-fn names_cfg_if(file: &SelectedFile<'_>, leaf: ByteRange, itself: bool) -> bool {
-    let Some(imported) = file.syntax.static_facts().and_then(|facts| {
+fn names_cfg_if(
+    syntax: &rift_syntax::SyntaxFacts,
+    source: &str,
+    leaf: ByteRange,
+    itself: bool,
+) -> bool {
+    let Some(imported) = syntax.static_facts().and_then(|facts| {
         facts
             .rust_uses()
             .iter()
@@ -1588,7 +1600,7 @@ fn names_cfg_if(file: &SelectedFile<'_>, leaf: ByteRange, itself: bool) -> bool 
     };
     let mut written = Vec::new();
     for (index, part) in imported.path.iter().enumerate() {
-        let Some(part) = text_range(file.source, *part).and_then(tokens) else {
+        let Some(part) = text_range(source, *part).and_then(tokens) else {
             return false;
         };
         if index > 0 {
@@ -1653,7 +1665,8 @@ impl Context<'_, '_> {
                     .and_then(|tokens| tokens.range(*range))
                     .is_some_and(|invocation| {
                         chain::registry_path(&invocation).is_some()
-                            && (invocation.starts_with(&[":", ":"]) || !binds_cfg_if(file, *range))
+                            && (invocation.starts_with(&[":", ":"])
+                                || !binds_cfg_if(file.syntax, file.source, *range))
                     });
             let chain_name = if qualified {
                 Some(RustMacroName::CFG_IF)

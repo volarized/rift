@@ -15,6 +15,7 @@ type Inventory<'a> = BTreeMap<&'a str, &'a SelectedFile<'a>>;
 /// One logical module projection of a single checked physical source.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SharedRustModule {
+    package: Option<String>,
     module: SymbolAddress,
     provider_suffix: String,
     anchors: super::file_rows::FileAnchors,
@@ -46,6 +47,7 @@ impl SharedRustModule {
         )
         .with_shared_identity_anchors(Some(self.anchors), None)
         .with_module(Some(self.module))
+        .with_rust_package(self.package)
     }
 }
 
@@ -450,6 +452,7 @@ pub(super) fn project(
     let declarations = rows.declarations(input, file, (scope, &read, prelude), configurations);
     files.generate(path, &declarations);
     Some(SharedRustModule {
+        package: configurations.package().map(str::to_owned),
         module: module_identity(input, scope)?,
         provider_suffix: scope.join("::"),
         anchors: std::sync::Arc::clone(&declarations.declared),

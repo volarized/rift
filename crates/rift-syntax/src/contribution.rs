@@ -93,6 +93,7 @@ pub struct DocumentPlacement {
     scoped_identity_anchors: Option<Arc<ScopedIdentityAnchors>>,
     module: Option<SymbolAddress>,
     module_path: Vec<String>,
+    rust_package: Option<String>,
     aliases: Vec<PlacedAlias>,
     logical_declarations: BTreeMap<String, LogicalDeclaration>,
     /// Rust scopes where the crate replaces a prelude attribute macro.
@@ -176,6 +177,7 @@ impl DocumentPlacement {
             scoped_identity_anchors: None,
             module: None,
             module_path: Vec::new(),
+            rust_package: None,
             aliases: Vec::new(),
             logical_declarations: BTreeMap::new(),
             rust_replaced_scopes: RustReplacedScopes::default(),
@@ -269,6 +271,7 @@ impl DocumentPlacement {
                 .capacity()
                 .saturating_mul(std::mem::size_of::<String>()),
             self.module_path.iter().map(String::capacity).sum(),
+            self.rust_package.as_ref().map_or(0, String::capacity),
             anchors,
             scoped_anchors,
             mappings,
@@ -355,7 +358,7 @@ impl DocumentPlacement {
             anchors,
             scoped,
             self.module.as_ref().map(SymbolAddress::as_str),
-            &self.module_path,
+            (&self.module_path, &self.rust_package),
             aliases,
             declarations,
             (
@@ -424,6 +427,19 @@ impl DocumentPlacement {
     #[must_use]
     pub const fn shared_scoped_identity_anchors(&self) -> Option<&Arc<ScopedIdentityAnchors>> {
         self.scoped_identity_anchors.as_ref()
+    }
+
+    /// Records the manifest directory of the crate root that placed this file.
+    #[must_use]
+    pub fn with_rust_package(mut self, directory: Option<String>) -> Self {
+        self.rust_package = directory;
+        self
+    }
+
+    /// The directory of the manifest owning this Rust placement.
+    #[must_use]
+    pub fn rust_package(&self) -> Option<&str> {
+        self.rust_package.as_deref()
     }
 
     /// Supplies the established module of the document.
@@ -547,6 +563,7 @@ impl DocumentPlacement {
             && self.scoped_identity_anchors == other.scoped_identity_anchors
             && self.module == other.module
             && self.module_path == other.module_path
+            && self.rust_package == other.rust_package
             && self.logical_declarations == other.logical_declarations
             && self.rust_replaced_scopes == other.rust_replaced_scopes
     }
@@ -569,6 +586,7 @@ impl DocumentPlacement {
             scoped_identity_anchors,
             module,
             module_path,
+            rust_package,
             aliases,
             logical_declarations,
             rust_replaced_scopes,
@@ -580,6 +598,7 @@ impl DocumentPlacement {
             && *scoped_identity_anchors == other.scoped_identity_anchors
             && *module == other.module
             && *module_path == other.module_path
+            && *rust_package == other.rust_package
             && *logical_declarations == other.logical_declarations
             && *rust_replaced_scopes == other.rust_replaced_scopes
             && aliases.len() == other.aliases.len()

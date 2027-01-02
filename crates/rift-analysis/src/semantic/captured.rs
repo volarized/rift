@@ -1333,6 +1333,7 @@ fn placed_names(
                     namespace.scoped_anchors.remove(path),
                 )
                 .with_module(namespace.rust_modules.remove(path))
+                .with_rust_package(namespace.rust_packages.get(path).cloned())
                 .with_logical_declarations(namespace.mappings.remove(path).unwrap_or_default())
                 .with_aliases(aliases.remove(path).unwrap_or_default())
         })

@@ -31,6 +31,13 @@ impl Moved for StaticRustPatternStep {
                 branch: branch.moved(place)?,
                 count,
             },
+            Self::Payload {
+                position,
+                visibility,
+            } => Self::Payload {
+                position,
+                visibility: visibility.moved(place)?,
+            },
             Self::Constructor(range) => Self::Constructor(range.moved(place)?),
             Self::Field(range) => Self::Field(range.moved(place)?),
             other => other,
@@ -43,6 +50,8 @@ impl Moved for StaticRustPatternStep {
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub enum StaticRustPatternStep {
+    /// An element yielded by a for loop.
+    Iterate,
     /// One branch of an or-pattern, whose alternatives must bind the same names.
     Alternative {
         /// The entire or-pattern.
@@ -53,7 +62,12 @@ pub enum StaticRustPatternStep {
         count: u32,
     },
     /// An ordered constructor field retained at its declaration.
-    Payload(u32),
+    Payload {
+        /// The field position in its constructor.
+        position: u32,
+        /// The visibility modifier, when present.
+        visibility: Option<ByteRange>,
+    },
     /// Selects a tuple element, counting from either end around `..`.
     Tuple {
         /// The zero-based position from the selected end.
@@ -113,6 +127,7 @@ impl StaticRustPatternBinding {
             && valid(source)
             && self.steps.len() <= limit
             && self.steps.iter().all(|step| match step {
+                StaticRustPatternStep::Payload { visibility, .. } => visibility.is_none_or(valid),
                 Constructor(range) | Field(range) => valid(*range),
                 StaticRustPatternStep::Alternative {
                     pattern,
@@ -138,6 +153,7 @@ impl Kinds {
             self.parameter,
             self.conditional[0],
             self.conditional[1],
+            self.conditional[2],
         ]
         .contains(&element.kind_id())
             || element.has_error()
@@ -171,7 +187,12 @@ impl Kinds {
                 Some((source.get(start..end)?, binding.name))
             })
             .collect::<BTreeMap<_, _>>();
-        let mut pending = vec![(pattern, Vec::new())];
+        let steps = if element.kind_id() == self.conditional[2] {
+            vec![StaticRustPatternStep::Iterate]
+        } else {
+            Vec::new()
+        };
+        let mut pending = vec![(pattern, steps)];
         let mut rows = Vec::new();
         while let Some((node, steps)) = pending.pop() {
             if node.kind_id() == self.edge_macro {
@@ -183,7 +204,7 @@ impl Kinds {
                     rows.push(StaticRustPatternBinding {
                         name,
                         is_pattern: pattern.kind_id() != self.identifier
-                            || self.conditional[..2].contains(&element.kind_id()),
+                            || self.conditional[..3].contains(&element.kind_id()),
                         source: value,
                         steps,
                     });
@@ -201,6 +222,25 @@ impl Kinds {
         element: Node<'_>,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
+        // The named field itself can supply a receiver. Only its head, through
+        // references and grouping parentheses, names a declaration. The full
+        // annotation remains available for indexing, iteration and patterns.
+        if element.kind_id() == self.field_declaration {
+            if let Some(name) = element.child_by_field_id(self.name)
+                && let Some(head) = element
+                    .child_by_field_id(self.value_type)
+                    .and_then(|ty| self.named_type(ty))
+                && [self.type_identifier, self.scoped_type_identifier].contains(&head.kind_id())
+            {
+                facts.rust_pattern_bindings.push(StaticRustPatternBinding {
+                    name: byte_range(name)?,
+                    is_pattern: false,
+                    source: StaticRustPatternSource::Type(byte_range(head)?),
+                    steps: Vec::new(),
+                });
+            }
+            return Ok(());
+        }
         if self.functions[..2].contains(&element.kind_id()) {
             if let Some((name, annotation)) = element
                 .child_by_field_id(self.name)
@@ -232,8 +272,13 @@ impl Kinds {
         };
         let mut position = 0;
         let mut rows = Vec::new();
+        let mut visibility = None;
         for field in fields.named_children(&mut fields.walk()) {
-            if field.is_extra() || field.kind_id() == self.visibility_modifier {
+            if field.kind_id() == self.visibility_modifier {
+                visibility = Some(byte_range(field)?);
+                continue;
+            }
+            if field.is_extra() {
                 continue;
             }
             if field.kind_id() == self.attribute {
@@ -243,7 +288,10 @@ impl Kinds {
                 name: byte_range(name)?,
                 is_pattern: false,
                 source: StaticRustPatternSource::Type(byte_range(field)?),
-                steps: vec![StaticRustPatternStep::Payload(position)],
+                steps: vec![StaticRustPatternStep::Payload {
+                    position,
+                    visibility: visibility.take(),
+                }],
             });
             position += 1;
         }

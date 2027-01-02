@@ -577,3 +577,167 @@ fn a_function_a_macro_makes_leaves_the_rust_tables_of_the_last_publication() {
     assert_equals_cold(&after, &cold, "another name of the function a macro makes");
     assert!(!Arc::ptr_eq(&generated(&warm), &generated(&after)));
 }
+
+#[test]
+fn shared_calls_reread_only_the_features_of_the_compiling_crate() {
+    const LEFT: Text = (
+        "left/Cargo.toml",
+        "[package]\nname='left'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n[features]\nwide=[]\ndefault=['wide']\n",
+    );
+    const RIGHT: Text = (
+        "left/right/Cargo.toml",
+        "[package]\nname='right'\nversion='0.1.0'\n[features]\nwide=[]\n",
+    );
+    const WIDE: Text = (
+        "left/right/Cargo.toml",
+        "[package]\nname='right'\nversion='0.1.0'\n[features]\nwide=[]\ndefault=['wide']\n",
+    );
+    const ROOT: Text = ("Cargo.toml", "[workspace]\nmembers=['left','left/right']\n");
+    let files = tree(&[
+        (
+            "left/lib.rs",
+            r#"#[path="right/src/shared.rs"] pub mod shared;"#,
+        ),
+        ("left/right/src/lib.rs", "pub mod shared;"),
+        (
+            "left/right/src/shared.rs",
+            r#"pub fn wide(){} pub fn narrow(){}
+          #[cfg(feature="wide")] pub fn enabled(){wide();}
+          #[cfg(not(feature="wide"))] pub fn disabled(){narrow();}"#,
+        ),
+    ]);
+    let check = |view: &WorkspaceSemantics, right: &str| {
+        let mut found = view
+            .static_occurrences()
+            .filter(|row| row.role == rift_core::ReferenceRole::Call)
+            .map(|row| match &row.target {
+                rift_provider::NormalizedTarget::Symbol(target) => target.as_str(),
+                rift_provider::NormalizedTarget::Contribution(_) => "unresolved",
+            })
+            .collect::<Vec<_>>();
+        found.sort_unstable();
+        assert_eq!(found, ["rift://symbol/rust/left/shared#wide", right]);
+    };
+    let before = build(&files, &[ROOT, LEFT, RIGHT], 1, None);
+    check(&before, "rift://symbol/rust/right/shared#narrow");
+    let warm = build(&files, &[ROOT, LEFT, WIDE], 2, Some(&before));
+    let cold = build(&files, &[ROOT, LEFT, WIDE], 2, None);
+    assert_equals_cold(&warm, &cold, "projected package features changed");
+    check(&warm, "rift://symbol/rust/right/shared#wide");
+}
+
+#[test]
+fn shared_calls_follow_the_dependencies_of_the_compiling_crate() {
+    const ROOT: Text = ("Cargo.toml", "[workspace]\nmembers=['left','left/right']\n");
+    const LEFT: Text = (
+        "left/Cargo.toml",
+        "[package]\nname='left'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n[dependencies]\ndep={package='alpha',version='1'}\n",
+    );
+    const RIGHT: Text = (
+        "left/right/Cargo.toml",
+        "[package]\nname='right'\nversion='0.1.0'\n[dependencies]\ndep={package='beta',version='1'}\n",
+    );
+    const EDITED: Text = (
+        LEFT.0,
+        "[package]\nname='left'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n[dependencies]\ndep={package='gamma',version='1'}\n",
+    );
+    let files = tree(&[
+        (
+            "left/lib.rs",
+            r#"#[path="right/src/shared.rs"] pub mod shared;"#,
+        ),
+        ("left/right/src/lib.rs", "pub mod shared;"),
+        ("left/right/src/shared.rs", "pub fn run() { dep::go(); }"),
+    ]);
+    let check = |view: &WorkspaceSemantics, left: &str| {
+        let mut calls = view
+            .static_uses()
+            .filter(|row| row.callee.is_some())
+            .map(|row| {
+                let owner = row.owner.or(row.owner_module).expect("compiling crate");
+                let rift_provider::NormalizedTarget::Symbol(target) = row.target else {
+                    panic!("expected a dependency symbol");
+                };
+                (owner.path().module().join("/"), target.into_string())
+            })
+            .collect::<Vec<_>>();
+        calls.sort();
+        assert_eq!(
+            calls,
+            [
+                (
+                    "left/shared".to_owned(),
+                    format!("rift://symbol/rust/{left}#go")
+                ),
+                (
+                    "right/shared".to_owned(),
+                    "rift://symbol/rust/beta#go".to_owned()
+                ),
+            ]
+        );
+    };
+    let before = build(&files, &[ROOT, LEFT, RIGHT], 1, None);
+    check(&before, "alpha");
+    let warm = build(&files, &[ROOT, EDITED, RIGHT], 2, Some(&before));
+    let cold = build(&files, &[ROOT, EDITED, RIGHT], 2, None);
+    assert_equals_cold(&warm, &cold, "only the outer dependency changed");
+    check(&warm, "gamma");
+}
+
+#[test]
+fn a_discovered_target_keeps_its_features_when_another_file_becomes_shared() {
+    const MANIFESTS: &[Text] = &[
+        ("Cargo.toml", "[workspace]\nmembers=['a','a/b']\n"),
+        (
+            "a/Cargo.toml",
+            "[package]\nname='a'\nversion='0.1.0'\n[features]\nwide=[]\ndefault=['wide']\n",
+        ),
+        (
+            "a/b/Cargo.toml",
+            "[package]\nname='b'\nversion='0.1.0'\n[features]\nwide=[]\n",
+        ),
+    ];
+    let files = |root| {
+        tree(&[
+            ("a/src/lib.rs", root),
+            (
+                "a/tests/check.rs",
+                r#"#[path="../b/src/configured.rs"] mod configured;"#,
+            ),
+            ("a/b/src/lib.rs", "pub mod common;"),
+            ("a/b/src/common.rs", "pub struct Common;"),
+            (
+                "a/b/src/configured.rs",
+                r#"fn wide() {} fn narrow() {}
+            #[cfg(feature="wide")] fn enabled(){wide();}
+            #[cfg(not(feature="wide"))] fn disabled(){narrow();}"#,
+            ),
+        ])
+    };
+    let check = |view: &WorkspaceSemantics| {
+        let calls = view
+            .static_occurrences()
+            .filter(|row| row.role == rift_core::ReferenceRole::Call)
+            .map(|row| match &row.target {
+                rift_provider::NormalizedTarget::Symbol(target) => target.as_str(),
+                rift_provider::NormalizedTarget::Contribution(_) => "unresolved",
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(calls, ["rift://symbol/rust/check/configured#wide"]);
+    };
+    let before_files = files("pub fn helper() {}");
+    let before = build(&before_files, MANIFESTS, 1, None);
+    check(&before);
+    let after_files = files(r#"#[path="../b/src/common.rs"] pub mod other;"#);
+    let warm = build(&after_files, MANIFESTS, 2, Some(&before));
+    let cold = build(&after_files, MANIFESTS, 2, None);
+    assert_equals_cold(&warm, &cold, "first shared placement");
+    check(&warm);
+    let after = build(&before_files, MANIFESTS, 3, Some(&warm));
+    assert_equals_cold(
+        &after,
+        &build(&before_files, MANIFESTS, 3, None),
+        "last shared placement",
+    );
+    check(&after);
+}

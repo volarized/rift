@@ -115,6 +115,8 @@ terms! {
     Deref => "Deref",
     DerefMut => "DerefMut",
     Target => "Target",
+    Output => "Output",
+    Unwrap => "unwrap",
     Clone => "clone",
     Ops => "ops",
     Std(STD) => "std",
@@ -449,6 +451,9 @@ terms! {
     Neg => "neg",
     Not => "not",
     Deref => "deref",
+    DerefMut => "deref_mut",
+    Index => "index",
+    IndexMut => "index_mut",
 }
 
 impl RustOperator {
@@ -457,6 +462,7 @@ impl RustOperator {
     #[must_use]
     pub fn between(token: &str) -> Option<Self> {
         Some(match token {
+            "[" => Self::Index,
             "+" => Self::Add,
             "-" => Self::Sub,
             "*" => Self::Mul,
@@ -527,6 +533,9 @@ impl RustOperator {
             Self::Neg => "ops::Neg",
             Self::Not => "ops::Not",
             Self::Deref => "ops::Deref",
+            Self::DerefMut => "ops::DerefMut",
+            Self::Index => "ops::Index",
+            Self::IndexMut => "ops::IndexMut",
         }
     }
 
@@ -538,6 +547,61 @@ impl RustOperator {
             Self::Lt | Self::Le | Self::Gt | Self::Ge => "partial_cmp",
             _ => self.as_str(),
         }
+    }
+}
+
+terms! {
+    /// Built-in types used by literal operands and integer indexing.
+    RustPrimitive;
+    U8 => "u8",
+    U16 => "u16",
+    U32 => "u32",
+    U64 => "u64",
+    U128 => "u128",
+    Usize => "usize",
+    I8 => "i8",
+    I16 => "i16",
+    I32 => "i32",
+    I64 => "i64",
+    I128 => "i128",
+    Isize => "isize",
+    F32 => "f32",
+    F64 => "f64",
+    Bool => "bool",
+    Char => "char",
+    Str => "str",
+}
+
+impl RustPrimitive {
+    /// An explicitly typed literal. Unsuffixed numbers still need type inference.
+    #[must_use]
+    pub fn literal(text: &str) -> Option<Self> {
+        if matches!(
+            RustKeyword::parse(text),
+            Some(RustKeyword::True | RustKeyword::False)
+        ) {
+            return Some(Self::Bool);
+        }
+        if text.starts_with('\'') {
+            return Some(Self::Char);
+        }
+        if text.starts_with('"') {
+            return Some(Self::Str);
+        }
+        text.as_bytes().first()?.is_ascii_digit().then_some(())?;
+        let start = text.rfind(['u', 'i', 'f'])?;
+        if !text
+            .get(..start)?
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+        {
+            return None;
+        }
+        let primitive = Self::parse(text.get(start..)?)?;
+        if text.starts_with("0x") && matches!(primitive, Self::F32 | Self::F64) {
+            return None;
+        }
+        Some(primitive)
     }
 }
 

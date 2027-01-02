@@ -227,6 +227,153 @@ fn test_rust_grammar_resolves_attachment_syntax_element_kind_ids() {
 }
 
 #[test]
+fn test_rust_break_keeps_the_inclusive_range_as_its_value() {
+    let tree = parse(&rust_language(), "fn run() { loop { break ..=end(); } }");
+    let root = tree.root_node();
+    let syntax = root.to_sexp();
+    assert!(!root.has_error(), "{syntax}");
+    assert!(
+        syntax.contains("(break_expression (range_expression (call_expression"),
+        "{syntax}"
+    );
+}
+
+#[test]
+fn test_rust_break_keeps_values_that_start_with_doubled_punctuation() {
+    let language = rust_language();
+    for (value, kind) in [
+        ("&& x", "reference_expression"),
+        ("&&mut x", "reference_expression"),
+        ("|| f()", "closure_expression"),
+        ("<<T as A>::B>::make()", "call_expression"),
+    ] {
+        for (label, child) in [("", ""), (" 'a", " (label (identifier))")] {
+            let source = format!("fn run() {{ 'a: loop {{ break{label} {value}; }} }}");
+            let tree = parse(&language, &source);
+            let root = tree.root_node();
+            let syntax = root.to_sexp();
+            assert!(!root.has_error(), "{source}\n{syntax}");
+            let operand = format!("(break_expression{child} ({kind}");
+            assert!(syntax.contains(&operand), "{source}\n{syntax}");
+        }
+    }
+}
+
+#[test]
+fn test_rust_qualified_where_bound_keeps_ordinary_punctuation() {
+    let source = "fn run<T>() where for<'a> <&'a T as B>::C: D {}";
+    let tree = parse(&rust_language(), source);
+    let root = tree.root_node();
+    let syntax = root.to_sexp();
+    assert!(!root.has_error(), "{syntax}");
+    assert!(syntax.contains("(higher_ranked_trait_bound"), "{syntax}");
+    assert!(syntax.contains("(qualified_type"), "{syntax}");
+    assert!(syntax.contains("(reference_type"), "{syntax}");
+}
+
+#[test]
+fn test_python_comment_runs_read_a_linear_amount_of_input() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .expect("Python grammar");
+
+    let lines = 2_000;
+    for (name, middle) in [
+        ("unindented comments", "# comment\n".repeat(lines)),
+        ("indented comments", "    # comment\n".repeat(lines)),
+        (
+            "consecutive line continuations",
+            format!("    # before\n{}    # after\n", "\\\n".repeat(lines)),
+        ),
+    ] {
+        let source = format!("def example():\n    before()\n{middle}    after()\n");
+        let mut reads = 0;
+        // A short input chunk makes repeated lookahead through the same run
+        // observable regardless of the machine's parse speed.
+        let tree = parser
+            .parse_with_options(
+                &mut |offset, _| {
+                    reads += 1;
+                    &source.as_bytes()[offset..(offset + 32).min(source.len())]
+                },
+                None,
+                None,
+            )
+            .expect("comment run");
+        let root = tree.root_node();
+        assert!(!root.has_error());
+        let function = root.named_child(0).expect("function");
+        let body = function.child_by_field_name("body").expect("body");
+        let mut children = body.walk();
+        let last = body
+            .named_children(&mut children)
+            .last()
+            .expect("last statement");
+        assert_eq!(&source[last.byte_range()], "after()");
+        assert!(
+            reads < 8 * lines,
+            "{name}: {reads} input reads for {lines} lines"
+        );
+    }
+}
+
+#[test]
+fn test_python_comment_run_edits_keep_the_same_tree_as_a_fresh_parse() {
+    use tree_sitter::{InputEdit, Point};
+
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .expect("Python grammar");
+
+    for newline in ["\n", "\r\n"] {
+        let source = [
+            "def example():",
+            "\tbefore()",
+            "\t# inside",
+            "\x0c\t# replace",
+            "# less indented",
+            "\t# still inside",
+            "# at the end",
+        ]
+        .join(newline);
+        let mut previous = parser.parse(&source, None).expect("initial parse");
+        assert!(!previous.root_node().has_error());
+        let start = source.find("# replace").expect("comment");
+        let end = start + "# replace".len();
+        let replacement = "after()";
+        previous.edit(&InputEdit {
+            start_byte: start,
+            old_end_byte: end,
+            new_end_byte: start + replacement.len(),
+            start_position: Point::new(3, 2),
+            old_end_position: Point::new(3, 2 + "# replace".len()),
+            new_end_position: Point::new(3, 2 + replacement.len()),
+        });
+        let mut edited = source;
+        edited.replace_range(start..end, replacement);
+        let incremental = parser
+            .parse(&edited, Some(&previous))
+            .expect("incremental parse");
+        let fresh = parser.parse(&edited, None).expect("fresh parse");
+        let root = fresh.root_node();
+        assert!(!root.has_error());
+        assert_eq!(
+            incremental.root_node().to_sexp(),
+            root.to_sexp(),
+            "{newline:?}"
+        );
+        let function = root.named_child(0).expect("function");
+        let body = function.child_by_field_name("body").expect("body");
+        let mut children = body.walk();
+        assert!(body.named_children(&mut children).any(|node| {
+            node.kind() == "expression_statement" && &edited[node.byte_range()] == replacement
+        }));
+    }
+}
+
+#[test]
 fn test_javascript_grammar_uses_supported_abi() {
     assert_abi_in_runtime_window("JavaScript", &javascript_language());
 }

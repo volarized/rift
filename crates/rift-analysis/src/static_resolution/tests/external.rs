@@ -1301,3 +1301,84 @@ fn prefix_only_builtins_do_not_claim_bare_packages() {
         Some(&2)
     );
 }
+
+#[test]
+fn rust_reads_external_values_at_the_written_terminal() {
+    let source = r"
+use std::f64::consts::PI as circle;
+use serde_json::to_string as encode;
+pub fn run() {
+    let _ = circle;
+    let _ = std::f64::consts::PI;
+    let _ = encode;
+    let _ = renamed::FLAG;
+    let _ = Some;
+    let _ = std::mem::drop;
+    take(core::cmp::Ordering::Less);
+    let _ = encode(&1);
+}
+fn take(_: core::cmp::Ordering) {}
+fn shadowed(encode: u8) { let _ = encode; let circle = 1; let _ = circle; }
+";
+    let result = resolution("rust", &[("src/lib.rs", source)], &[("Cargo.toml", CARGO)]);
+    let reads = result
+        .external
+        .iter()
+        .filter(|row| row.role == ReferenceRole::Read)
+        .map(|row| {
+            let range = row.binding.range();
+            let start = usize::try_from(range.start()).expect("read start");
+            let end = usize::try_from(range.end()).expect("read end");
+            (&source[start..end], row.target.as_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reads,
+        [
+            ("circle", "rift://symbol/rust/std/f64/consts#PI"),
+            ("PI", "rift://symbol/rust/std/f64/consts#PI"),
+            ("Some", "rift://symbol/rust/core/option#Option/Some"),
+            ("drop", "rift://symbol/rust/std/mem#drop"),
+            ("Less", "rift://symbol/rust/core/cmp#Ordering/Less"),
+        ]
+    );
+    // Manifest selectors alone cannot establish encode or FLAG as values.
+    assert_eq!(result.omitted.get(&EdgeKind::Reads), Some(&2));
+    assert!(
+        targets(&result, ReferenceRole::Call).contains("rift://symbol/rust/serde_json#to_string")
+    );
+}
+
+#[test]
+fn rust_external_patterns_and_unproved_value_paths_are_counted_once() {
+    let source = r"
+pub fn check(v: Option<u8>) {
+    match v { Option::Some(_) => (), None => () }
+    let _ = missing::VALUE;
+    let _ = serde_json::Value::Null;
+    let _ = std::unknown::nested::VALUE;
+}
+pub fn glob() { use renamed::*; let _ = FLAG; }
+";
+    let result = resolution("rust", &[("src/lib.rs", source)], &[("Cargo.toml", CARGO)]);
+    assert_eq!(
+        targets(&result, ReferenceRole::Read),
+        BTreeSet::from([
+            "rift://symbol/rust/core/option#Option/Some",
+            "rift://symbol/rust/core/option#Option/None",
+        ])
+    );
+    // No publication establishes where the module path of serde_json::Value::Null ends.
+    assert_eq!(result.omitted.get(&EdgeKind::Reads), Some(&4));
+}
+
+#[test]
+fn rust_runtime_reads_require_the_terminal() {
+    let source = "fn read() { let _ = std::f64::consts::PI; let _ = std::f64::consts::MISSING; let _ = renamed::DOES_NOT_EXIST; let _ = std::mem::MISSING; }";
+    let result = resolution("rust", &[("src/lib.rs", source)], &[("Cargo.toml", CARGO)]);
+    assert_eq!(
+        targets(&result, ReferenceRole::Read),
+        BTreeSet::from(["rift://symbol/rust/std/f64/consts#PI"])
+    );
+    assert_eq!(result.omitted.get(&EdgeKind::Reads), Some(&3));
+}

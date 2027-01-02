@@ -143,7 +143,8 @@ impl<'source> Index<'source> {
             let Some(facts) = admitted_facts(document) else {
                 continue;
             };
-            let configuration = configurations.file(document.path.as_str());
+            let configuration =
+                configurations.for_file(document.path.as_str(), document.placement.rust_package());
             let file = File::new(document, facts, Some(&configuration), &admitted, &mut work);
             let Some(file) = file else {
                 break;
@@ -175,7 +176,7 @@ impl<'source> Index<'source> {
         }
         let configuration = configurations
             .get_or_init(|| RustConfigurations::new(&self.rust_input))
-            .file(path);
+            .for_file(path, primary.document.placement.rust_package());
         let admitted = |target| {
             Self::admitted_binding(
                 self.graph,
@@ -891,8 +892,47 @@ impl<'source> Index<'source> {
         }
     }
 
-    /// The edges from the container of each declaration, and those to the trait members that
-    /// methods override.
+    /// Local types own their implementations. When the self type belongs to
+    /// another owner or is a type parameter, the block itself owns the edges.
+    pub(in crate::static_resolution) fn rust_implementation_source(
+        &self,
+        file: &File<'source>,
+        written: ByteRange,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let rust = self.rust();
+        let name = file.text(written)?;
+        let header = file.target_at(written).filter(|target| {
+            RustSymbolKind::Impl.matches(target.symbol.kind) && rust.available(*target)
+        });
+        if file.conditional(written) || replaced_item_use(file, written) {
+            return None;
+        }
+        if let Binding::Found(binding) = file.binding(name, written.start, is_type_binding, work)
+            && binding.kind == StaticBindingKind::RustTypeParameter
+        {
+            return header;
+        }
+        // The grammar also calls a shadowed primitive a primitive.
+        if rift_syntax::RustPrimitive::parse(name).is_some()
+            && let Some(path) = rust.resolved_path(file, written.start, &[name], work)
+            && let Some(local) = rust.lookup(file, written.start, &path, Namespace::Type, work)
+        {
+            return Some(local);
+        }
+        if let Some(owner) = rust.edge_type_target(file, written, work) {
+            return Some(owner);
+        }
+        let header = header?;
+        if rift_syntax::RustPrimitive::parse(name).is_some()
+            || self.external_type(file, written, work).is_some()
+        {
+            return Some(header);
+        }
+        None
+    }
+
+    /// The edges from each container and to each overridden trait member.
     fn rust_declaration_edges(
         &self,
         file: &File<'source>,
@@ -925,12 +965,19 @@ impl<'source> Index<'source> {
             {
                 return edges;
             }
-            if written.is_none()
-                && let Some(parent) = self.rust().container(file, symbol, work)
-            {
-                edges.push(self.rust_edge(file, range, EdgeKind::Contains, parent, target));
+            if written.is_none() {
+                let parent = if let Some(block) = inherent_member(file, symbol) {
+                    self.rust_implementation_source(file, block.type_path, work)
+                } else {
+                    self.rust().container(file, symbol, work)
+                };
+                if let Some(parent) = parent {
+                    edges.push(self.rust_edge(file, range, EdgeKind::Contains, parent, target));
+                }
             }
-            if symbol.kinds.contains(&SymbolKind::Callable)
+            if (symbol.kinds.contains(&SymbolKind::Callable)
+                || RustSymbolKind::Constant.matches(symbol.kind)
+                || RustSymbolKind::TypeAlias.matches(symbol.kind))
                 && let Some(base) = self.rust().trait_member(file, symbol, work)
             {
                 edges.push(self.rust_edge(file, range, EdgeKind::Overrides, target, base));
@@ -1025,7 +1072,7 @@ fn qualifier_kind(target: Target<'_>) -> bool {
 }
 
 impl<'source> Namespaces<'source> {
-    fn access(
+    pub(super) fn access(
         &self,
         file: &File<'source>,
         range: ByteRange,
@@ -1180,6 +1227,11 @@ impl<'source> Namespaces<'source> {
         if !matches!(call, rift_syntax::StaticCallMatch::Missing) {
             return self.call_owner(file, call.unique()?, work);
         }
+        if let Some(operation) = super::operators::operation_at(file, range) {
+            let ((declaring, written), _) = self.operation_result(file, operation, work)?;
+            let (owner, declared) = self.edge_type_target_in_crate(declaring, written, work)?;
+            return Some(ReceiverOwner::Target(owner, declared));
+        }
         if let Some(branches) = file.facts.rust_branch_values(range) {
             return self.branches_owner(file, branches, work);
         }
@@ -1192,6 +1244,12 @@ impl<'source> Namespaces<'source> {
             };
         }
         if let Some((receiver, member)) = file.text(range)?.rsplit_once('.') {
+            if member.trim().starts_with(|c: char| c.is_ascii_digit()) {
+                let written = self.numbered_field_type(file, range, work)?;
+                let (declaring, ty) = self.type_behind(written, work)?.written;
+                let (owner, ended) = self.edge_type_target_in_crate(declaring, ty, work)?;
+                return (!structural_owner(owner)).then_some(ReceiverOwner::Target(owner, ended));
+            }
             let receiver = ByteRange {
                 start: range.start,
                 end: range
@@ -1333,7 +1391,15 @@ impl<'source> Namespaces<'source> {
         if let Some((owner, declared)) = self.cloned_owner(file, call, work) {
             return Some(ReceiverOwner::Target(owner, declared));
         }
-        let (callable, declared) = self.call_in_crate(file, call, work).or_else(|| {
+        let resolved = self.call_in_crate(file, call, work);
+        if resolved.is_none()
+            && let StaticCallee::Member { receiver, member } = call.callee
+            && rift_syntax::RustStdName::Unwrap.matches(file.text(member)?)
+            && file.facts.rust_list(call.range)?.is_empty()
+        {
+            return self.tried_owner(file, receiver, work);
+        }
+        let (callable, declared) = resolved.or_else(|| {
             if call.callee != StaticCallee::Unsupported {
                 return None;
             }
@@ -1345,7 +1411,10 @@ impl<'source> Namespaces<'source> {
         }
         // The declared type is read in the crate of the callable; its owner belongs to
         // the crate that type resolves in.
-        let returned = self.returned(declared, callable)?;
+        let Some(returned) = self.returned(declared, callable) else {
+            let written = self.written_return(declared, callable)?;
+            return self.generic_result(file, call, callable, written, work);
+        };
         let found = (returned.owner, returned.owner_crate(declared));
         let written = |_: &mut Work| self.written_return(declared, callable);
         self.behind_alias(found, written, work)
@@ -1555,9 +1624,6 @@ impl<'source> Namespaces<'source> {
         symbol: &SyntaxSymbol,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if let Some(implementation) = inherent_member(file, symbol) {
-            return self.edge_type_target(file, implementation.type_path, work);
-        }
         if let Some(container) = symbol.container.as_deref() {
             if let Some(target) = file
                 .parent_callable(symbol)
@@ -1574,7 +1640,7 @@ impl<'source> Namespaces<'source> {
         })
     }
 
-    fn trait_member(
+    pub(super) fn trait_member(
         &self,
         file: &File<'source>,
         symbol: &SyntaxSymbol,

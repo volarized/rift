@@ -72,7 +72,8 @@ impl RustModuleCache {
     /// declarations macros make in it, and its other module paths.
     pub(crate) fn adds_alike(&self, prepared: &PreparedModule, path: &str) -> bool {
         let held = &self.prepared;
-        held.rust_macro_items.get(path) == prepared.rust_macro_items.get(path)
+        held.rust_packages.get(path) == prepared.rust_packages.get(path)
+            && held.rust_macro_items.get(path) == prepared.rust_macro_items.get(path)
             && held.shared_rust_modules.get(path) == prepared.shared_rust_modules.get(path)
     }
 
@@ -120,6 +121,7 @@ impl RustModuleCache {
                     )
                 })
             });
+        let (packages, tracker) = prepared.rust_packages.get_heap_size_with_tracker(tracker);
         let (modules, tracker) = prepared.rust_modules.get_heap_size_with_tracker(tracker);
         let (outside, tracker) = prepared.outside_modules.get_heap_size_with_tracker(tracker);
         let (crates, tracker) = prepared.rust_crates.get_heap_size_with_tracker(tracker);
@@ -153,7 +155,7 @@ impl RustModuleCache {
         }
         (
             [
-                anchors, modules, outside, crates, bindings, aliases, exports,
+                anchors, modules, packages, outside, crates, bindings, aliases, exports,
             ]
             .into_iter()
             .fold(0, usize::saturating_add),
@@ -281,6 +283,7 @@ fn captured_products(prepared: &PreparedModule) -> PreparedModule {
     PreparedModule {
         anchors: prepared.anchors.clone(),
         rust_modules: prepared.rust_modules.clone(),
+        rust_packages: Arc::clone(&prepared.rust_packages),
         outside_modules: prepared.outside_modules.clone(),
         rust_crates: prepared.rust_crates.clone(),
         shared_rust_modules: prepared.shared_rust_modules.clone(),

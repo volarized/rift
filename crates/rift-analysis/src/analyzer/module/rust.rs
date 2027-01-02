@@ -51,29 +51,38 @@ pub(crate) fn chain_modules<'a>(
     source: &'a str,
     syntax: &SyntaxFacts,
     configuration: Option<&configuration::Configuration<'_>>,
-) -> BTreeMap<&'a str, Option<bool>> {
+) -> BTreeMap<&'a str, configuration::Admission> {
     let mut modules = BTreeMap::new();
     let Some(limits) = syntax.syntax_limits() else {
         return modules;
     };
+    let registry = configuration.is_some_and(configuration::Configuration::registry_cfg_if)
+        && macros::allows_registry_path(syntax);
     for (range, _, _) in syntax.macro_invocations().unwrap_or_default() {
         let Some(tokens) = macros::chain::token_texts(source, *range, limits) else {
             continue;
         };
-        let Some(chain) = macros::chain::modules(&tokens, limits.syntax_depth_max()) else {
+        let named = if registry {
+            macros::chain::registry_path(&tokens)
+                .filter(|_| {
+                    tokens.starts_with(&[":", ":"]) || !macros::binds_cfg_if(syntax, source, *range)
+                })
+                .unwrap_or(&tokens)
+        } else {
+            &tokens
+        };
+        let Some(chain) = macros::chain::modules(named, limits.syntax_depth_max()) else {
             continue;
         };
         for (name, condition) in chain {
-            let admitted =
-                configuration.and_then(|configuration| configuration.condition(&condition));
+            let admitted = configuration
+                .map_or_else(configuration::Admission::default, |configuration| {
+                    configuration.conditions(&condition)
+                });
             modules
                 .entry(name)
-                .and_modify(|status| {
-                    *status = match (*status, admitted) {
-                        (Some(true), _) | (_, Some(true)) => Some(true),
-                        (Some(false), Some(false)) => Some(false),
-                        _ => None,
-                    }
+                .and_modify(|status: &mut configuration::Admission| {
+                    *status = status.either(admitted);
                 })
                 .or_insert(admitted);
         }
@@ -107,9 +116,14 @@ pub(super) fn prepare_with(
         return super::PreparedModule::default();
     };
     let originals = original_sources(input);
-    let configurations = configuration::Configurations::new(input);
+    let targets = if input.namespace().is_local() {
+        cargo_targets(input, &inventory)
+    } else {
+        CargoTargets::default()
+    };
+    let mut configurations = configuration::Configurations::new(input);
     let Some((assigned, pending, targets, root, crate_preludes, walks)) =
-        library_roots_pending(input, &inventory, &configurations)
+        library_roots_pending(input, &inventory, &mut configurations, targets)
     else {
         return super::PreparedModule::default();
     };
@@ -138,6 +152,7 @@ pub(super) fn prepare_with(
         (&configurations, &crate_preludes),
         (&mut files, &mut *rows),
     );
+    configurations.primary = std::sync::Arc::new(files.packages);
     let covered = covered(&assigned, &shared_rust_modules);
     let kept = kept_placements(input, &assigned, &shared_rust_modules);
     let rust_modules = place_implementations(
@@ -159,6 +174,7 @@ pub(super) fn prepare_with(
         rust_macro_expansions: files.expansions,
         rust_replaced_scopes: files.replaced,
         rust_modules,
+        rust_packages: std::sync::Arc::clone(&configurations.primary),
         shared_rust_modules,
         ..Default::default()
     };
@@ -169,7 +185,7 @@ pub(super) fn prepare_with(
         input,
         selected,
         (&files.requested, &files.globs),
-        (&assigned, &admitted),
+        (&assigned, &admitted, &configurations),
         &mut prepared,
         rows,
     );
@@ -455,6 +471,7 @@ impl ModuleWalk {
                 WalkAdded::Target(in_targets) => self.in_targets = in_targets,
                 WalkAdded::Assigned(path) => {
                     self.assigned.remove(&path);
+                    self.files.packages.remove(&path);
                 }
                 WalkAdded::Projected(path, namespace) => {
                     if let Some(projections) = self.projected.get_mut(&path) {
@@ -534,6 +551,7 @@ impl ModuleWalk {
         namespace: &[String],
         (directory, scope): (&str, &macros::Scope),
         library: bool,
+        walk: usize,
     ) -> bool {
         if self.in_targets
             && self
@@ -547,7 +565,7 @@ impl ModuleWalk {
         if projections.contains_key(namespace) {
             return false;
         }
-        let placed = (directory.to_owned(), scope.clone(), library);
+        let placed = (directory.to_owned(), scope.clone(), library, walk);
         projections.insert(namespace.to_vec(), placed);
         self.journal
             .add(|| WalkAdded::Projected(path.to_owned(), namespace.to_vec()));
@@ -702,6 +720,8 @@ impl ModuleWalk {
                 self.refuse();
                 continue;
             }
+            let scoped = configurations.for_walk(walk);
+            let configurations = &scoped;
             self.routes.enter(walk, &path, &namespace);
             if retraced {
                 if !self.retrace(
@@ -732,7 +752,7 @@ impl ModuleWalk {
                     .syntax_limits()
                     .map_or(0, rift_syntax::SyntaxLimits::syntax_depth_max);
                 if namespace.len() > depth_max
-                    || !self.project(&path, &namespace, (&directory, &scope), library)
+                    || !self.project(&path, &namespace, (&directory, &scope), library, walk)
                 {
                     continue;
                 }
@@ -778,6 +798,9 @@ impl ModuleWalk {
                 ),
                 configurations,
             );
+            if let Some(package) = configurations.package() {
+                self.files.packages.insert(path.clone(), package.to_owned());
+            }
             self.files.retain(&path, &declarations);
             self.depend(&path, &read.children);
             let queued = WalkSteps::time(&mut rows.times.queue, || {
@@ -898,6 +921,7 @@ enum FileAdded {
 
 /// What the module walk collects from each file it reaches.
 struct FileProducts {
+    packages: BTreeMap<String, String>,
     anchors: super::Anchors,
     macro_items: BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
     expansions: BTreeMap<SymbolAddress, super::RustMacroExpansion>,
@@ -912,6 +936,7 @@ impl FileProducts {
     /// The products of a walk that reached no file.
     fn new() -> Self {
         Self {
+            packages: BTreeMap::new(),
             anchors: super::Anchors::new(),
             macro_items: BTreeMap::new(),
             expansions: BTreeMap::new(),
@@ -1698,7 +1723,9 @@ fn target_paths(
     let mut reached = reached_files(
         input,
         (inventory, originals, &configurations),
-        cargo_targets(input, inventory).into_keys(),
+        cargo_targets(input, inventory)
+            .into_iter()
+            .map(|(path, target)| (path, target.package)),
         rows,
     );
     reached.retain(|path| !assigned.contains_key(path));
@@ -1721,22 +1748,22 @@ fn reached_files(
         &Originals<'_>,
         &configuration::Configurations<'_>,
     ),
-    roots: impl IntoIterator<Item = String>,
+    roots: impl IntoIterator<Item = (String, String)>,
     rows: &mut FileRows<'_>,
 ) -> std::collections::BTreeSet<String> {
     let mut read = std::collections::BTreeSet::new();
     let mut pending = roots
         .into_iter()
-        .map(|root| {
+        .map(|(root, package)| {
             let directory = root_directory(&root);
-            (root, directory)
+            (root, directory, package)
         })
         .collect::<VecDeque<_>>();
-    while let Some((path, directory)) = pending.pop_front() {
+    while let Some((path, directory, package)) = pending.pop_front() {
         let Some(file) = inventory.get(path.as_str()) else {
             continue;
         };
-        if !read.insert((path.clone(), directory.clone()))
+        if !read.insert((path.clone(), directory.clone(), package.clone()))
             || !original_source_is_valid(file, originals)
         {
             continue;
@@ -1745,13 +1772,13 @@ fn reached_files(
             (file, &directory),
             inventory,
             input.syntax(),
-            configurations,
+            &configurations.in_package(&package),
         ) {
             let child_directory = child.directory().to_owned();
-            pending.push_back((child.path, child_directory));
+            pending.push_back((child.path, child_directory, package.clone()));
         }
     }
-    read.into_iter().map(|(path, _)| path).collect()
+    read.into_iter().map(|(path, ..)| path).collect()
 }
 
 /// The files the module tree of the target root `root` reaches through `mod` items, read
@@ -1836,13 +1863,13 @@ fn contested_modules(
     rows: &mut FileRows<'_>,
 ) -> Contested {
     let mut modules = Contested::new();
-    targets.retain(|(root, namespace, ..)| {
+    targets.retain(|(root, namespace, _, _, _, walk)| {
         if work.spent() {
             return !work.closing();
         }
         let reached = reached_modules(
             input,
-            (inventory, originals, configurations),
+            (inventory, originals, &configurations.for_walk(*walk)),
             (root, namespace),
             work,
             rows,
@@ -1915,12 +1942,12 @@ fn projections(
             let file = inventory.get(path.as_str())?;
             let placed = scopes
                 .into_iter()
-                .map(|(scope, (directory, textual, library))| {
+                .map(|(scope, (directory, textual, library, walk))| {
                     shared::project(
                         input,
                         (file, &path, &scope, (&directory, textual), library),
                         (inventory, originals),
-                        preludes,
+                        (&preludes.0.for_walk(walk), preludes.1),
                         (&mut *files, &mut *rows),
                     )
                 })
@@ -1932,7 +1959,7 @@ fn projections(
 
 /// The module paths each projected file is reached under, with the folder its `mod` items
 /// are read in, the textual scope and the library flag of the walk that reached it there.
-type Projected = BTreeMap<String, BTreeMap<Vec<String>, (String, macros::Scope, bool)>>;
+type Projected = BTreeMap<String, BTreeMap<Vec<String>, (String, macros::Scope, bool, usize)>>;
 
 /// Kinds of Cargo targets other than a library and the build script: the manifest array
 /// that declares them, the folder Cargo discovers them in, and the package key that turns
@@ -2150,16 +2177,32 @@ fn crate_prelude(
 fn library_roots_pending(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-    configurations: &configuration::Configurations<'_>,
+    configurations: &mut configuration::Configurations<'_>,
+    targets: CargoTargets,
 ) -> Option<LibraryRoots> {
     let mut assigned = BTreeMap::new();
     let mut pending = VecDeque::new();
     let mut preludes = BTreeMap::<String, rift_syntax::RustPreludeMacros>::new();
-    let queued = |root: String, name: String, walk: usize, preludes: &mut BTreeMap<_, _>| {
+    let libraries = input
+        .cargo_manifests()
+        .iter()
+        .filter_map(|manifest| {
+            let (_, _, root) = manifest.library()?;
+            Some((root?, manifest.directory().to_owned()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut queued = |root: String,
+                      name: String,
+                      walk: usize,
+                      package: Option<&str>,
+                      preludes: &mut BTreeMap<_, _>| {
+        if let Some(directory) = package {
+            configurations.register(walk, directory);
+        }
         let (namespace, directory, library) = crate_root(input, &root, name)?;
         let file = inventory.get(root.as_str());
         let scope = file.map_or_else(macros::Scope::default, |file| {
-            macros::Scope::crate_root(file, &configurations.file(root.as_str()))
+            macros::Scope::crate_root(file, &configurations.for_walk(walk).file(root.as_str()))
         });
         if let Some(facts) = file.and_then(|file| file.syntax.static_facts())
             && let Some(name) = namespace.first()
@@ -2174,7 +2217,8 @@ fn library_roots_pending(
     let mut walk = 0;
     for (root, name) in selected_libraries(input, inventory) {
         walk += 1;
-        let Some(root) = queued(root, name, walk, &mut preludes) else {
+        let package = libraries.get(&root).map(String::as_str);
+        let Some(root) = queued(root, name, walk, package, &mut preludes) else {
             continue;
         };
         if assigned.insert(root.0.clone(), root.1.clone()).is_some() {
@@ -2182,43 +2226,49 @@ fn library_roots_pending(
         }
         pending.push_back(root);
     }
-    let targets = selected_targets(input, inventory)
-        .into_iter()
-        .filter_map(|(root, name)| {
+    let mut pending_targets = Pending::new();
+    for (root, target) in targets {
+        for name in target.crates {
             walk += 1;
-            queued(root, name, walk, &mut preludes)
-        })
-        .collect();
+            if let Some(entry) = queued(
+                root.clone(),
+                name,
+                walk,
+                Some(&target.package),
+                &mut preludes,
+            ) {
+                pending_targets.push_back(entry);
+            }
+        }
+    }
     let package_root = pending
         .front()
         .filter(|_| matches!(input.namespace(), SymbolNamespace::Package { .. }))
         .map(|(path, ..)| path.clone());
     let walks = PackageWalks::of(input, &assigned);
-    Some((assigned, pending, targets, package_root, preludes, walks))
+    Some((
+        assigned,
+        pending,
+        pending_targets,
+        package_root,
+        preludes,
+        walks,
+    ))
 }
 
 /// The roots of the Cargo targets other than a library that establish a namespace, with
 /// their crate names: those of a project only, as a dependency and the runtime publish
 /// their libraries.
-fn selected_targets<File>(
-    input: &ModulePlacementInput<'_>,
-    inventory: &BTreeMap<&str, File>,
-) -> Vec<(String, String)> {
-    match input.namespace() {
-        SymbolNamespace::Local
-        | SymbolNamespace::NamedLocal { .. }
-        | SymbolNamespace::ProfileLocal { .. }
-        | SymbolNamespace::NamedProfileLocal { .. } => cargo_targets(input, inventory)
-            .into_iter()
-            .flat_map(|(root, target)| {
-                target
-                    .crates
-                    .into_iter()
-                    .map(move |name| (root.clone(), name))
-            })
-            .collect(),
-        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. } => Vec::new(),
-    }
+fn selected_targets(targets: CargoTargets) -> Vec<(String, String)> {
+    targets
+        .into_iter()
+        .flat_map(|(root, target)| {
+            target
+                .crates
+                .into_iter()
+                .map(move |name| (root.clone(), name))
+        })
+        .collect()
 }
 
 /// The roots [`selected_targets`] finds in the tree of a request, which holds the files
@@ -2262,7 +2312,7 @@ fn target_roots(
         .iter()
         .map(|path| (path.as_str(), path))
         .collect::<BTreeMap<_, _>>();
-    Ok(selected_targets(input, &inventory))
+    Ok(selected_targets(cargo_targets(input, &inventory)))
 }
 
 fn crate_root(
@@ -2452,7 +2502,9 @@ fn module_paths(
             prefix.push_str(name);
             source_identifier(name).is_none()
                 || !symbols.get(prefix.as_str()).is_some_and(|parent| {
-                    module_has_default_path(parent) && parent.body_range.is_some()
+                    !invalid.contains(&parent.item_range)
+                        && module_has_default_path(parent)
+                        && parent.body_range.is_some()
                 })
         }) {
             continue;
@@ -2469,30 +2521,7 @@ fn module_paths(
             continue;
         };
         let written = path.is_some();
-        let candidates = if let Some(path) = path {
-            let parent = if local.len() == 1 {
-                folder(file.path.as_str()).to_owned()
-            } else {
-                let inline = local[..local.len() - 1].join("/");
-                if directory.is_empty() {
-                    inline
-                } else {
-                    format!("{directory}/{inline}")
-                }
-            };
-            rift_syntax::RustModulePath::source_file(&parent, &path)
-                .map(|path| path.as_str().to_owned())
-                .into_iter()
-                .collect()
-        } else {
-            let relative = local.join("/");
-            let stem = if directory.is_empty() {
-                relative
-            } else {
-                format!("{directory}/{relative}")
-            };
-            vec![format!("{stem}.rs"), format!("{stem}/mod.rs")]
-        };
+        let candidates = module_candidates(file.path.as_str(), directory, &local, path);
         let admitted = candidates
             .iter()
             .filter(|path| ProjectPath::new(path.as_str()).is_ok() && contains(path.as_str()))
@@ -2506,6 +2535,38 @@ fn module_paths(
         }
     }
     children
+}
+
+fn module_candidates(
+    file: &str,
+    directory: &str,
+    local: &[String],
+    path: Option<String>,
+) -> Vec<String> {
+    if let Some(path) = path {
+        let parent = if local.len() == 1 {
+            folder(file).to_owned()
+        } else {
+            let inline = local[..local.len() - 1].join("/");
+            if directory.is_empty() {
+                inline
+            } else {
+                format!("{directory}/{inline}")
+            }
+        };
+        rift_syntax::RustModulePath::source_file(&parent, &path)
+            .map(|path| path.as_str().to_owned())
+            .into_iter()
+            .collect()
+    } else {
+        let relative = local.join("/");
+        let stem = if directory.is_empty() {
+            relative
+        } else {
+            format!("{directory}/{relative}")
+        };
+        vec![format!("{stem}.rs"), format!("{stem}/mod.rs")]
+    }
 }
 
 /// Scopes of `syntax` where an attribute whose prelude macro `prelude` replaces expands
@@ -2667,7 +2728,11 @@ fn file_anchors(
         if symbol.qualified_name != base {
             continue;
         }
-        let structural = symbol.is_rust_structural_impl();
+        // A bound can contain a qualified path. Keep the whole implementation
+        // header in one component, as for a structural self type.
+        let structural = symbol.is_rust_structural_impl()
+            || (RustSymbolKind::Impl.matches(symbol.kind)
+                && (symbol.name.starts_with("impl<") || symbol.name.starts_with("impl ")));
         let names = if structural {
             let mut names = match symbol.container.as_deref() {
                 Some(container) => written_owner(container, &owners),
@@ -2975,7 +3040,11 @@ fn local_exports(
     input: &ModulePlacementInput<'_>,
     selected: &[super::SelectedFile<'_>],
     (requested, globs): (&[(Vec<String>, macros::Export)], &reexports::Globs),
-    (assigned, admitted): (&AssignedModules, &AdmittedModules),
+    (assigned, admitted, configurations): (
+        &AssignedModules,
+        &AdmittedModules,
+        &configuration::Configurations<'_>,
+    ),
     prepared: &mut super::PreparedModule,
     rows: &mut FileRows<'_>,
 ) {
@@ -2985,13 +3054,12 @@ fn local_exports(
         return;
     };
     let (mut work, mut export_paths) = (0usize, ExportPaths::default());
-    let configurations = configuration::Configurations::new(input);
     let files = selected
         .iter()
         .map(|file| (file.path.as_str(), file))
         .collect::<BTreeMap<_, _>>();
     let modules = Modules {
-        configurations: &configurations,
+        configurations,
         admitted,
     };
     if requested.is_empty() && globs.is_empty() {
@@ -3122,7 +3190,15 @@ const fn first(range: rift_syntax::ByteRange) -> rift_syntax::ByteRange {
     }
 }
 
-impl Modules<'_, '_> {
+impl<'configuration> Modules<'configuration, '_> {
+    fn configuration(
+        &self,
+        file: &super::SelectedFile<'_>,
+    ) -> configuration::Configuration<'configuration> {
+        let path = file.path.as_str();
+        self.configurations.file(path)
+    }
+
     /// The admission of the declarations that reach the module file at `path`; a file no
     /// ordinary item declares is admitted.
     fn reached(&self, path: &str) -> Admission {
@@ -3144,7 +3220,7 @@ impl Modules<'_, '_> {
         file: &super::SelectedFile<'_>,
         symbol: &rift_syntax::SyntaxSymbol,
     ) -> Option<bool> {
-        let configuration = self.configurations.file(file.path.as_str());
+        let configuration = self.configuration(file);
         let declared = |range| configuration.admission(file.syntax, file.source, first(range));
         let mut item = declared(symbol.item_range).inside(self.reached(file.path.as_str()));
         if let Some(body) = symbol.body_range {
@@ -3167,8 +3243,7 @@ impl Modules<'_, '_> {
         file: &super::SelectedFile<'_>,
         range: rift_syntax::ByteRange,
     ) -> Option<bool> {
-        self.configurations
-            .file(file.path.as_str())
+        self.configuration(file)
             .admission(file.syntax, file.source, range)
             .inside(self.reached(file.path.as_str()))
             .admitted()

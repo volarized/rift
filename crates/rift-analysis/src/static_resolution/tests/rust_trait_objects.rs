@@ -297,3 +297,48 @@ fn an_object_alias_with_an_inherent_method_gives_no_trait_edge() {
     );
     assert!(calls(&source, "x.go()").is_empty());
 }
+
+#[test]
+fn an_object_alias_competes_only_on_its_own_trait_and_member() {
+    for (implementation, expected) in [
+        ("", true),
+        ("impl Obj { fn other(&self) {} }", true),
+        ("impl Obj {fn go(&self){}}", false),
+    ] {
+        for ty in ["Obj", "dyn Go"] {
+            let source =
+                format!("{GO} type Obj=dyn Go; {implementation} fn run(x:&{ty}){{ x.go(); }}");
+            assert_eq!(
+                calls(&source, "x.go()"),
+                expected
+                    .then(|| format!("{ROOT}#Go/go"))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn object_alias_competition_requires_the_same_auto_traits_and_lifetime() {
+    for (alias, receiver, conflict) in [
+        ("dyn Go + Send", "dyn Go", false),
+        ("dyn Go + Send", "(dyn Go + Send)", true),
+        ("dyn Go + Send + Sync", "(dyn Go + Sync + Send)", true),
+        ("dyn Go + 'static", "(dyn Go + 'static)", true),
+        ("dyn Go + 'static", "(dyn Go + 'a)", false),
+    ] {
+        let source = format!(
+            "{GO} type Obj={alias}; impl Obj {{fn go(&self){{}}}} fn run<'a>(x:&'a {receiver}){{x.go();}}"
+        );
+        assert_eq!(
+            calls(&source, "x.go()"),
+            (!conflict)
+                .then(|| format!("{ROOT}#Go/go"))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "{source}"
+        );
+    }
+}

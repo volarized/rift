@@ -87,10 +87,14 @@ enum Build {
     Test,
 }
 
+#[derive(Clone)]
 pub(crate) struct Configurations<'input> {
+    package: Option<String>,
+    walks: Arc<BTreeMap<usize, String>>,
+    pub(super) primary: Arc<BTreeMap<String, String>>,
     build: Build,
     manifests: Arc<CargoManifests>,
-    captured: Option<(&'input str, BTreeSet<&'input str>)>,
+    captured: Option<(&'input str, Arc<BTreeSet<&'input str>>)>,
     target: Option<RustTarget>,
     depth: usize,
 }
@@ -141,14 +145,27 @@ impl ManifestConfiguration {
     ) -> Self {
         let package = metadata.package.as_ref();
         // The ancestor walk removes one path segment per step, under the source path bound.
-        let edition = package.and_then(|package| {
-            Configurations::workspace_edition(directory, package, manifests, &mut || {}).1
-        });
-        let registry_cfg_if = matches!(
-            namespace,
-            SymbolNamespace::Package { manager, registry, .. }
-                if manager == "cargo" && registry == "crates.io"
-        ) && metadata.registry_cfg_if(edition);
+        let (workspace, edition) = package
+            .map(|package| {
+                Configurations::workspace_edition(directory, package, manifests, &mut || {})
+            })
+            .unwrap_or_default();
+        let project = namespace.is_local()
+            && workspace.is_none_or(|(root, _)| {
+                manifests
+                    .at(root)
+                    .and_then(CargoManifest::table)
+                    .is_some_and(|table| {
+                        !table.contains_key("patch") && !table.contains_key("replace")
+                    })
+            });
+        let registry_cfg_if = (project
+            || matches!(
+                namespace,
+                SymbolNamespace::Package { manager, registry, .. }
+                    if manager == "cargo" && registry == "crates.io"
+            ))
+            && metadata.registry_cfg_if(edition);
         // Cargo reads a manifest that names no edition as edition 2015.
         let global_paths_are_crate_rooted = package
             .is_some_and(|package| !package.contains_key("edition"))
@@ -370,9 +387,12 @@ impl<'input> Configurations<'input> {
                 .as_str()
                 .rsplit_once('/')
                 .map_or("", |(parent, _)| parent);
-            (parent, flags.iter().copied().collect())
+            (parent, Arc::new(flags.iter().copied().collect()))
         });
         Self {
+            package: None,
+            walks: Arc::default(),
+            primary: Arc::default(),
             build: if input.namespace().is_local() {
                 Build::Project
             } else {
@@ -385,8 +405,45 @@ impl<'input> Configurations<'input> {
         }
     }
 
+    /// The walk ordinal stays with every child, even when two Cargo
+    /// targets have the same crate name.
+    pub(super) fn register(&mut self, walk: usize, directory: &str) {
+        Arc::make_mut(&mut self.walks).insert(walk, directory.to_owned());
+    }
+
+    pub(super) fn for_walk(&self, walk: usize) -> Self {
+        Self {
+            package: self.walks.get(&walk).cloned(),
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn in_package(&self, package: &str) -> Self {
+        Self {
+            package: Some(package.to_owned()),
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn package(&self) -> Option<&str> {
+        self.package.as_deref()
+    }
+
     pub(crate) fn file(&self, path: &str) -> Configuration<'_> {
-        let mut directory = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        self.for_file(path, None)
+    }
+
+    /// A placed file belongs to its compiling package, even when its source
+    /// is under a different manifest. Unplaced sources start in their folder.
+    pub(crate) fn lookup_directory<'a>(path: &'a str, package: Option<&'a str>) -> &'a str {
+        package.unwrap_or_else(|| path.rsplit_once('/').map_or("", |(parent, _)| parent))
+    }
+
+    pub(crate) fn for_file(&self, path: &str, package: Option<&str>) -> Configuration<'_> {
+        let package = package
+            .or_else(|| self.package())
+            .or_else(|| self.primary.get(path).map(String::as_str));
+        let mut directory = Self::lookup_directory(path, package);
         // Each lookup removes one path segment, under the source path bound.
         loop {
             if let Some(configuration) = self.manifests.configurations().get(directory) {
@@ -404,7 +461,7 @@ impl<'input> Configurations<'input> {
                         .captured
                         .as_ref()
                         .filter(|(parent, _)| *parent == directory)
-                        .map(|(_, flags)| flags),
+                        .map(|(_, flags)| flags.as_ref()),
                     target: self.target,
                     depth: self.depth,
                 };

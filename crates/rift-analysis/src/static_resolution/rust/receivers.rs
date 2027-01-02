@@ -195,7 +195,7 @@ pub(super) fn fitting_method<'source>(fits: &[(Fit, Method<'source>)]) -> Option
         1 => by_path,
         _ => holding(|fit| fit.by_path && fit.by_text),
     };
-    match selected[..] {
+    match super::trait_scope::distinct_defaults(selected)[..] {
         [method] => Some(method),
         _ => None,
     }
@@ -874,7 +874,7 @@ impl<'source> Namespaces<'source> {
                 continue;
             }
             path.push(member.to_owned());
-            for visible in self.visible_methods(at, self.methods_at(&path), work)? {
+            for visible in self.visible_methods(at, self.candidate_methods(&path)?, work)? {
                 let method = visible.method;
                 let mut references = match self_kind(method.target)? {
                     SelfKind::Value => Vec::new(),

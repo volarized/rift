@@ -74,7 +74,7 @@ pub use python::{
 };
 pub use rust::{
     RustAttribute, RustGrammarSyntaxKind, RustIteratorMethod, RustKeyword, RustMacroName,
-    RustOperator, RustPointerMethod, RustQuery, RustQueryCapture, RustSourceModule,
+    RustOperator, RustPointerMethod, RustPrimitive, RustQuery, RustQueryCapture, RustSourceModule,
     RustStandardDerive, RustStandardMacro, RustStdName, RustSymbolKind, RustSyntaxProvider,
     RustToolNamespace,
 };

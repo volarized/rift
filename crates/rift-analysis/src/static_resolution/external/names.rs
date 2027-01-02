@@ -562,6 +562,41 @@ pub(in crate::static_resolution) fn rust_prelude(name: &str) -> Option<&'static 
     })
 }
 
+/// Only established runtime values have a declaration boundary. A module
+/// name by itself does not establish an arbitrary terminal in that module.
+pub(super) fn rust_value_boundary(path: &[String]) -> Option<usize> {
+    let (library, tail) = path.split_first()?;
+    if !matches!(library.as_str(), "core" | "std") {
+        return None;
+    }
+    match tail {
+        [module, value] => match (module.as_str(), value.as_str()) {
+            ("mem", "drop" | "forget" | "replace" | "swap" | "take" | "size_of" | "align_of")
+            | ("cmp", "min" | "max" | "min_by" | "max_by")
+            | ("convert", "identity")
+            | ("hint", "black_box") => Some(2),
+            _ => None,
+        },
+        [module, item, value] => match (module.as_str(), item.as_str(), value.as_str()) {
+            (
+                "f32" | "f64",
+                "consts",
+                "E" | "PI" | "TAU" | "SQRT_2" | "LN_2" | "LN_10" | "LOG2_10" | "LOG2_E" | "LOG10_2"
+                | "LOG10_E" | "FRAC_1_PI" | "FRAC_1_SQRT_2" | "FRAC_2_PI" | "FRAC_2_SQRT_PI"
+                | "FRAC_PI_2" | "FRAC_PI_3" | "FRAC_PI_4" | "FRAC_PI_6" | "FRAC_PI_8"
+                | "GOLDEN_RATIO" | "EULER_GAMMA",
+            ) => Some(3),
+            ("option", "Option", "None" | "Some")
+            | ("result", "Result", "Ok" | "Err")
+            | ("cmp", "Ordering", "Less" | "Equal" | "Greater")
+            | ("ops", "Bound", "Included" | "Excluded" | "Unbounded")
+            | ("task", "Poll", "Ready" | "Pending") => Some(2),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The standard formatting traits establish the module boundary of their member paths.
 pub(in crate::static_resolution) fn rust_formatting_trait(path: &[String]) -> bool {
     let [library, module, declaration, _] = path else {

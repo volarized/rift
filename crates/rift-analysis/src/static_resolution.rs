@@ -596,7 +596,7 @@ fn resolve_late<'source>(
 ) -> StaticResolution {
     append_deferred_ecmascript(&mut resolution);
     resolve_rust_late(index, shared, namespace, &mut work, &mut resolution);
-    external::admit_declared(namespace, &mut resolution.external);
+    external::admit_declared(&index.owners, &mut resolution.external);
     resolution.python_comprehension_start =
         resolution.append_python_rows(PythonStage::Comprehensions);
     resolution.javascript_callback_pattern_start = append_late_occurrences(
@@ -1123,12 +1123,12 @@ struct File<'source> {
     /// The other crate, by its position among the file's crate keys after the first, whose
     /// module tree this reading of a Rust file follows; `None` reads it in its own crate.
     rust_crate_context: Option<usize>,
-    /// A module file selected only in the project test build.
-    rust_test_module: OnceLock<()>,
+    /// The builds that select this module file.
+    rust_placement: OnceLock<crate::analyzer::module::RustAdmission>,
     /// Effective conditions by boundary, also for carried files without lookup tables.
-    rust_admissions: OnceLock<Box<[(u64, crate::analyzer::module::RustAdmission)]>>,
+    rust_admissions: OnceLock<rust::Admissions>,
     /// Rust modules this file's conditional item chains declare, with their admission.
-    chain_modules: BTreeMap<&'source str, Option<bool>>,
+    chain_modules: BTreeMap<&'source str, crate::analyzer::module::RustAdmission>,
     /// The Rust implementations around a position, each by its place in the file. Built by
     /// the first lookup; a file nobody looks into has none.
     implementations: OnceLock<EnclosingDefinitions<usize>>,
@@ -1586,21 +1586,28 @@ impl<'source> File<'source> {
                 configuration,
             );
         }
+        work.used = work.used.saturating_add(facts.conditional_items().len());
+        file.conditions = file.read_conditions(configuration);
+        file.index(admitted_binding, work, previous)?;
+        file.prepared = work.used.saturating_sub(before);
+        Some(file)
+    }
+
+    fn read_conditions(
+        &self,
+        configuration: Option<&crate::analyzer::module::RustConfiguration<'_>>,
+    ) -> Vec<(ByteRange, crate::analyzer::module::RustAdmission)> {
         let mut conditions = Vec::new();
-        for item in facts.conditional_items() {
-            work.charge();
+        for item in self.facts.conditional_items() {
             conditions.push((
                 item.range,
-                file.text(item.attribute)
+                self.text(item.attribute)
                     .zip(configuration)
                     .map(|(text, configuration)| configuration.readings(text))
                     .unwrap_or_default(),
             ));
         }
-        file.conditions = conditions;
-        file.index(admitted_binding, work, previous)?;
-        file.prepared = work.used.saturating_sub(before);
-        Some(file)
+        conditions
     }
 
     /// A file that is as `source`, captured for the previous publication, describes it.
@@ -1615,7 +1622,7 @@ impl<'source> File<'source> {
             language: document.language(),
             facts,
             rust_crate_context: None,
-            rust_test_module: OnceLock::new(),
+            rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
             chain_modules: BTreeMap::new(),
             implementations: OnceLock::new(),
@@ -1644,7 +1651,7 @@ impl<'source> File<'source> {
             language,
             facts,
             rust_crate_context: None,
-            rust_test_module: OnceLock::new(),
+            rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
             chain_modules: BTreeMap::new(),
             implementations: OnceLock::new(),
@@ -3535,6 +3542,7 @@ impl<'source> Index<'source> {
         if file.language == Some(ShippedLanguage::Rust) {
             file.rust_call_owners.finish();
         }
+        let mut test = None;
         for (call, found) in calls.iter().zip(found) {
             let Some((occurrence, further, external)) = found else {
                 continue;
@@ -3578,10 +3586,19 @@ impl<'source> Index<'source> {
             {
                 coverage.unresolved.push(call.range);
             }
+            let other = occurrence
+                .as_ref()
+                .and_then(|first| self.test_call(file, call, first, &mut test));
             result.record_kind(occurrence, rift_protocol::read::EdgeKind::Calls);
             for occurrence in further {
                 result.record(Some(occurrence));
             }
+            if other.is_some() {
+                result.record_kind(other, rift_protocol::read::EdgeKind::Calls);
+            }
+        }
+        if let Some((_, test_work)) = test {
+            work.used = work.used.saturating_add(test_work.used);
         }
     }
 
@@ -3846,7 +3863,11 @@ impl<'source> Index<'source> {
         edge: &rift_syntax::HeritageEdge,
         work: &mut Work,
     ) -> Option<NormalizedTarget> {
-        let from = if file.language == Some(ShippedLanguage::Rust) {
+        let from = if file.language == Some(ShippedLanguage::Rust)
+            && edge.kind == rift_protocol::read::EdgeKind::Implements
+        {
+            self.rust_implementation_source(file, edge.from, work)?
+        } else if file.language == Some(ShippedLanguage::Rust) {
             self.edge_type_target(file, edge.from, work)?
         } else {
             file.target_at(edge.from)

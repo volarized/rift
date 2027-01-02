@@ -1036,3 +1036,74 @@ fn argument_contribution_generic_impl_alias_stays_unresolved() {
         "a generic impl alias must not select either contribution"
     );
 }
+
+#[test]
+fn blanket_implementations_with_different_bounds_own_separate_members() {
+    let source = r"
+pub trait Say<K> { fn say(&self); }
+impl<T: Clone> Say<u8> for T { fn say(&self) {} }
+impl<T> Say<u16> for T where T: std::fmt::Debug { fn say(&self) {} }
+";
+    assert_implementation_owners(source, 2, false);
+}
+
+#[test]
+fn separate_foreign_applications_keep_local_implementations_on_the_type() {
+    assert_implementation_owners(
+        r"
+pub trait Say<K = ()> { fn say(&self); }
+impl Say for Vec</* first */ u8> { fn say(&self) {} }
+impl Say for Vec<u16> { fn say(&self) {} }
+impl Say<u8> for Vec<u8> { fn say(&self) {} }
+impl Say<u16> for Vec<u8> { fn say(&self) {} }
+",
+        4,
+        false,
+    );
+    assert_implementation_owners(
+        r"
+pub struct Local<T>(T);
+pub trait Say { fn say(&self); }
+impl Say for Local<u8> { fn say(&self) {} }
+impl Say for Local<u16> { fn say(&self) {} }
+",
+        1,
+        true,
+    );
+}
+
+fn assert_implementation_owners(source: &str, count: usize, local: bool) {
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::Rust,
+        vec![("src/lib.rs", source)],
+        None,
+        Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+    )
+    .expect("library with disjoint implementations");
+    let publication = analysis.publication();
+    let owners = publication
+        .declarations
+        .iter()
+        .filter(|row| row.syntax_element_kind.as_deref() == Some("impl_item"))
+        .map(|row| row.symbol.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(owners.len(), count);
+    for owner in owners {
+        if local {
+            assert_eq!(owner, format!("{ROOT}#Local"));
+        }
+        let member = format!("{owner}/say");
+        let has = |kind, from: &str, to: &str| {
+            publication.edges.iter().any(|edge| {
+                edge.kinds.contains(&kind) && edge.from.as_str() == from && edge.to.as_str() == to
+            })
+        };
+        assert!(has(EdgeKind::Implements, owner, &format!("{ROOT}#Say")));
+        assert!(has(EdgeKind::Contains, owner, &member));
+        assert!(has(
+            EdgeKind::Overrides,
+            &member,
+            &format!("{ROOT}#Say/say")
+        ));
+    }
+}

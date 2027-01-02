@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use rift_syntax::{ByteRange, RustKeyword, RustStdName, RustSymbolKind};
 
-use super::receivers::{Reference, subrange};
+use super::receivers::Reference;
 use super::references::split_top_level_on;
 use super::stated_rows::Stated;
 use super::value_types::Written;
@@ -73,6 +73,40 @@ impl<'source> Namespaces<'source> {
             .then_some(Bound::Marker)
     }
 
+    /// Flatten the grammar's nested bounded types. The principal trait
+    /// identifies the declaration, and the remaining bounds identify the object.
+    fn object_parts(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<(Vec<ByteRange>, Vec<String>)> {
+        let mut pending = vec![range];
+        let mut principal = Vec::new();
+        let mut tags = BTreeSet::new();
+        let mut steps = 0;
+        while let Some(part) = pending.pop() {
+            work.charge();
+            steps += 1;
+            if steps > SUPERTRAITS_MAX {
+                return None;
+            }
+            if let Some(children) = file.facts.rust_list(part) {
+                pending.extend(children.iter().rev().copied());
+            } else if file.text(part)?.starts_with('\'') {
+                tags.insert(file.text(part)?.to_owned());
+            } else if let Some(marker) = [RustStdName::Send, RustStdName::Sync, RustStdName::Unpin]
+                .into_iter()
+                .find(|marker| self.is_among(file, part, &[*marker], work))
+            {
+                tags.insert(marker.as_str().to_owned());
+            } else {
+                principal.push(part);
+            }
+        }
+        Some((principal, tags.into_iter().collect()))
+    }
+
     /// An implementation on a different known trait cannot supply this method.
     /// Ambiguous implementations and aliases without a resolved trait stay open.
     fn object_method_competes(
@@ -80,6 +114,7 @@ impl<'source> Namespaces<'source> {
         key: &str,
         owner: Target<'source>,
         member: &str,
+        tags: &[String],
         work: &mut Work,
     ) -> Option<bool> {
         let marker = [
@@ -94,15 +129,39 @@ impl<'source> Namespaces<'source> {
         };
         let file = self.source_files.naming(method)?;
         let range = super::inherent_member(file, method.symbol)?.type_path;
-        let (_, written) = bounds(file.text(range)?)?;
-        let principal = split_top_level_on(written, b'+')?.into_iter().next()?;
-        let range = subrange(file, range, principal.trim())?;
+        let (traits, declared) = self.object_parts(file, range, work)?;
+        if declared != tags {
+            return Some(false);
+        }
+        let range = *traits.first()?;
         let target = self.edge_type_target(file, range, work)?;
         Some(!RustSymbolKind::Trait.matches(target.symbol.kind) || same_declaration(owner, target))
     }
 
     pub(super) fn has_written_trait_bounds((file, range): Written<'_, 'source>) -> bool {
         file.text(range).and_then(bounds).is_some()
+    }
+
+    /// An inherent impl on an alias belongs to the principal object trait.
+    pub(super) fn object_alias_path(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        alias: Target<'source>,
+        work: &mut Work,
+    ) -> Option<Vec<String>> {
+        let behind = self.type_behind(self.declared_type(alias)?, work)?;
+        let (declaring, range) = behind.written;
+        let (RustKeyword::Dyn, _) = bounds(declaring.text(range)?)? else {
+            return None;
+        };
+        let (traits, tags) = self.object_parts(declaring, range, work)?;
+        let path = *traits.first()?;
+        let owner = self.edge_type_target(declaring, path, work)?;
+        let mut path = self.reader_path(file, position, owner)?;
+        path.push(RustKeyword::Dyn.as_str().to_owned());
+        path.extend(tags);
+        Some(path)
     }
 
     /// One declaration reached through all named bounds, including their supertraits.
@@ -114,20 +173,20 @@ impl<'source> Namespaces<'source> {
         forms: &[Reference],
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let (kind, bounds) = bounds(file.text(range)?)?;
+        let (kind, _) = bounds(file.text(range)?)?;
+        let (traits, tags) = self.object_parts(file, range, work)?;
         let mut owners = Vec::new();
-        for bound in split_top_level_on(bounds, b'+')? {
-            let bound = bound.trim();
-            if bound.starts_with('\'') {
-                continue;
-            }
-            let bound = subrange(file, range, bound)?;
+        for bound in traits {
             let Bound::Trait(owner) = self.method_bound(file, bound, member, work)? else {
                 continue;
             };
-            let path = self.reader_path(at.0, at.1, owner)?;
+            let mut path = self.reader_path(at.0, at.1, owner)?;
+            path.push(RustKeyword::Dyn.as_str().to_owned());
+            path.extend(tags.iter().cloned());
+            path.push(member.to_owned());
             if kind == RustKeyword::Dyn
-                && self.object_method_competes(path.first()?, owner, member, work)?
+                && (self.has_method(&path)
+                    || self.object_method_competes(path.first()?, owner, member, &tags, work)?)
             {
                 rift_tracing::warn!(
                     component = "analysis",

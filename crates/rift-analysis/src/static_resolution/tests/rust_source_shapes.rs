@@ -2195,14 +2195,14 @@ impl Read for &K { fn go(self) {} }
             None,
         );
         let replay = result.replay.expect("pointer reader");
-        let reached = |shape: &str, build: &str, member: &str| {
+        let reached = |shape: &str, build: &str, owner: &str, member: &str| {
             let mut rows = ChangedRows::default();
             let key = [
                 shape,
                 build,
                 member,
                 "",
-                "fixture",
+                owner,
                 "src/other.rs",
                 "0",
                 "fixture",
@@ -2217,11 +2217,15 @@ impl Read for &K { fn go(self) {} }
             );
             !replay.askers.of_rows(&rows, |_, _| None).is_empty()
         };
-        assert!(reached("boxed::Box", "0", "go"));
-        assert!(reached("", "0", "go"));
-        assert!(!reached("rc::Rc", "0", "go"));
-        assert!(!reached("boxed::Box", "1", "go"));
-        assert!(!reached("boxed::Box", "0", "other"));
+        // An unguarded call is read twice. In the test build only the
+        // local crate changes, while dependencies use the normal build.
+        assert!(reached("boxed::Box", "0", "fixture", "go"));
+        assert!(reached("", "0", "fixture", "go"));
+        assert!(reached("boxed::Box", "1", "fixture", "go"));
+        assert!(reached("boxed::Box", "0", "dependency", "go"));
+        assert!(!reached("boxed::Box", "1", "dependency", "go"));
+        assert!(!reached("rc::Rc", "0", "fixture", "go"));
+        assert!(!reached("boxed::Box", "0", "fixture", "other"));
     }
 
     #[test]
@@ -2251,4 +2255,285 @@ impl Read for &K { fn go(self) {} }
             format!("impl Clone for K {{fn clone(&self) -> Self {{ loop {{}} }} }} {body}");
         assert!(calls(&cloneable, "k.clone()").is_empty());
     }
+}
+
+#[test]
+fn index_and_deref_calls_follow_the_place() {
+    use super::rust_read_values::{ROOT, calls};
+    let impls="impl J { fn edit(&mut self){} } impl std::ops::Index<usize> for K {type Output=J; fn index(&self,i:usize)->&J{&self.inner}}
+ impl std::ops::IndexMut<usize> for K {fn index_mut(&mut self,i:usize)->&mut J{&mut self.inner}}
+ impl std::ops::Deref for K {type Target=J;fn deref(&self)->&J{&self.inner}}";
+    for (body, token, method) in [
+        ("k[0].go();", "[", "K/index"),
+        ("k[0].go();", "k[0].go()", "J/go"),
+        ("k[0]=J;", "[", "K/index_mut"),
+        ("let _=&mut k[0];", "[", "K/index_mut"),
+        ("let _=& /* note */ mut k[0];", "[", "K/index_mut"),
+        ("let _=& /* note */ k[0];", "[", "K/index"),
+        ("k[0].edit();", "[", "K/index_mut"),
+        ("let _=&*k;", "*", "K/deref"),
+    ] {
+        assert_eq!(
+            calls(&format!("{impls} pub fn run(mut k:K){{{body}}}"), token),
+            [format!("{ROOT}#{method}")],
+            "{body}"
+        );
+    }
+    assert!(calls("pub fn run(k:&K){let _=&*k;}", "*").is_empty());
+}
+
+#[test]
+fn nested_operands_have_the_output_of_the_chosen_implementation() {
+    use super::rust_read_values::{ROOT, TYPES, calls, header_taken};
+    let ops = "impl std::ops::Add<u8> for K {type Output=J;fn add(self,r:u8)->J{J}}
+impl std::ops::Add<u16> for K {type Output=K;fn add(self,r:u16)->K{self}}
+impl std::ops::Neg for J {type Output=J;fn neg(self)->J{self}}";
+    for (suffix, expected) in [("u8", "J"), ("u16", "K")] {
+        let typed = format!("{TYPES}{ops} pub fn run(k:K,rhs:{suffix}){{let _=k+rhs;}}");
+        assert_eq!(
+            header_taken(&typed, "+"),
+            Some(format!("impl std::ops::Add<{suffix}> for K"))
+        );
+        let commented = typed.replace("Add<", "Add /* before */ < /* rhs */ ");
+        assert_eq!(
+            header_taken(&commented, "+"),
+            Some(format!(
+                "impl std::ops::Add /* before */ < /* rhs */ {suffix}> for K"
+            ))
+        );
+        let expression = format!("(k+1{suffix}).go()");
+        let body = format!("{ops} pub fn run(k:K){{{expression};}}");
+        assert_eq!(calls(&body, &expression), [format!("{ROOT}#{expected}/go")]);
+        assert_eq!(
+            header_taken(&format!("{TYPES}{body}"), "+"),
+            Some(format!("impl std::ops::Add<{suffix}> for K"))
+        );
+    }
+    for value in [
+        "(k+1u8)",
+        "(if c {j}else{J})",
+        "(match c {true=>j,false=>J})",
+        "x?",
+    ] {
+        let body =
+            format!("{ops} pub fn run(k:K,j:J,x:Option<J>,c:bool)->Option<J>{{Some(-{value})}}");
+        assert_eq!(calls(&body, "-"), [format!("{ROOT}#J/neg")], "{body}");
+    }
+    assert!(calls(&format!("{ops} pub fn run(k:K){{let _=k+1;}}"), "+").is_empty());
+}
+
+#[test]
+fn rust_field_methods_take_the_head_of_the_annotation() {
+    let source = r"
+pub struct Item;
+impl Item { pub fn len(&self) -> usize { 1 } }
+pub struct Holder<T> {
+    array: [Item; 4], other: [Item; 2], slice: &'static [Item], pair: (Item, u8),
+    pointer: *const Item, callback: fn(Item) -> Item, generic: [T; 4],
+    direct: Item, borrowed: &'static Item, grouped: (Item), boxed: Box<Item>,
+}
+impl<T> Holder<T> {
+    pub fn run(&self) {
+        self.array.len(); self.slice.len(); self.pair.len();
+        self.pointer.len(); self.callback.len(); self.generic.len();
+        self.direct.len(); self.borrowed.len(); self.grouped.len(); self.boxed.len();
+        self.other.iter().for_each(|item| { item.len(); });
+    }
+}
+pub enum State { Named { items: [Item; 2] } }
+pub fn read(state: State) {
+    let State::Named { items } = state;
+    items.len();
+}";
+    let result = rust(source);
+    for field in ["array", "slice", "pair", "pointer", "callback", "generic"] {
+        let read = format!("self.{field}");
+        assert_eq!(
+            targets(&result, source, ReferenceRole::Read, &read),
+            [format!("{ROOT}#Holder/{field}")]
+        );
+        assert!(
+            call(&result, source, &format!("{read}.len()")).is_empty(),
+            "{read}"
+        );
+    }
+    assert!(call(&result, source, "items.len()").is_empty());
+    for receiver in [
+        "self.direct",
+        "self.borrowed",
+        "self.grouped",
+        "self.boxed",
+        "item",
+    ] {
+        assert_eq!(
+            call(&result, source, &format!("{receiver}.len()")),
+            [format!("{ROOT}#Item/len")],
+            "{receiver}"
+        );
+    }
+}
+
+#[test]
+fn rust_numbered_fields_select_the_declared_position() {
+    for (first, second) in [("B", "C"), ("C", "B")] {
+        let source = format!(
+            r"
+pub struct B;
+pub struct C;
+impl B {{ pub fn go(&self) {{}} }}
+impl C {{ pub fn go(&self) {{}} }}
+pub struct A({first}, &'static {second});
+impl A {{
+    pub fn first(&self) {{ self.0.go(); }}
+    pub fn second(&self) {{ self.1.go(); }}
+}}
+pub struct Named {{ pair: ({first}, {second}) }}
+pub fn run(a: A, named: Named) {{
+    a.0.go(); a.1.go(); named.pair.0.go(); named.pair.1.go();
+    a.2.go(); named.pair.go();
+}}
+"
+        );
+        let result = rust(&source);
+        for receiver in ["self", "a", "named.pair"] {
+            for (position, owner) in [first, second].into_iter().enumerate() {
+                let site = format!("{receiver}.{position}.go()");
+                assert_eq!(
+                    call(&result, &source, &site),
+                    [format!("{ROOT}#{owner}/go")],
+                    "{site}"
+                );
+            }
+        }
+        assert!(call(&result, &source, "a.2.go()").is_empty());
+        assert!(call(&result, &source, "named.pair.go()").is_empty());
+    }
+}
+
+#[test]
+fn rust_numbered_fields_keep_their_visibility_and_pointer_rules() {
+    let source = r"
+pub struct B;
+impl B { pub fn go(&self) {} }
+mod inner { pub struct Pair(pub Box<crate::B>, crate::B); }
+pub fn run(a: inner::Pair) { a.0.go(); a.1.go(); }
+";
+    let result = rust(source);
+    assert_eq!(call(&result, source, "a.0.go()"), [format!("{ROOT}#B/go")]);
+    assert!(call(&result, source, "a.1.go()").is_empty());
+}
+
+#[test]
+fn rust_numbered_fields_substitute_arguments_and_keep_visibility_across_comments() {
+    for (argument, other) in [("A", "B"), ("B", "A")] {
+        let source = format!(
+            r"
+pub struct A;
+pub struct B;
+impl A {{ pub fn go(&self) {{}} }}
+impl B {{ pub fn go(&self) {{}} }}
+mod inner {{
+    pub struct Pair<T>(pub /* visible */ T, /* private */ T);
+    pub struct Plain(pub /* comment */ crate::{other}, /* private */ crate::{other});
+}}
+fn run(p: inner::Pair<{argument}>, q: inner::Plain) {{
+    p.0.go(); p.1.go(); q.0.go(); q.1.go();
+}}
+"
+        );
+        let result = rust(&source);
+        assert_eq!(
+            call(&result, &source, "p.0.go()"),
+            [format!("{ROOT}#{argument}/go")]
+        );
+        assert_eq!(
+            call(&result, &source, "q.0.go()"),
+            [format!("{ROOT}#{other}/go")]
+        );
+        assert!(call(&result, &source, "p.1.go()").is_empty());
+        assert!(call(&result, &source, "q.1.go()").is_empty());
+        assert_eq!(
+            result.omitted.get(&rift_protocol::read::EdgeKind::Calls),
+            Some(&2)
+        );
+    }
+}
+
+#[test]
+fn rust_local_trait_edges_share_the_implementation_owner() {
+    use rift_protocol::read::EdgeKind;
+    for (parameters, ty) in [
+        ("", "Own"),
+        ("", "(Own)"),
+        ("", "[u8]"),
+        ("", "[u8; 2]"),
+        ("", "(u8, u8)"),
+        ("", "()"),
+        ("", "&str"),
+        ("<T>", "&T"),
+        ("<T: ?Sized>", "T"),
+        ("<T: Clone>", "T"),
+        ("", "str"),
+        ("", "u32"),
+        ("", "String"),
+        ("<T>", "Vec<T>"),
+        ("<T>", "Box<T>"),
+        ("", "dyn std::fmt::Debug"),
+        ("", "fn()"),
+    ] {
+        let source = format!(
+            "pub struct Own; pub trait Say {{ fn say(&self) -> u8; }}
+             fn leaf() -> u8 {{ 1 }}
+             impl{parameters} Say for {ty} {{ fn say(&self) -> u8 {{ leaf() }} }}"
+        );
+        let result = rust(&source);
+        let source_of_edge = |kind, to: &str| {
+            result
+                .occurrences
+                .iter()
+                .find(|row| row.edge_kind == Some(kind) && target(row) == to)
+                .and_then(|row| row.edge_from.as_ref())
+                .map(|address| address.as_str().to_owned())
+        };
+        let owner = source_of_edge(EdgeKind::Implements, &format!("{ROOT}#Say"))
+            .unwrap_or_else(|| panic!("missing implementation for {ty}"));
+        let method = format!("{owner}/say");
+        assert_eq!(
+            source_of_edge(EdgeKind::Contains, &method),
+            Some(owner),
+            "{ty}"
+        );
+        assert_eq!(
+            source_of_edge(EdgeKind::Overrides, &format!("{ROOT}#Say/say")),
+            Some(method),
+            "{ty}"
+        );
+        assert_eq!(call(&result, &source, "leaf()"), [format!("{ROOT}#leaf")]);
+        assert_eq!(result.omitted.get(&EdgeKind::Implements), None, "{ty}");
+    }
+}
+
+#[test]
+fn rust_primitive_implementations_can_name_a_foreign_trait_or_a_shadowing_type() {
+    use rift_protocol::read::EdgeKind;
+    let result = rust("impl std::fmt::Display for u32 {}");
+    assert!(result.external.iter().any(|row| {
+        row.edge_kind == Some(EdgeKind::Implements)
+            && row.target.as_str() == "rift://symbol/rust/std/fmt#Display"
+            && row
+                .edge_from
+                .as_ref()
+                .is_some_and(|from| from.as_str() == format!("{ROOT}#u32"))
+    }));
+    let result = rust(
+        "pub mod types { pub struct str; } use types::str; pub trait Say {} impl Say for str {}",
+    );
+    assert!(result.occurrences.iter().any(|row| {
+        row.edge_kind == Some(EdgeKind::Implements)
+            && target(row) == format!("{ROOT}#Say")
+            && row
+                .edge_from
+                .as_ref()
+                .is_some_and(|from| from.as_str() == format!("{ROOT}/types#str"))
+    }));
 }

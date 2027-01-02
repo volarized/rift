@@ -280,7 +280,7 @@ pub(super) fn invocation_body<'tokens, 'source>(
 
 /// The invocation from its macro name on when it names the cfg-if crate's macro by its
 /// crate path, `cfg_if::cfg_if!` or `::cfg_if::cfg_if!`.
-pub(super) fn registry_path<'tokens, 'a>(
+pub(in crate::analyzer::module::rust) fn registry_path<'tokens, 'a>(
     mut tokens: &'tokens [&'a str],
 ) -> Option<&'tokens [&'a str]> {
     let _ = consume(&mut tokens, &[":", ":"]);

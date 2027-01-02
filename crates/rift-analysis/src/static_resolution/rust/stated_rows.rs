@@ -425,6 +425,7 @@ impl PlacedRows {
         placed: &[&'source StaticSource<'source>],
         selection: &super::ModuleSelection,
         admitted: &impl Fn(Target<'source>) -> bool,
+        configurations: &super::RustConfigurations<'_>,
     ) -> Option<Self> {
         let first = placed.first()?;
         let mut statements = Vec::new();
@@ -441,6 +442,9 @@ impl PlacedRows {
             let base = file.placement.module_path();
             let key = selection.projected_key(file.path, base);
             let test = key.as_deref().is_some_and(super::test_build::is_test);
+            let config = configurations.for_file(file.path.as_str(), file.placement.rust_package());
+            let conditions = super::Admissions::new(&physical.read_conditions(Some(&config)));
+            used += physical.facts.conditional_items().len();
             if !base.is_empty() {
                 let mut placed = base.to_vec();
                 apply_key(&mut placed, key.as_ref());
@@ -449,7 +453,7 @@ impl PlacedRows {
             for (ordinal, symbol) in (0_u32..).zip(file.facts.symbols()) {
                 used += 1;
                 let tables = Self::tables(physical, symbol);
-                let admission = physical.item_admission(symbol.item_range.start);
+                let admission = conditions.at(symbol.item_range.start);
                 if tables.is_empty()
                     || admission.admitted() != Some(true)
                     || (test && admission.test != Some(true))
@@ -540,10 +544,11 @@ impl Restated {
         (keys, selected): (Option<&[String]>, bool),
         selection: &super::ModuleSelection,
         admitted: &impl Fn(Target<'source>) -> bool,
+        configurations: &super::RustConfigurations<'_>,
     ) -> Self {
         Self {
             own: selected.then(|| FileRows::of(file, keys, admitted)),
-            placed: PlacedRows::of(file, placed, selection, admitted),
+            placed: PlacedRows::of(file, placed, selection, admitted, configurations),
         }
     }
 }
@@ -1711,7 +1716,13 @@ impl<'source> Namespaces<'source> {
     /// Whether the configuration leaves open that `target` exists.
     pub(super) fn left_open(&self, target: Target<'source>) -> bool {
         let path = target.file.path.as_str();
-        self.stated.leaves_open(path, &target.symbol.item_range)
+        // Each additional placement already excluded its own inactive and
+        // unknown items. The primary file can have different features.
+        self.source_files
+            .0
+            .get(path)
+            .is_none_or(|file| std::ptr::eq(file.document, target.file))
+            && self.stated.leaves_open(path, &target.symbol.item_range)
     }
 }
 

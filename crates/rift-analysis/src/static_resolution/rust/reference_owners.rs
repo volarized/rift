@@ -255,7 +255,7 @@ impl<'source> Namespaces<'source> {
             };
             path.push(member.to_owned());
             let (written, _) = split_references(&other.symbol.name);
-            for visible in self.visible_methods(at, self.methods_at(&path), work)? {
+            for visible in self.visible_methods(at, self.candidate_methods(&path)?, work)? {
                 found.extend(self.choice(visible, &written, work));
                 if found.len() > OWNERS_MAX {
                     work.rust_owners.end_walk(at.0, "reference methods");
@@ -330,7 +330,7 @@ impl<'source> Namespaces<'source> {
     ) -> Option<std::ops::ControlFlow<Target<'source>>> {
         let mut path = self.reader_path(at.0, at.1, owner)?;
         path.push(member.to_owned());
-        let mut candidates = self.visible_methods(at, self.methods_at(&path), work)?;
+        let mut candidates = self.visible_methods(at, self.candidate_methods(&path)?, work)?;
         candidates
             .retain(|candidate| self.typed_pointer(candidate.method.target, work) == Some(pointer));
         if candidates.is_empty() {
@@ -387,7 +387,7 @@ impl<'source> Namespaces<'source> {
     ) -> Option<Vec<Choice<'source>>> {
         let mut path = self.reader_path(at.0, at.1, owner)?;
         path.push(member.to_owned());
-        let methods = self.visible_methods(at, self.methods_at(&path), work)?;
+        let methods = self.visible_methods(at, self.candidate_methods(&path)?, work)?;
         let methods = methods.into_iter();
         let methods = methods.filter_map(|visible| self.choice(visible, &[], work));
         Some(methods.collect())
@@ -470,6 +470,11 @@ impl<'source> Namespaces<'source> {
         if !matches!(call, StaticCallMatch::Missing) {
             return self.called_step(file, call.unique()?, read, work);
         }
+        if let Some(operation) = super::operators::operation_at(file, value) {
+            let (_, references) = self.operation_result(file, operation, work)?;
+            read.references.extend(references);
+            return Some(Step::Settled);
+        }
         if file.facts.rust_branch_values(value).is_some() {
             read.branches = Some(value);
             return None;
@@ -478,7 +483,11 @@ impl<'source> Namespaces<'source> {
             match around {
                 Around::Reference(reference) => read.references.push(reference),
                 Around::Parentheses => {}
-                Around::Try => return None,
+                Around::Try => {
+                    let (_, references) = self.tried_value(file, inner, work)?;
+                    read.references.extend(references);
+                    return Some(Step::Settled);
+                }
             }
             return Some(Step::Next(inner));
         }
@@ -525,7 +534,16 @@ impl<'source> Namespaces<'source> {
             read.cloned_at.get_or_insert(at);
             return Some(Step::Next(receiver));
         }
-        let (callable, declared) = self.call_in_crate(file, call, work)?;
+        let resolved = self.call_in_crate(file, call, work);
+        if resolved.is_none()
+            && let StaticCallee::Member { receiver, member } = call.callee
+            && rift_syntax::RustStdName::Unwrap.matches(file.text(member)?)
+        {
+            let (_, references) = self.tried_value(file, receiver, work)?;
+            read.references.extend(references);
+            return Some(Step::Settled);
+        }
+        let (callable, declared) = resolved?;
         if RustSymbolKind::Struct.matches(callable.symbol.kind) {
             return Some(Step::Settled);
         }
@@ -546,8 +564,21 @@ impl<'source> Namespaces<'source> {
         read: &mut ValueReferences,
         work: &mut Work,
     ) -> Option<Step> {
-        let field = self.field_read(file, value, work)?;
-        self.type_step(self.field_type_text(field)?, "", read, work)
+        let written = self.field_annotation(file, value, work)?;
+        self.type_step(written, "", read, work)
+    }
+
+    pub(super) fn field_annotation<'index>(
+        &'index self,
+        file: &'index File<'source>,
+        value: ByteRange,
+        work: &mut Work,
+    ) -> Option<Written<'index, 'source>> {
+        let (_, member) = file.text(value)?.rsplit_once('.')?;
+        if member.trim().starts_with(|c: char| c.is_ascii_digit()) {
+            return self.numbered_field_type(file, value, work);
+        }
+        self.field_type_text(self.field_read(file, value, work)?)
     }
 
     /// The field that `value` reads; `None` where its type is read in another crate than

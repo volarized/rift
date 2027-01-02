@@ -239,7 +239,7 @@ moved_rows! {
     StaticRustMacroBarrier { item, scope, block, expands, prelude }
     StaticRustMacroCall { range, name }
     StaticRustMacroDefinition { name, item, scope }
-    StaticRustOperator { token, left, right }
+    StaticRustOperator { range, argument, mutable, token, left, right }
     StaticRustPatternBinding { name, is_pattern, source, steps }
     StaticRustUse { range, path, scope, glob, visibility }
     StaticRustValueRead { range, pattern, plain_let }
