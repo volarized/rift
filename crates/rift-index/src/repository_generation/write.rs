@@ -10,7 +10,7 @@ use super::{
     GenerationChange, GenerationFile, GenerationHead, HistoryGap, PublishResult, RepositoryView,
     UnfilledVersion,
 };
-use crate::repository_content::{WRITE_WAIT, open_connection, storage_error};
+use crate::repository_content::{open_connection_with_wait, storage_error};
 use crate::repository_lexical::{FormerProjection, KEPT_SOURCE_BYTES_MIN, LargeFile};
 
 /// Whether another connection held the lock `error` names.
@@ -312,9 +312,28 @@ impl RepositoryView {
         changes: &[GenerationChange<'_>],
         apply: impl FnOnce(&Transaction<'_>, i64) -> rusqlite::Result<()>,
     ) -> Result<PublishResult, RiftError> {
+        self.publish_with_wait(
+            (expected, base),
+            revision,
+            commit,
+            changes,
+            &BusyWait::new(&|| false),
+            apply,
+        )
+    }
+
+    pub(crate) fn publish_with_wait(
+        &self,
+        (expected, base): (Option<i64>, Option<i64>),
+        revision: &str,
+        commit: Option<&str>,
+        changes: &[GenerationChange<'_>],
+        wait: &BusyWait<'_>,
+        apply: impl FnOnce(&Transaction<'_>, i64) -> rusqlite::Result<()>,
+    ) -> Result<PublishResult, RiftError> {
         let delta = Delta::new(self, changes)?;
         let mut due = false;
-        let published = self.transaction("publish checkout generation", |tx| {
+        let published = self.transaction("publish checkout generation", wait, |tx| {
             let current = self.current(tx)?;
             if let Some(head) = &current {
                 // A revision names one publication, so a head with the same revision, parent
@@ -442,11 +461,22 @@ impl RepositoryView {
         position: i64,
         changes: &[GenerationChange<'_>],
     ) -> Result<GenerationHead, RiftError> {
+        self.publish_commit_at_with_wait(oid, parent, position, changes, &BusyWait::new(&|| false))
+    }
+
+    pub(crate) fn publish_commit_at_with_wait(
+        &self,
+        oid: &str,
+        parent: Option<i64>,
+        position: i64,
+        changes: &[GenerationChange<'_>],
+        wait: &BusyWait<'_>,
+    ) -> Result<GenerationHead, RiftError> {
         if let Some(head) = self.commit(oid)? {
             return Ok(head);
         }
         let delta = Delta::new(self, changes)?;
-        let published = self.transaction("publish commit generation", |tx| {
+        let published = self.transaction("publish commit generation", wait, |tx| {
             if let Some(head) = self.committed(tx, oid)? {
                 return Ok(head);
             }
@@ -575,7 +605,16 @@ impl RepositoryView {
         generation: i64,
         rows: &BTreeMap<rift_core::ProjectPath, Vec<u8>>,
     ) -> Result<usize, RiftError> {
-        self.transaction("fill history rows", |tx| {
+        self.fill_history_with_wait(generation, rows, &BusyWait::new(&|| false))
+    }
+
+    pub(crate) fn fill_history_with_wait(
+        &self,
+        generation: i64,
+        rows: &BTreeMap<rift_core::ProjectPath, Vec<u8>>,
+        wait: &BusyWait<'_>,
+    ) -> Result<usize, RiftError> {
+        let result = self.transaction("fill history rows", wait, |tx| {
             self.require_scope(tx, generation)?;
             let mut writer = crate::repository_lexical::HistoryWriter::new(tx)?;
             let mut held = tx.prepare_cached(
@@ -591,7 +630,10 @@ impl RepositoryView {
                 }
             }
             Ok(filled)
-        })
+        });
+        // A refusal or cancellation can also end a wait without taking the lock.
+        wait.report_wait(false);
+        result
     }
 
     /// Releases commits outside the retained set for this project, policy and source
@@ -600,7 +642,15 @@ impl RepositoryView {
     /// # Errors
     /// Returns a database error if retention cannot be updated atomically.
     pub fn retain_commits(&self, keep: &BTreeSet<String>) -> Result<usize, RiftError> {
-        self.transaction("retain commit generations", |tx| {
+        self.retain_commits_with_wait(keep, &BusyWait::new(&|| false))
+    }
+
+    pub(crate) fn retain_commits_with_wait(
+        &self,
+        keep: &BTreeSet<String>,
+        wait: &BusyWait<'_>,
+    ) -> Result<usize, RiftError> {
+        self.transaction("retain commit generations", wait, |tx| {
             let removed = {
                 let mut stmt =
                     tx.prepare("SELECT oid FROM repo_commits WHERE scope=?1 AND selection=?2")?;
@@ -624,18 +674,8 @@ impl RepositoryView {
         })
     }
 
-    fn transaction<T>(
-        &self,
-        operation: &'static str,
-        write: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
-    ) -> Result<T, RiftError> {
-        self.attempt(WRITE_WAIT, &mut Some(write))
-            .map_err(|error| self.refusal(operation, error))
-    }
-
-    /// Runs one transaction of a staged generation. While another process writes the
-    /// database, `wait` passes the time and the transaction begins again after it.
-    pub(super) fn staged_transaction<T>(
+    /// Retries a busy transaction start after giving back the write turn.
+    pub(super) fn transaction<T>(
         &self,
         operation: &'static str,
         wait: &BusyWait<'_>,
@@ -652,7 +692,16 @@ impl RepositoryView {
         loop {
             // No busy timeout: it would pass inside the write turn, where the other
             // writers of this process wait behind it.
-            match self.attempt(Duration::ZERO, &mut write) {
+            let result = {
+                let _turn = rift_tracing::traced!(
+                    component = "index",
+                    operation = "index.repository_writer_wait",
+                    { self.write_turn() }
+                );
+                wait.check_cancelled()?;
+                self.attempt(&mut write, wait)
+            };
+            match result {
                 Err(error) if write.is_some() && busy(&error) => {
                     if !wait.pause()? {
                         return Err(self.refusal(operation, error));
@@ -670,22 +719,17 @@ impl RepositoryView {
     /// the transaction did not begin.
     fn attempt<T, Write>(
         &self,
-        busy_timeout: Duration,
         write: &mut Option<Write>,
+        wait: &BusyWait<'_>,
     ) -> rusqlite::Result<T>
     where
         Write: FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
     {
         const WRITE_CACHE_KIB: i64 = 24 * 1024;
-        let _turn = rift_tracing::traced!(
-            component = "index",
-            operation = "index.repository_writer_wait",
-            { self.write_turn() }
-        );
-        let mut db = open_connection(&self.store.path, false)?;
+        let mut db = open_connection_with_wait(&self.store.path, false, Duration::ZERO)?;
         db.pragma_update(None, "cache_size", -WRITE_CACHE_KIB)?;
-        db.busy_timeout(busy_timeout)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        wait.report_wait(false);
         // The transaction holds the database's write lock from here on.
         let write = write.take().expect("a transaction begins once");
         rift_tracing::traced!(

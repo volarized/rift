@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_error::errors;
@@ -109,9 +110,14 @@ pub struct FillPlan {
     needs_trim: bool,
     unversioned: Vec<UnversionedTag>,
     releases_past_bound: usize,
+    release_targets: Option<Vec<rift_history::TagTarget>>,
 }
 
 impl FillPlan {
+    pub(crate) fn release_targets(&self) -> Option<&[rift_history::TagTarget]> {
+        self.release_targets.as_deref()
+    }
+
     /// Every commit the strategy selects: the store keeps these and deletes
     /// the rest.
     #[must_use]
@@ -215,11 +221,17 @@ impl AnalyzedCommit {
 
 /// The tag patterns a `selective` strategy names, compiled once.
 #[derive(Debug)]
-struct ReleasePatterns {
+pub(crate) struct ReleasePatterns {
     patterns: Vec<(String, globset::GlobMatcher)>,
 }
 
 impl ReleasePatterns {
+    pub(crate) fn matches(&self, tag: &str) -> bool {
+        self.patterns
+            .iter()
+            .any(|(_, matcher)| matcher.is_match(tag))
+    }
+
     /// Compiles each pattern.
     fn compile(patterns: &[String]) -> Result<Self, RiftError> {
         let compiled = patterns
@@ -306,10 +318,14 @@ pub struct HistoryAnalysis {
     /// Commits one plan selects in total, across the default branch and every live
     /// worktree; unbounded unless [`Self::with_selection_bound`] sets it.
     selected_max: usize,
-    releases: Option<ReleasePatterns>,
+    releases: Option<Arc<ReleasePatterns>>,
 }
 
 impl HistoryAnalysis {
+    pub(crate) fn release_patterns(&self) -> Option<Arc<ReleasePatterns>> {
+        self.releases.clone()
+    }
+
     /// Releases the Git object bytes kept between commit comparisons.
     pub fn clear_objects(&self) {
         self.cache.clear_objects();
@@ -339,7 +355,9 @@ impl HistoryAnalysis {
 
         let releases = match history.strategy {
             HistoryStrategy::Everything => None,
-            HistoryStrategy::Selective => Some(ReleasePatterns::compile(&history.releases)?),
+            HistoryStrategy::Selective => {
+                Some(Arc::new(ReleasePatterns::compile(&history.releases)?))
+            }
         };
         Ok(Self {
             root: repository.root().to_path_buf(),
@@ -443,8 +461,13 @@ impl HistoryAnalysis {
     /// The newest `max_revisions` releases `releases` selects, each compared
     /// with the one before it in version order, the oldest with nothing.
     fn selected_releases(&self, releases: &ReleasePatterns) -> Result<FillPlan, RiftError> {
-        let tagged = self.repository()?.tagged_commits()?;
-        let mut plan = FillPlan::default();
+        let (tagged, targets) = self
+            .repository()?
+            .tagged_commits_and_targets(|tag| releases.matches(tag))?;
+        let mut plan = FillPlan {
+            release_targets: Some(targets),
+            ..FillPlan::default()
+        };
         let mut versioned: Vec<(semver::Version, String, ResolvedRevision)> = Vec::new();
         for tag in tagged {
             match releases.version(tag.name()) {

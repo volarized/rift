@@ -202,6 +202,8 @@ fn record_step(status: &mut IndexSyncStatus, progress: IndexProgress) {
             IndexSyncStep::DocumentationWritten
         }
         IndexProgress::SourceIndexed => IndexSyncStep::SourceIndexed,
+        IndexProgress::WaitingForIndexWriter => IndexSyncStep::WaitingForIndexWriter,
+        IndexProgress::IndexWriterWaitEnded => IndexSyncStep::IndexWriterWaitEnded,
     };
     status.reached.push(step);
     status.place(None);
@@ -337,6 +339,39 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&status).expect("a status serializes"))
                 .expect("a status reads back");
         assert_eq!((answered.files, answered.files_total), (1_234, 2_944));
+    }
+
+    #[test]
+    fn a_served_sync_reports_why_history_waits() {
+        let mut status = running();
+        record_step(&mut status, IndexProgress::SourceIndexed);
+        record_step(&mut status, IndexProgress::WaitingForIndexWriter);
+        let wire = serde_json::to_value(&status).expect("a status serializes");
+        let answer: IndexSyncStatus = serde_json::from_value(wire).expect("the client reads it");
+        assert_eq!(
+            answer.reached,
+            [
+                IndexSyncStep::SourceIndexed,
+                IndexSyncStep::WaitingForIndexWriter
+            ]
+        );
+        let server = rift_protocol::lock::ServerIndexStatus {
+            step: answer.reached.last().copied(),
+            ..Default::default()
+        };
+        assert_eq!(
+            server.progress_text(|count| count.to_string()),
+            "indexing, waiting for another process that writes the index"
+        );
+        record_step(&mut status, IndexProgress::IndexWriterWaitEnded);
+        let resumed = rift_protocol::lock::ServerIndexStatus {
+            step: status.reached.last().copied(),
+            ..server
+        };
+        assert_eq!(
+            resumed.progress_text(|count| count.to_string()),
+            "indexing, index writer wait ended"
+        );
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub(crate) use stage::{BusyWait, StagedGeneration};
 
 /// The longest wait on another process that seeds commits or writes between two
 /// transactions of a staged generation.
-const LOCK_WAIT_MAX: Duration = Duration::from_secs(60);
+pub(crate) const LOCK_WAIT_MAX: Duration = Duration::from_secs(60);
 /// The pause between two attempts of such a wait.
 const POLL: Duration = Duration::from_millis(20);
 
@@ -438,7 +438,7 @@ impl RepositoryView {
         use std::fs::{File, TryLockError};
         use std::time::Instant;
 
-        let scope = self.seed_scope()?;
+        let scope = self.seed_scope(&BusyWait::new(cancelled))?;
         let path = self
             .store
             .path
@@ -473,28 +473,18 @@ impl RepositoryView {
         }
     }
 
-    fn seed_scope(&self) -> Result<i64, RiftError> {
-        // The seed lock is waited for after this turn, so that wait holds no capacity either.
-        let _turn = self.write_turn();
-        let mut connection = crate::repository_content::open_connection(&self.store.path, false)
-            .map_err(|error| storage_error(&self.store.path, "open commit seed scope", error))?;
-        let mut allocate = || -> rusqlite::Result<i64> {
-            let tx =
-                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    fn seed_scope(&self, wait: &BusyWait<'_>) -> Result<i64, RiftError> {
+        self.transaction("record commit seed scope", wait, |tx| {
             tx.execute(
                 "INSERT INTO repo_seed_scopes(inputs) VALUES(?1) ON CONFLICT(inputs) DO NOTHING",
                 [self.scope.as_ref()],
             )?;
-            let id = tx.query_row(
+            tx.query_row(
                 "SELECT id FROM repo_seed_scopes WHERE inputs=?1",
                 [self.scope.as_ref()],
                 |row| row.get(0),
-            )?;
-            tx.commit()?;
-            Ok(id)
-        };
-        allocate()
-            .map_err(|error| storage_error(&self.store.path, "record commit seed scope", error))
+            )
+        })
     }
 
     /// Returns the current generation of this checkout.

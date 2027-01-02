@@ -2463,6 +2463,8 @@ impl SyncProgress {
                     pages: status.pages,
                 },
                 IndexSyncStep::SourceIndexed => IndexProgress::SourceIndexed,
+                IndexSyncStep::WaitingForIndexWriter => IndexProgress::WaitingForIndexWriter,
+                IndexSyncStep::IndexWriterWaitEnded => IndexProgress::IndexWriterWaitEnded,
             });
         }
         *reported = status.reached.len();
@@ -2545,6 +2547,25 @@ impl SyncProgress {
                 self.advance(Stage::Docs, StageState::Finished);
             }
             IndexProgress::SourceIndexed => self.advance(Stage::Source, StageState::Finished),
+            IndexProgress::WaitingForIndexWriter | IndexProgress::IndexWriterWaitEnded
+                if self.shows() =>
+            {
+                let (glyph, message) = if stage == IndexProgress::WaitingForIndexWriter {
+                    (Glyph::Wait, rift_protocol::lock::INDEX_WRITER_WAIT_MESSAGE)
+                } else {
+                    (Glyph::Info, rift_protocol::lock::INDEX_WRITER_WAIT_ENDED)
+                };
+                let show = || {
+                    self.output
+                        .write(Stream::Stderr, &[StatusLine::new(glyph).text(message)]);
+                };
+                if let Some((terminal, _)) = &self.drawn {
+                    terminal.suspend(show);
+                } else {
+                    show();
+                }
+            }
+            IndexProgress::WaitingForIndexWriter | IndexProgress::IndexWriterWaitEnded => {}
         }
     }
 

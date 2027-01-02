@@ -1269,6 +1269,8 @@ commit at a time. Reads and edits still take priority.
 The server reads this table at startup;
 [Applying changes](#applying-changes) says when it restarts. The store keeps the revisions of each
 server build and strategy apart, so changing `strategy` or `releases` fills it again.
+Under `selective`, the oldest retained release is compared with an empty tree. Worktrees with
+different `max_revisions` therefore keep separate release comparisons in the repository index.
 
 A commit the server cannot analyze holds up no other. When it exceeds a limit of
 [`[source]`](#source), or Git lacks one of its objects as in a clone made with `--filter=blob:none`,

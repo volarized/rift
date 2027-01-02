@@ -909,7 +909,7 @@ fn fixture(root: &Path) -> TestResult {
 /// the versions it left in a `HistoryUnfilled` warning, and the next sync fills them.
 #[tokio::test]
 async fn a_locked_store_leaves_history_unfilled_until_the_next_sync() -> TestResult {
-    use super::{SyncWarning, SyncWarningKind};
+    use super::{SyncRun, SyncWarning, SyncWarningKind, sync_in};
 
     let repository = tempfile::tempdir()?;
     let root = repository.path();
@@ -944,6 +944,7 @@ async fn a_locked_store_leaves_history_unfilled_until_the_next_sync() -> TestRes
     };
     // Another writer takes the store once the publication landed, before the fill runs.
     let holder = std::sync::Mutex::new(None);
+    let notices = std::sync::atomic::AtomicUsize::new(0);
     let lock = |event| {
         if event == IndexProgress::SourceIndexed {
             let connection = rusqlite::Connection::open(&store).expect("repository store");
@@ -952,8 +953,16 @@ async fn a_locked_store_leaves_history_unfilled_until_the_next_sync() -> TestRes
                 .expect("the store's write lock");
             *holder.lock().expect("holder") = Some(connection);
         }
+        if event == IndexProgress::WaitingForIndexWriter {
+            notices.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     };
-    let locked = sync(
+    let run = SyncRun {
+        history_wait: std::time::Duration::from_millis(100),
+        ..SyncRun::default()
+    };
+    let locked = sync_in(
+        &run,
         root,
         BuildCheckout::Unversioned,
         (SyncMode::Initial, None),
@@ -961,18 +970,39 @@ async fn a_locked_store_leaves_history_unfilled_until_the_next_sync() -> TestRes
     )
     .await?;
     drop(holder.lock().expect("holder").take());
+    assert_eq!(notices.load(std::sync::atomic::Ordering::Relaxed), 1);
     let unfilled = history(&locked.warnings);
     assert_eq!(unfilled.len(), 1, "{unfilled:?}");
     assert!(unfilled[0].paths.iter().any(|path| path == "src/lib.rs"));
     assert_eq!(versions()?, 0);
 
+    let events = std::sync::Mutex::new(Vec::new());
     let filled = sync(
         root,
         BuildCheckout::Unversioned,
         (SyncMode::Initial, None),
-        &|_| {},
+        &|event| {
+            lock(event);
+            if event == IndexProgress::WaitingForIndexWriter {
+                drop(holder.lock().expect("holder").take());
+            }
+            if matches!(
+                event,
+                IndexProgress::WaitingForIndexWriter | IndexProgress::IndexWriterWaitEnded
+            ) {
+                events.lock().expect("progress").push(event);
+            }
+        },
     )
     .await?;
+    let events = events.into_inner().expect("progress");
+    assert_eq!(
+        events,
+        [
+            IndexProgress::WaitingForIndexWriter,
+            IndexProgress::IndexWriterWaitEnded,
+        ]
+    );
     assert_eq!(history(&filled.warnings), []);
     assert!(versions()? > 0);
     Ok(())

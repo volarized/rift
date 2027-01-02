@@ -719,6 +719,15 @@ fn reclaim_free_pages(connection: &Connection) -> rusqlite::Result<()> {
 
 /// When creating a database, the caller holds its open lock through schema preparation.
 pub(crate) fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Connection> {
+    let wait = if create { OPEN_WAIT } else { WRITE_WAIT };
+    open_connection_with_wait(path, create, wait)
+}
+
+pub(crate) fn open_connection_with_wait(
+    path: &Path,
+    create: bool,
+    wait: Duration,
+) -> rusqlite::Result<Connection> {
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     if create {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
@@ -730,7 +739,6 @@ pub(crate) fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Con
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
         true,
     )?;
-    let wait = if create { OPEN_WAIT } else { WRITE_WAIT };
     connection.busy_timeout(wait)?;
     if create {
         // The mode takes effect only while the file has no tables; an existing file keeps

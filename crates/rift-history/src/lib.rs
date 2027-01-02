@@ -24,7 +24,7 @@ pub use source::{
     validate_saved_submodule,
 };
 
-pub use commits::{ChangedBlob, ChangedBlobs, CommitFacts, TaggedCommit, WindowCommit};
+pub use commits::{ChangedBlob, ChangedBlobs, CommitFacts, TagTarget, TaggedCommit, WindowCommit};
 pub use git_index::{GitIndexSnapshot, GitIndexSource};
 pub use names::served_name;
 pub use repository::{RecordedSubmodules, Repository, ResolvedRevision, TreeFile, WorkingTreeRows};
