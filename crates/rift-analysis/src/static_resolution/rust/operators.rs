@@ -232,7 +232,7 @@ impl<'source> Namespaces<'source> {
             if !self.available(method.target) {
                 return None;
             }
-            let declaring = self.source_files.naming(method.target)?;
+            let declaring = self.method_file(method)?;
             for implemented in declaring.heritage_from(method.implementation.type_path) {
                 let implemented = (declaring, implemented.target);
                 if self.is_trait_of(implemented, operator, work)? {

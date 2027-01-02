@@ -457,8 +457,8 @@ fn admissions_in(
 /// Whether the configuration admits each conditional item outside the edit as before. An
 /// item inside it came or went, or is touched.
 fn conditions_follow(
-    before: &[(ByteRange, Option<bool>)],
-    now: &[(ByteRange, Option<bool>)],
+    before: &[(ByteRange, crate::analyzer::module::RustAdmission)],
+    now: &[(ByteRange, crate::analyzer::module::RustAdmission)],
     shift: EditShift,
 ) -> bool {
     let (gone, came) = (shift.old_inside(), shift.new_inside());

@@ -1061,12 +1061,15 @@ mod python_receivers;
 mod python_scopes;
 mod replay_artifacts;
 mod replay_retention;
+mod rust_callable_values;
+mod rust_defaults;
 mod rust_iterated;
 mod rust_module_paths;
 mod rust_operators;
 mod rust_passes_ahead;
 mod rust_read_values;
 mod rust_source_shapes;
+mod rust_test_build;
 mod static_lookup_shapes;
 mod typescript_paths;
 

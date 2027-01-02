@@ -20,7 +20,7 @@ pub(super) fn retain(
     input: &crate::ModulePlacementInput<'_>,
     files: &[SelectedFile<'_>],
     configurations: &Configurations<'_>,
-    admitted: &BTreeMap<String, Option<bool>>,
+    admitted: &super::AdmittedModules,
     prepared: &mut PreparedModule,
 ) {
     if !matches!(input.namespace(), SymbolNamespace::Package { .. }) {

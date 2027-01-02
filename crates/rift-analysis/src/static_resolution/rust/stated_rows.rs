@@ -150,14 +150,40 @@ impl PathKey {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct FileModulePaths {
     pub(super) base: Vec<String>,
+    pub(super) test_base: Vec<String>,
     /// The modules the file declares with a body, in source order.
     pub(super) inline: Vec<InlineModule>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct InlineModule {
+    pub(super) test_path: Vec<String>,
     pub(super) path: Vec<String>,
     pub(super) body: ByteRange,
+}
+
+impl FileModulePaths {
+    pub(super) fn new(base: Vec<String>, inline: Vec<InlineModule>) -> Self {
+        let mut test_base = base.clone();
+        super::test_build::in_test(&mut test_base);
+        Self {
+            base,
+            test_base,
+            inline,
+        }
+    }
+}
+
+impl InlineModule {
+    pub(super) fn new(path: Vec<String>, body: ByteRange) -> Self {
+        let mut test_path = path.clone();
+        super::test_build::in_test(&mut test_path);
+        Self {
+            test_path,
+            path,
+            body,
+        }
+    }
 }
 
 /// One declaration that states a key.
@@ -374,21 +400,33 @@ impl PlacedRows {
             };
             let base = file.placement.module_path();
             let key = selection.projected_key(file.path, base);
+            let test = key.as_deref().is_some_and(super::test_build::is_test);
             if !base.is_empty() {
-                let placed = keyed(base, key);
-                state(TableName::Bases, placed.as_deref().unwrap_or(base), 0);
+                let mut placed = base.to_vec();
+                apply_key(&mut placed, key.as_ref());
+                state(TableName::Bases, &placed, 0);
             }
             for (ordinal, symbol) in (0_u32..).zip(file.facts.symbols()) {
                 used += 1;
                 let tables = Self::tables(physical, symbol);
-                if tables.is_empty() || physical.conditional(symbol.item_range) {
+                let admission = physical.item_admission(symbol.item_range.start);
+                if tables.is_empty()
+                    || admission.admitted() != Some(true)
+                    || (test && admission.test != Some(true))
+                {
                     continue;
                 }
                 let target = Target { file, symbol };
-                if let Some(path) = target.admitted_path().filter(|_| admitted(target)) {
-                    let keyed = keyed(&path, key);
+                if let Some(mut path) = target.admitted_path().filter(|_| admitted(target)) {
+                    apply_key(&mut path, key.as_ref());
+                    if admission.test_only() && !test {
+                        if tables.contains(&TableName::Modules) {
+                            state(TableName::InactiveModules, &path, ordinal);
+                        }
+                        super::test_build::in_test(&mut path);
+                    }
                     for table in tables {
-                        state(*table, keyed.as_deref().unwrap_or(&path), ordinal);
+                        state(*table, &path, ordinal);
                     }
                 }
             }
@@ -497,14 +535,15 @@ fn stated_bytes(statements: &[Statement]) -> usize {
     rows.fold(0, usize::saturating_add)
 }
 
-/// The path of a declaration under the own crate key of its file, where that differs from
-/// the crate name: as `keyed_path` gives it.
-pub(super) fn keyed(path: &[String], own_key: Option<&String>) -> Option<Vec<String>> {
-    let name = path.first()?;
-    let key = own_key?;
-    key.strip_prefix(name.as_str())?
-        .starts_with('@')
-        .then(|| with_crate(path, key))
+/// Keep the declared crate name unless the placement has its own key for that crate.
+pub(super) fn apply_key(path: &mut [String], key: Option<&String>) {
+    if let (Some(key), Some(name)) = (key, path.first_mut())
+        && key
+            .strip_prefix(name.as_str())
+            .is_some_and(|rest| rest.starts_with('@'))
+    {
+        name.clone_from(key);
+    }
 }
 
 /// `path` in the crate with the key `key`.
@@ -528,9 +567,9 @@ impl FileRows {
             .and_then(<[String]>::split_first)
             .map_or((None, &[][..]), |(own, others)| (Some(own), others));
         let written = document.placement.module_path();
-        let modules = |key: Option<&String>| FileModulePaths {
-            base: key.map_or_else(|| written.to_vec(), |key| with_crate(written, key)),
-            inline: Vec::new(),
+        let modules = |key: Option<&String>| {
+            let base = key.map_or_else(|| written.to_vec(), |key| with_crate(written, key));
+            FileModulePaths::new(base, Vec::new())
         };
         let mut stating = Stating {
             own_key,
@@ -557,7 +596,29 @@ impl FileRows {
                 continue;
             };
             if let Some(emission) = Self::select(file, target) {
-                stating.state(symbol, ordinal, &path, emission);
+                let admission = file.rust_admission(symbol.item_range.start);
+                if own_key.is_some_and(|key| super::test_build::is_test(key))
+                    && admission.test != Some(true)
+                {
+                    continue;
+                }
+                let test_only = admission.test_only();
+                if test_only
+                    && matches!(emission.action, Action::Module)
+                    && !own_key.is_some_and(|key| super::test_build::is_test(key))
+                {
+                    stating.state(
+                        symbol,
+                        ordinal,
+                        &path,
+                        Emission {
+                            action: Action::InactiveModule,
+                            conditional: false,
+                        },
+                        false,
+                    );
+                }
+                stating.state(symbol, ordinal, &path, emission, test_only);
             }
         }
         stating.state_bases();
@@ -661,12 +722,16 @@ impl FileRows {
         let modules = std::iter::once(&self.own)
             .chain(&self.others)
             .map(|paths| {
-                let inline = paths
-                    .inline
-                    .iter()
-                    .map(|inline| size_of::<InlineModule>().saturating_add(segments(&inline.path)));
+                let inline = paths.inline.iter().map(|inline| {
+                    size_of::<InlineModule>()
+                        .saturating_add(segments(&inline.path))
+                        .saturating_add(segments(&inline.test_path))
+                });
                 inline
-                    .fold(segments(&paths.base), usize::saturating_add)
+                    .fold(
+                        segments(&paths.base).saturating_add(segments(&paths.test_base)),
+                        usize::saturating_add,
+                    )
                     .saturating_add(size_of::<FileModulePaths>())
             })
             .fold(0, usize::saturating_add);
@@ -700,24 +765,42 @@ struct Stating<'keys> {
 impl Stating<'_> {
     /// States the declaration at `path` under each crate key of its file: in the module
     /// paths of each other crate that declares the file, then under the own key.
-    fn state(&mut self, symbol: &SyntaxSymbol, ordinal: u32, path: &[String], emission: Emission) {
+    fn state(
+        &mut self,
+        symbol: &SyntaxSymbol,
+        ordinal: u32,
+        path: &[String],
+        emission: Emission,
+        test_only: bool,
+    ) {
         if emission.conditional {
             self.unavailable.push(symbol.item_range);
         }
-        let keyed = PathKey::new(keyed(path, self.own_key).as_deref().unwrap_or(path));
+        let mut own = path.to_vec();
+        apply_key(&mut own, self.own_key);
+        if test_only {
+            super::test_build::in_test(&mut own);
+        }
+        let keyed = PathKey::new(&own);
         for other in 0..self.others.len() {
             let Some(key) = self.others[other].base.first() else {
                 continue;
             };
-            let path = with_crate(path, key);
+            let mut path = with_crate(path, key);
+            if test_only {
+                super::test_build::in_test(&mut path);
+            }
             if let Some(inline) = self.state_at(symbol, ordinal, path, &keyed, emission) {
                 self.others[other].inline.push(inline);
             }
         }
-        let path = match (self.own_key, self.own.base.is_empty()) {
+        let mut path = match (self.own_key, self.own.base.is_empty()) {
             (Some(key), false) => with_crate(path, key),
             _ => path.to_vec(),
         };
+        if test_only {
+            super::test_build::in_test(&mut path);
+        }
         if let Some(inline) = self.state_at(symbol, ordinal, path, &keyed, emission) {
             self.own.inline.push(inline);
         }
@@ -760,7 +843,7 @@ impl Stating<'_> {
                 }
                 state(TableName::Types, &key, 0);
                 state(TableName::Modules, &key, 0);
-                return symbol.body_range.map(|body| InlineModule { path, body });
+                return symbol.body_range.map(|body| InlineModule::new(path, body));
             }
             Action::Item(item) => {
                 if symbol.container.is_some() {
@@ -1470,14 +1553,22 @@ impl<'source> Namespaces<'source> {
 
     /// The declaration `table` names at `path`.
     pub(super) fn stated(&self, table: TableName, path: &[String]) -> Stated<'source> {
-        self.stated_at(table, path, path)
+        let stated = self.stated_at(table, path, path);
+        if let Some(plain) = super::test_build::normal(path) {
+            return self.test_declarations(stated, self.stated_at(table, &plain, plain.as_slice()));
+        }
+        stated
     }
 
     /// The type without a name of its own that implementations in the crate spell `name`.
     pub(super) fn structural_type(&self, crate_name: &str, name: &str) -> Option<Target<'source>> {
         let table = TableName::StructuralTypes;
-        self.stated_at(table, &[crate_name, name], &(crate_name, name))
-            .target()
+        let found = self.stated_at(table, &[crate_name, name], &(crate_name, name));
+        if let Some(plain) = crate_name.strip_suffix(super::test_build::TEST) {
+            let other = self.stated_at(table, &[plain, name], &(plain, name));
+            return self.test_declarations(found, other).target();
+        }
+        found.target()
     }
 
     fn stated_at<S: AsRef<str>, Q: Asked + ?Sized>(
@@ -1504,6 +1595,13 @@ impl<'source> Namespaces<'source> {
 
     /// Whether `table` has a row at `path`.
     pub(super) fn states(&self, table: TableName, path: &[String]) -> bool {
+        if path
+            .first()
+            .is_some_and(|key| super::test_build::is_test(key))
+            && table != TableName::InactiveModules
+        {
+            return !matches!(self.stated(table, path), Stated::Missing);
+        }
         let found = self.stated.row(table, path);
         record_presence(stated_form(table), path, found.map(address));
         found.is_some()
@@ -1513,6 +1611,7 @@ impl<'source> Namespaces<'source> {
     pub(super) fn base_below(&self, prefix: &[String]) -> bool {
         record_below(TableName::Bases.into(), prefix);
         self.stated.below(TableName::Bases, prefix)
+            || super::test_build::normal(prefix).is_some_and(|plain| self.base_below(&plain))
     }
 
     /// The module paths of the file at `path` in its own crate.
@@ -1572,6 +1671,7 @@ mod tests {
         let own = FileRows {
             own: FileModulePaths {
                 base: vec!["app".to_owned()],
+                test_base: vec![super::super::test_build::test_key("app")],
                 inline: Vec::new(),
             },
             others: Vec::new(),

@@ -4272,12 +4272,15 @@ fn a_file_placed_under_an_open_condition_first_supplies_no_edges() {
     let admitted = super::module_admission(
         &std::collections::BTreeMap::from([(
             "src/maybe.rs".to_owned(),
-            vec![("src/lib.rs".to_owned(), super::Declaring::Known(Some(true)))],
+            vec![(
+                "src/lib.rs".to_owned(),
+                super::Declaring::Known(super::Admission::both(Some(true))),
+            )],
         )]),
         &std::collections::BTreeSet::from(["src/maybe.rs".to_owned()]),
         1,
     );
-    assert_eq!(admitted["src/maybe.rs"], None);
+    assert_eq!(admitted["src/maybe.rs"], super::Admission::default());
 }
 
 #[test]
@@ -7887,4 +7890,30 @@ fn a_request_names_the_modules_beside_a_file_a_path_attribute_names() {
     ];
     let (modules, _) = requested_sources(&files, RequestedSources::Modules);
     assert_eq!(modules, ["src/held.rs", "src/lib.rs", "src/shape.rs"]);
+}
+
+#[test]
+fn a_child_module_must_be_enabled_in_the_same_build_as_its_parent() {
+    use super::{Admission, Declaring};
+    let tests = Admission {
+        normal: Some(false),
+        test: Some(true),
+    };
+    let ordinary = Admission {
+        normal: Some(true),
+        test: Some(false),
+    };
+    let declaring = std::collections::BTreeMap::from([
+        (
+            "parent".to_owned(),
+            vec![("root".to_owned(), Declaring::Known(tests))],
+        ),
+        (
+            "child".to_owned(),
+            vec![("parent".to_owned(), Declaring::Known(ordinary))],
+        ),
+    ]);
+    let admitted = super::module_admission(&declaring, &std::collections::BTreeSet::new(), 2);
+    assert_eq!(admitted["parent"], tests);
+    assert_eq!(admitted["child"], Admission::both(Some(false)));
 }

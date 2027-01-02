@@ -21,7 +21,7 @@ pub(super) const TYPES: &str = "pub struct K { pub inner: J }\n\
                      pub struct E;\n";
 
 /// The targets of the calls `source` writes as `site`, in the file at `path`.
-fn calls_in(sources: &[(&str, &str)], path: &str, site: &str) -> Vec<String> {
+pub(super) fn calls_in(sources: &[(&str, &str)], path: &str, site: &str) -> Vec<String> {
     let source = sources
         .iter()
         .find(|(candidate, _)| *candidate == path)
@@ -818,5 +818,107 @@ fn compound_alias_arguments_are_refused_until_their_parameters_are_substituted()
     let source = "pub struct P<T>(T); impl P<Option<u8>> { pub fn go(&self) {} }
         impl P<Option<u16>> { pub fn go(&self) {} } type A<T> = P<Option<T>>;
         pub fn run(k: A<u8>) { k.go(); }";
+    assert!(header_taken(source, "k.go()").is_none());
+}
+
+#[test]
+fn a_function_copied_to_a_local_keeps_its_call_target() {
+    for value in ["free", "crate::free", "{ free }", "(free)"] {
+        let body =
+            format!("pub fn free() {{}} pub fn run() {{ let f = {value}; let g = f; g(); }}");
+        assert_calls(&body, "g()", "free");
+    }
+    let body = "mod other { pub fn free() {} } use other::free as renamed;\n\
+                pub fn run() { let f = renamed; f(); }";
+    assert_eq!(calls(body, "f()"), [format!("{ROOT}/other#free")]);
+}
+
+#[test]
+fn a_reassigned_or_unknown_function_value_has_no_call_target() {
+    for body in [
+        "pub fn run() { let mut f = free; f = other; f(); }",
+        "pub fn run() { let mut f = free; f(); f = other; }",
+        "pub fn run(c: bool) { let f = if c { free } else { other }; f(); }",
+        "pub fn run(f: fn()) { f(); }",
+        "pub fn run() { let mut f: fn() = free; let r = &mut f; *r = other; f(); }",
+        "pub fn run() { let mut /* retained */ f: fn() = free; let r = &mut f; *r = other; f(); }",
+    ] {
+        let body = format!("pub fn free() {{}} pub fn other() {{}} {body}");
+        assert!(calls(&body, "f()").is_empty(), "{body}");
+    }
+}
+
+#[test]
+fn an_import_changed_in_another_file_reaches_copied_function_callers() {
+    let library = "mod other; pub fn run() { let f = other::selected; f(); }";
+    let sources = |other| [("src/lib.rs", library), ("src/other.rs", other)];
+    let [first, second] = after_an_edit(
+        &sources("pub fn first() {} pub fn second() {} pub use first as selected;"),
+        &sources("pub fn first() {} pub fn second() {} pub use second as selected;"),
+        "f()",
+    );
+    assert_eq!(first, [format!("{ROOT}/other#first")]);
+    assert_eq!(second, [format!("{ROOT}/other#second")]);
+}
+
+#[test]
+fn a_concrete_type_calls_its_traits_default() {
+    let body = "pub trait Go { fn dflt(&self) {} } impl Go for K {}\n\
+                pub fn run(k: K, lent: &K) { k.dflt(); lent.dflt(); }";
+    for site in ["k.dflt()", "lent.dflt()"] {
+        assert_calls(body, site, "Go/dflt");
+    }
+    let body = "pub trait Go { fn dflt(&self) {} }\n\
+                impl Go for K { fn dflt(&self) {} }\n\
+                pub fn run(k: K) { k.dflt(); }";
+    assert_calls(body, "k.dflt()", "K/dflt");
+}
+
+#[test]
+fn defaults_compete_with_inherent_methods_and_visible_traits() {
+    for (definitions, expected) in [
+        ("impl K { pub fn dflt(&self) {} }", Some("K/dflt")),
+        (
+            "pub trait Other { fn dflt(&self) {} } impl Other for K {}",
+            None,
+        ),
+        (
+            "mod other { pub trait Other { fn dflt(&self) {} } impl Other for crate::K {} }",
+            Some("Go/dflt"),
+        ),
+    ] {
+        let body = format!(
+            "pub trait Go {{ fn dflt(&self) {{}} }} impl Go for K {{}}\n\
+                            {definitions} pub fn run(k: K) {{ k.dflt(); }}"
+        );
+        let expected = expected.map(|member| format!("{ROOT}#{member}"));
+        assert_eq!(
+            calls(&body, "k.dflt()"),
+            expected.into_iter().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn an_implementation_added_in_another_file_reaches_default_callers() {
+    let library = "mod other; pub struct K; pub trait Go { fn dflt(&self) {} }\n\
+                   pub fn run(k: K) { k.dflt(); }";
+    let sources = |other| [("src/lib.rs", library), ("src/other.rs", other)];
+    let [first, second] = after_an_edit(
+        &sources("use crate::{K, Go};"),
+        &sources("use crate::{K, Go}; impl Go for K {}"),
+        "k.dflt()",
+    );
+    assert!(first.is_empty());
+    assert_eq!(second, [format!("{ROOT}#Go/dflt")]);
+}
+
+#[test]
+fn a_default_in_an_unknown_configuration_stays_a_candidate() {
+    let source = "pub struct K;
+        pub trait Certain { fn go(&self) {} } impl Certain for K {}
+        pub trait Maybe { fn go(&self) {} }
+        #[cfg(feature = \"wide\")] impl Maybe for K {}
+        pub fn run(k: K) { k.go(); }";
     assert!(header_taken(source, "k.go()").is_none());
 }

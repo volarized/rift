@@ -51,6 +51,7 @@ pub(in crate::static_resolution) enum TableName {
     ReferenceOwners,
     /// The traits that declare a method with the name of one of the standard iterators.
     IteratorTraits,
+    TraitImplementations,
     ConditionalModules,
     InactiveModules,
     Bases,
@@ -138,6 +139,7 @@ impl TableName {
             | Self::LocalDeref
             | Self::Referents
             | Self::ReferenceOwners
+            | Self::TraitImplementations
             | Self::IteratorTraits
             | Self::ConditionalModules
             | Self::InactiveModules
@@ -758,6 +760,16 @@ impl Asking {
 /// present place.
 pub(in crate::static_resolution) fn record_declarations(path: &str) {
     record_file(path);
+}
+
+/// Records the bindings used by an implementation whose header is retained in a row.
+pub(in crate::static_resolution) fn record_bindings(path: &str) {
+    reads(|reads| {
+        reads.part(path);
+        if reads.parts.contains(path) {
+            reads.asking.bindings(path);
+        }
+    });
 }
 
 /// Records that the step reads `target` and nothing else of its file: its text, its facts,

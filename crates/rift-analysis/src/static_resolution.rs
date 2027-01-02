@@ -1077,13 +1077,13 @@ const SCANNED_BINDINGS_MAX: usize = 16;
 /// Conditional items of one file with what the configuration admits for each.
 #[derive(Default)]
 struct Conditions {
-    items: Vec<(ByteRange, Option<bool>)>,
+    items: Vec<(ByteRange, crate::analyzer::module::RustAdmission)>,
     /// The items by range when they nest, so a lookup reads the items around a position.
-    nested: Option<EnclosingDefinitions<Option<bool>>>,
+    nested: Option<EnclosingDefinitions<crate::analyzer::module::RustAdmission>>,
 }
 
 impl Conditions {
-    fn new(items: Vec<(ByteRange, Option<bool>)>) -> Self {
+    fn new(items: Vec<(ByteRange, crate::analyzer::module::RustAdmission)>) -> Self {
         let nested = (items.len() > SCANNED_BINDINGS_MAX).then(|| {
             EnclosingDefinitions::new(
                 items
@@ -1094,19 +1094,21 @@ impl Conditions {
         Self { items, nested }
     }
 
-    /// Whether an item containing `position` satisfies `holds`.
-    fn any(&self, position: u64, holds: impl Fn(Option<bool>) -> bool) -> bool {
-        let containing = self
+    /// Join the surrounding conditions separately for each build.
+    fn admission(&self, position: u64) -> crate::analyzer::module::RustAdmission {
+        use crate::analyzer::module::RustAdmission;
+        let admitted = RustAdmission::both(Some(true));
+        if let Some(containing) = self
             .nested
             .as_ref()
-            .and_then(|nested| nested.containing(position, position.checked_add(1)?));
-        match containing {
-            Some(mut containing) => containing.any(|admitted| holds(*admitted)),
-            None => self
-                .items
-                .iter()
-                .any(|(item, admitted)| item.contains(position) && holds(*admitted)),
+            .and_then(|nested| nested.containing(position, position.checked_add(1)?))
+        {
+            return containing.fold(admitted, |all, item| all.inside(*item));
         }
+        self.items
+            .iter()
+            .filter(|(range, _)| range.contains(position))
+            .fold(admitted, |all, (_, item)| all.inside(*item))
     }
 }
 
@@ -1150,6 +1152,10 @@ struct File<'source> {
     /// The other crate, by its position among the file's crate keys after the first, whose
     /// module tree this reading of a Rust file follows; `None` reads it in its own crate.
     rust_crate_context: Option<usize>,
+    /// A module file selected only in the project test build.
+    rust_test_module: OnceLock<()>,
+    /// Rust modules this file's conditional item chains declare, with their admission.
+    chain_modules: BTreeMap<&'source str, Option<bool>>,
     /// The Rust implementations around a position, each by its place in the file. Built by
     /// the first lookup; a file nobody looks into has none.
     implementations: OnceLock<EnclosingDefinitions<usize>>,
@@ -1339,8 +1345,6 @@ struct FileTables<'source> {
     /// The places of the heritage edges in the file, in the order of the declarations the
     /// edges start at. Built by the first lookup, like `implementations`.
     heritage: OnceLock<Vec<usize>>,
-    /// Rust modules this file's conditional item chains declare, with their admission.
-    chain_modules: BTreeMap<&'source str, Option<bool>>,
 }
 
 #[derive(Default)]
@@ -1553,7 +1557,6 @@ impl<'source> FileTables<'source> {
             unknown_member_writes: BTreeSet::new(),
             conditions: Conditions::default(),
             heritage: OnceLock::new(),
-            chain_modules: BTreeMap::new(),
         }
     }
 }
@@ -1609,7 +1612,9 @@ impl<'source> File<'source> {
             conditions.push((
                 item.range,
                 file.text(item.attribute)
-                    .and_then(|text| configuration?.attribute(text)),
+                    .zip(configuration)
+                    .map(|(text, configuration)| configuration.readings(text))
+                    .unwrap_or_default(),
             ));
         }
         file.conditions = Conditions::new(conditions);
@@ -1630,6 +1635,8 @@ impl<'source> File<'source> {
             language: document.language(),
             facts,
             rust_crate_context: None,
+            rust_test_module: OnceLock::new(),
+            chain_modules: BTreeMap::new(),
             implementations: OnceLock::new(),
             rust_imports: OnceLock::new(),
             rust_headers: OnceLock::new(),
@@ -1656,6 +1663,8 @@ impl<'source> File<'source> {
             language,
             facts,
             rust_crate_context: None,
+            rust_test_module: OnceLock::new(),
+            chain_modules: BTreeMap::new(),
             implementations: OnceLock::new(),
             rust_imports: OnceLock::new(),
             rust_headers: OnceLock::new(),
@@ -1707,12 +1716,6 @@ impl<'source> File<'source> {
             return None;
         }
         self.rust_library_root
-    }
-
-    /// Whether the file is known without its tables to have no conditional item.
-    fn is_unconditional(&self) -> bool {
-        let carried = self.carried.as_ref();
-        carried.is_some_and(|carried| carried.source.conditions.is_empty())
     }
 
     /// Whether the declarations come from the previous publication.
@@ -2645,7 +2648,12 @@ impl<'source> File<'source> {
             name,
             position,
             work,
-            |binding| accepts(binding) && !(rust && binding.available_from > position),
+            |binding| {
+                accepts(binding)
+                    && !(rust
+                        && (binding.available_from > position
+                            || !self.visible_from(binding.name, position)))
+            },
             |binding, first| match best {
                 Some(current)
                     if !first && rust && binding.available_from > current.available_from =>

@@ -487,3 +487,68 @@ fn shared_rows_respect_the_space_left_for_replay() {
     });
     assert_eq!(held, [true, false]);
 }
+
+#[test]
+fn shared_modules_keep_conditional_items_and_select_calls_per_placement() {
+    use rift_protocol::read::EdgeKind;
+    use rift_provider::NormalizedTarget;
+
+    let lib = source_file("src/lib.rs", "");
+    let first = source_file("tests/first.rs", "mod common;");
+    let second = source_file("tests/second.rs", "mod common;");
+    let changed = source_file("tests/second.rs", "#[cfg(test)] mod common;");
+    let common = source_file(
+        "tests/common/mod.rs",
+        "fn ordinary() {}
+         #[cfg(test)] fn helper() {}
+         #[cfg(not(test))] fn normal() { ordinary(); }
+         #[cfg(test)] mod checks {
+             fn run() { super::helper(); }
+         }
+         #[cfg(unknown)] mod other { fn nested() {} }",
+    );
+    let before = build(&[&lib, &first, &second, &common], false, 1, (None, None));
+    let files = [&lib, &first, &changed, &common];
+    let after = build(&files, false, 2, (Some(&before), None));
+    assert_equal(
+        &after,
+        &build(&files, false, 2, (None, None)),
+        "only the second module became test-only",
+    );
+    for (view, second_normal) in [(&before, true), (&after, false)] {
+        let mut targets = view
+            .static_uses()
+            .filter(|row| row.kind == EdgeKind::Calls)
+            .filter_map(|row| match row.target {
+                NormalizedTarget::Symbol(id) => Some(id.as_str().to_owned()),
+                NormalizedTarget::Contribution(_) => None,
+            })
+            .collect::<Vec<_>>();
+        targets.sort();
+        let mut calls = vec![
+            "rift://symbol/rust/first/common#helper",
+            "rift://symbol/rust/first/common#ordinary",
+            "rift://symbol/rust/second/common#helper",
+        ];
+        if second_normal {
+            calls.push("rift://symbol/rust/second/common#ordinary");
+        }
+        assert_eq!(targets, calls);
+        for name in ["first", "second"] {
+            for (module, item) in [("checks", "run"), ("other", "nested")] {
+                let owner = format!("rift://symbol/rust/{name}/common/{module}");
+                let target = format!("{owner}#{item}");
+                let count = view
+                    .static_uses()
+                    .filter(|row| {
+                        row.kind == EdgeKind::Contains
+                            && row.owner.is_some_and(|id| id.as_str() == owner)
+                            && matches!(&row.target, NormalizedTarget::Symbol(id)
+                                if id.as_str() == target)
+                    })
+                    .count();
+                assert_eq!(count, 1, "{target}");
+            }
+        }
+    }
+}

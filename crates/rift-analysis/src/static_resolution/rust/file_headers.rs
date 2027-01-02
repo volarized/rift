@@ -169,9 +169,9 @@ impl File<'_> {
 
     /// Fails unless the headers taken over are those the tables of the file give.
     #[cfg(test)]
-    pub(super) fn check_headers(&self) {
+    pub(super) fn check_headers(&self, fresh: &File<'_>) {
         let ready = self.ready_headers().map(Arc::as_ref);
-        let read = FileHeaders::of(self);
+        let read = FileHeaders::of(fresh);
         let path = self.document.path.as_str();
         assert_eq!(ready, read.as_ref(), "the headers of {path}");
     }

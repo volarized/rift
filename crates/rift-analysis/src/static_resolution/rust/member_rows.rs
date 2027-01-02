@@ -6,7 +6,7 @@
 //! listed by the path they come to ([`Landings`]), so an edit changes the lists of its own
 //! files, and nothing goes through the members of all files.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use get_size2::GetSizeTracker;
@@ -24,6 +24,7 @@ use super::sorted_map::SortedMap;
 use super::stated_rows::{
     Contributor, Contributors, PathKey, STATED, StatedRows, address, second_address,
 };
+use super::trait_implementations::Implementation;
 use super::{Method, Namespaces, Target, record_declaration};
 
 /// The tables whose rows come to the path of the type.
@@ -48,6 +49,7 @@ pub(in crate::static_resolution) struct Landings {
     moved: SortedMap<PathKey, Arc<[PathKey]>>,
     /// The methods of other placements at a path, in order. No file states these.
     placed: SortedMap<PathKey, Arc<[PlacedMember]>>,
+    pub(super) implementations: SortedMap<PathKey, SortedMap<ProjectPath, Arc<[Implementation]>>>,
     /// The type behind each path of an associated type that an implementation is written
     /// for. A path without an entry leads to no type.
     associated: SortedMap<PathKey, PathKey>,
@@ -137,6 +139,62 @@ impl Landings {
         }
     }
 
+    pub(super) fn replace_implementations(
+        &mut self,
+        file: &ProjectPath,
+        earlier: &[(PathKey, Implementation)],
+        now: &[(PathKey, Implementation)],
+        reached: &mut BTreeSet<(PathKey, ProjectPath)>,
+    ) {
+        let mut changes = BTreeMap::new();
+        for (path, item) in earlier {
+            changes
+                .entry(path)
+                .or_insert_with(|| (Vec::new(), Vec::new()))
+                .0
+                .push(item);
+        }
+        for (path, item) in now {
+            changes
+                .entry(path)
+                .or_insert_with(|| (Vec::new(), Vec::new()))
+                .1
+                .push(item);
+        }
+        for (path, (old, new)) in changes {
+            if old == new {
+                continue;
+            }
+            reached.insert((path.clone(), file.clone()));
+            let mut rows = self.implementations.get(path).cloned().unwrap_or_default();
+            let bytes = |items: &[&Implementation]| {
+                if items.is_empty() {
+                    return 0;
+                }
+                items.iter().fold(
+                    path.bytes()
+                        + file.as_str().len()
+                        + size_of::<(ProjectPath, Arc<[Implementation]>)>(),
+                    |n, item| n.saturating_add(item.bytes()),
+                )
+            };
+            self.bytes = self
+                .bytes
+                .saturating_sub(bytes(&old))
+                .saturating_add(bytes(&new));
+            if new.is_empty() {
+                rows.remove(file);
+            } else {
+                rows.insert(file.clone(), new.into_iter().cloned().collect());
+            }
+            if rows.is_empty() {
+                self.implementations.remove(path);
+            } else {
+                self.implementations.insert(path.clone(), rows);
+            }
+        }
+    }
+
     /// The bytes a publication is charged for the lists.
     pub(in crate::static_resolution) fn bytes(&self) -> usize {
         let associated = self.associated.iter().map(|(path, owner)| {
@@ -159,11 +217,34 @@ impl Landings {
             let (list, tracker) = retained_arc_material(placed, tracker, |_, tracker| (0, tracker));
             (list.saturating_add(path.bytes()), tracker)
         });
+        let (implementations, tracker) =
+            self.implementations
+                .retained_size(tracker, |path, rows, tracker| {
+                    let (list, tracker) = rows.retained_size(tracker, |file, items, tracker| {
+                        let (bytes, tracker) =
+                            retained_arc_material(items, tracker, |items, tracker| {
+                                (
+                                    items
+                                        .iter()
+                                        .map(|item| {
+                                            item.bytes().saturating_sub(size_of::<Implementation>())
+                                        })
+                                        .sum(),
+                                    tracker,
+                                )
+                            });
+                        (bytes.saturating_add(file.as_str().len()), tracker)
+                    });
+                    (list.saturating_add(path.bytes()), tracker)
+                });
         let associated = |path: &PathKey, owner: &PathKey, tracker| {
             (path.bytes().saturating_add(owner.bytes()), tracker)
         };
         let (associated, tracker) = self.associated.retained_size(tracker, associated);
-        let bytes = moved.saturating_add(placed).saturating_add(associated);
+        let bytes = moved
+            .saturating_add(placed)
+            .saturating_add(associated)
+            .saturating_add(implementations);
         (bytes, tracker)
     }
 
@@ -182,6 +263,10 @@ impl Landings {
             placed(self),
             placed(fresh),
             "the methods of other placements"
+        );
+        assert_eq!(
+            self.implementations, fresh.implementations,
+            "implemented traits"
         );
         assert_eq!(self.bytes, fresh.bytes, "the bytes of the lists");
         for (path, owner) in fresh.associated.iter() {
@@ -241,6 +326,20 @@ impl<'rows> Belonging<'rows> {
         let owners = methods.iter().filter_map(|by| self.method_owner(by));
         let owners = member.into_iter().chain(owners);
         owners.map(|owner| owner.member(from.name())).collect()
+    }
+
+    fn implementations(self, path: &ProjectPath) -> Vec<(PathKey, Implementation)> {
+        self.types
+            .owners(path.as_str())
+            .into_iter()
+            .flat_map(|owners| owners.provided.iter())
+            .filter_map(|kept| {
+                Some((
+                    self.owner(&kept.owner)?.clone(),
+                    kept.implementation.clone(),
+                ))
+            })
+            .collect()
     }
 
     /// The methods of the file at `path` at its other placements, with the paths they come to.
@@ -426,6 +525,7 @@ pub(super) struct Reached {
     pub(super) members: BTreeSet<PathKey>,
     /// The paths where an associated type differs.
     pub(super) associated: BTreeSet<PathKey>,
+    pub(super) implementations: BTreeSet<(PathKey, ProjectPath)>,
 }
 
 /// An associated type written out, with whether the configuration leaves it open.
@@ -465,6 +565,9 @@ impl<'source> Namespaces<'source> {
         Some(Method {
             target,
             implementation: implementations.get(place)?,
+            implementation_file: target.file.path.as_str(),
+            provided: None,
+            conditional: false,
         })
     }
 
@@ -496,11 +599,26 @@ impl<'source> Namespaces<'source> {
                 state(target.file.path.as_str());
             }
         });
+        if let Some(plain) = super::test_build::normal(path) {
+            let common = self
+                .member_at(&plain)
+                .filter(|target| self.in_test_build(*target));
+            if common.is_some() && target.is_some() {
+                return None;
+            }
+            return target.or(common);
+        }
         target
     }
 
     /// Whether any member is at `path`.
     pub(super) fn has_member(&self, path: &[String]) -> bool {
+        if path
+            .first()
+            .is_some_and(|name| super::test_build::is_test(name))
+        {
+            return self.member_at(path).is_some();
+        }
         let (held, _) = self.held_member(&PathKey::new(path));
         record_presence(self.member_form(TableName::Members), path, held);
         held.is_some()
@@ -536,12 +654,46 @@ impl<'source> Namespaces<'source> {
         };
         record_presence(self.member_form(TableName::Methods), path, held);
         held.is_some()
+            || super::test_build::normal(path).is_some_and(|plain| self.has_method(&plain))
     }
 
     /// The methods at `path`; none where no method is. Its readers go on to the methods
     /// themselves and to the headers of their implementations, and an edit of a header
     /// touches each method below it.
     pub(super) fn methods_at(&self, path: &[String]) -> Vec<Method<'source>> {
+        let mut methods = self.declared_methods_at(path);
+        let plain = super::test_build::normal(path);
+        if let Some(plain) = &plain {
+            methods.extend(self.declared_methods_at(plain));
+        }
+        let admitted = |method: &Method<'source>| {
+            if plain.is_some() {
+                self.in_test_build(method.target)
+                    && self
+                        .source_files
+                        .0
+                        .get(method.implementation_file)
+                        .is_some_and(|file| {
+                            file.rust_admission(method.implementation.type_path.start)
+                                .test
+                                == Some(true)
+                        })
+            } else {
+                !self.test_only(method.target)
+            }
+        };
+        // Only overrides in this build can replace the trait body. A test
+        // override can belong to an implementation under the ordinary key.
+        methods.retain(admitted);
+        self.add_default_methods(path, &mut methods);
+        if let Some(plain) = &plain {
+            self.add_default_methods(plain, &mut methods);
+        }
+        methods.retain(admitted);
+        methods
+    }
+
+    fn declared_methods_at(&self, path: &[String]) -> Vec<Method<'source>> {
         let key = PathKey::new(path);
         let rows = self.member_rows();
         let methods = rows.methods(&key).into_iter();
@@ -614,7 +766,7 @@ impl<'source> Namespaces<'source> {
             associated: &associated,
             ..now
         };
-        let mut placed = found.files.iter().collect::<BTreeSet<_>>();
+        let mut placed = found.files.clone();
         if earlier.is_none() || !differing.is_empty() {
             let is_differing = |implemented: &Implemented| match implemented {
                 Implemented::Member(path) => differing.contains(path),
@@ -625,27 +777,43 @@ impl<'source> Namespaces<'source> {
                     for from in stated.keys_of(TableName::Methods, path.as_str()) {
                         self.relocate(from, (now, settled), &mut found.members);
                     }
-                    placed.insert(path);
+                    placed.insert(path.clone());
                 } else if earlier.is_none() {
-                    placed.insert(path);
+                    placed.insert(path.clone());
                 }
             }
         }
         for path in placed {
-            let earlier = before.map_or_else(Vec::new, |before| before.placed(path));
-            let now = settled.placed(path);
-            if earlier.is_empty() && now.is_empty() {
-                continue;
-            }
-            let ends = earlier.iter().chain(&now).map(|(path, _)| path.clone());
-            found.members.extend(ends);
-            self.landings_mut().replace(&earlier, &now);
+            self.replace_file_members(&path, before, settled, &mut found);
         }
         if !found.associated.is_empty() {
             let files = types.files_with_member(&found.associated);
             found.files.extend(files.into_iter().cloned());
         }
         found
+    }
+
+    fn replace_file_members(
+        &mut self,
+        path: &ProjectPath,
+        before: Option<Belonging<'_>>,
+        now: Belonging<'_>,
+        found: &mut Reached,
+    ) {
+        let earlier = before.map_or_else(Vec::new, |before| before.placed(path));
+        let placed = now.placed(path);
+        found
+            .members
+            .extend(earlier.iter().chain(&placed).map(|(path, _)| path.clone()));
+        self.landings_mut().replace(&earlier, &placed);
+        let earlier = before.map_or_else(Vec::new, |before| before.implementations(path));
+        let current = now.implementations(path);
+        self.landings_mut().replace_implementations(
+            path,
+            &earlier,
+            &current,
+            &mut found.implementations,
+        );
     }
 
     fn landings_mut(&mut self) -> &mut Landings {

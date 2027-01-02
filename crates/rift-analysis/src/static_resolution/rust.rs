@@ -1,6 +1,8 @@
 //! Resolves Rust paths admitted by the captured crate and module inventory.
 
 mod alias_rows;
+mod callable_values;
+mod default_methods;
 mod deref;
 mod edited_bodies;
 mod extern_crates;
@@ -25,6 +27,8 @@ mod references;
 mod returns;
 pub(super) mod sorted_map;
 mod stated_rows;
+mod test_build;
+mod trait_implementations;
 mod trait_scope;
 mod value_reads;
 mod value_types;
@@ -303,6 +307,9 @@ pub(super) struct PriorTables<'previous> {
 struct Method<'source> {
     target: Target<'source>,
     implementation: &'source rift_syntax::StaticInherentImpl,
+    implementation_file: &'source str,
+    provided: Option<Target<'source>>,
+    conditional: bool,
 }
 
 fn path_cells(path: &[String], cells: &mut Vec<Cell>) {
@@ -909,7 +916,10 @@ impl<'source> Namespaces<'source> {
         self.reselected = held.map(|_| reselected);
         work.used = work.used.saturating_add(selection.used());
         let keys = selection.keys().filter_map(|(path, keys)| {
-            let (&path, _) = files.get_key_value(path.as_str())?;
+            let (&path, file) = files.get_key_value(path.as_str())?;
+            if keys.first().is_some_and(|key| test_build::is_test(key)) {
+                file.rust_test_module.get_or_init(|| ());
+            }
             Some((path, keys.clone()))
         });
         self.crate_keys.set_rows(keys.collect());
@@ -1303,9 +1313,29 @@ impl<'source> Namespaces<'source> {
         input: &crate::ModulePlacementInput<'_>,
         admitted_binding: &(impl Fn(Target<'source>) -> bool + Sync),
     ) {
-        let files = &self.source_files.0;
-        let rust = |file: &&File<'source>| file.language == Some(ShippedLanguage::Rust);
-        files.values().filter(rust).for_each(File::check_headers);
+        // The comparison must not open the retained files' lookup tables.
+        let configurations = RustConfigurations::new(input);
+        let files = self
+            .source_files
+            .0
+            .iter()
+            .map(|(&path, file)| {
+                let configuration = configurations.file(path);
+                let fresh = File::new(
+                    file.document,
+                    file.facts,
+                    Some(&configuration),
+                    admitted_binding,
+                    &mut Work::new(),
+                )
+                .expect("the same source was admitted");
+                if file.language == Some(ShippedLanguage::Rust) {
+                    file.check_headers(&fresh);
+                }
+                (path, fresh)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let files = &Arc::new(files);
         let none = PreparedRust {
             is_in_pass: true,
             ..PreparedRust::default()
@@ -1433,7 +1463,9 @@ impl<'source> Namespaces<'source> {
                     changed.projected.insert(document.path.clone());
                 }
                 let placed = |path: &[String]| {
-                    stated_rows::keyed(path, key).unwrap_or_else(|| path.to_vec())
+                    let mut placed = path.to_vec();
+                    stated_rows::apply_key(&mut placed, key.as_ref());
+                    placed
                 };
                 let symbols = document.facts.symbols().iter();
                 let modules = symbols.filter(|symbol| RustSymbolKind::Module.matches(symbol.kind));
@@ -1441,15 +1473,9 @@ impl<'source> Namespaces<'source> {
                     let body = symbol.body_range?;
                     let file = document;
                     let path = Target { file, symbol }.admitted_path()?;
-                    Some(InlineModule {
-                        path: placed(&path),
-                        body,
-                    })
+                    Some(InlineModule::new(placed(&path), body))
                 });
-                let paths = FileModulePaths {
-                    base: placed(base),
-                    inline: inline.collect(),
-                };
+                let paths = FileModulePaths::new(placed(base), inline.collect());
                 self.shared_files.insert((path, module), paths);
             }
         }
@@ -1565,7 +1591,7 @@ impl<'source> Namespaces<'source> {
         let scope = namespace
             .inline
             .iter()
-            .find(|inline| inline.path.as_slice() == path)
+            .find(|inline| test_build::same_module(&inline.path, path))
             .map(|inline| inline.body)
             .map_or(
                 rift_syntax::ScopeRange::File,
@@ -1684,9 +1710,10 @@ impl<'source> Namespaces<'source> {
                 };
                 // A `use` of an enclosing module does not name anything inside an inline
                 // child module; only a binding of the same module spells the path.
-                if self.module(file, binding.name.start, work)?
-                    != self.module(file, position, work)?
-                {
+                if !test_build::same_module(
+                    self.module(file, binding.name.start, work)?,
+                    self.module(file, position, work)?,
+                ) {
                     return None;
                 }
                 let mut imported = file.use_parts(path, work)?;
@@ -1752,7 +1779,12 @@ impl<'source> Namespaces<'source> {
         let position = call.range.start;
         let (module, inline_scope) = self.module_with_scope(file, position, work)?;
         let binding = match file.binding(name, position, is_value_binding, work) {
-            Binding::Found(binding) if self.module(file, binding.name.start, work)? == module => {
+            Binding::Found(binding)
+                if test_build::same_module(
+                    self.module(file, binding.name.start, work)?,
+                    module,
+                ) =>
+            {
                 Some(binding)
             }
             Binding::Found(_) | Binding::Missing => None,
@@ -1814,6 +1846,7 @@ impl<'source> Namespaces<'source> {
                 StaticBindingKind::RustUse { path } => self
                     .import_in_crate(file, path, work)
                     .filter(|(target, _)| callable_value(target)),
+                StaticBindingKind::RustValue { .. } => self.copied_callable(file, binding, work),
                 _ => None,
             };
         }
@@ -1965,15 +1998,15 @@ impl<'source> Namespaces<'source> {
             };
             path.push((*member).to_owned());
             for method in self.methods_at(&path) {
+                // The body of a trait outside the package is not declared here.
+                if method.is_default() {
+                    continue;
+                }
                 work.charge();
+                let declared = self.method_file(method)?;
                 let implemented = self
                     .implemented_traits(&method)?
-                    .filter_map(|edge| {
-                        method.target.file.source.get(
-                            usize::try_from(edge.target.start).ok()?
-                                ..usize::try_from(edge.target.end).ok()?,
-                        )
-                    })
+                    .filter_map(|edge| declared.text(edge.target))
                     .any(|name| trait_name(name) == Some(*written_trait));
                 let receiver = matches!(
                     self_kind(method.target),
@@ -1982,7 +2015,9 @@ impl<'source> Namespaces<'source> {
                 if !implemented || !receiver {
                     continue;
                 }
-                if !self.available(method.target) || selected.replace(method.target).is_some() {
+                if self.reached(file, call.range.start, method, work).is_none()
+                    || selected.replace(method.target).is_some()
+                {
                     return None;
                 }
             }
@@ -2031,9 +2066,12 @@ impl<'source> Namespaces<'source> {
         // the arguments of its header fit.
         let mut fits = Vec::new();
         if let Some(owner) = owner {
-            let mut path = self.key_path(owner)?;
+            let mut path = self.reader_path(file, position, owner)?;
             path.push(cast.member.to_owned());
             for method in self.methods_at(&path) {
+                if method.is_default() {
+                    continue;
+                }
                 work.charge();
                 let declared = self.source_files.naming(method.target)?;
                 let mut implemented = None::<receivers::Fit>;
@@ -2111,7 +2149,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         if RustSymbolKind::Trait.matches(owner.symbol.kind) {
-            let mut path = self.key_path(owner)?;
+            let mut path = self.reader_path(file, position, owner)?;
             path.push(member.to_owned());
             return self
                 .member_at(&path)
@@ -2125,7 +2163,7 @@ impl<'source> Namespaces<'source> {
         {
             return None;
         }
-        let mut path = self.key_path(owner)?;
+        let mut path = self.reader_path(file, position, owner)?;
         path.push(member.to_owned());
         self.visible_method((file, position, site), self.methods_at(&path), work)
     }
@@ -2222,7 +2260,9 @@ impl<'source> Namespaces<'source> {
             Some(context) => self
                 .context_modules(target.file.path.as_str())
                 .get(context)
-                .and_then(|scope| self.module_in(scope, target.symbol.item_range.start, work))
+                .and_then(|scope| {
+                    self.module_in(scope, target.symbol.item_range.start, false, work)
+                })
                 .map(|(path, _)| path),
             None => self.module_of(target, work),
         };
@@ -2291,7 +2331,15 @@ impl<'source> Namespaces<'source> {
                     Some(module) => module,
                     None => self.module(file, position, work)?,
                 };
-                let (target, names) = self.through_module_binding(source, &path, work)?;
+                let Some((target, names)) = self.through_module_binding(source, &path, work) else {
+                    if binding_module.is_some()
+                        || !followed.is_empty()
+                        || !matches!(namespace, Namespace::Type)
+                    {
+                        return None;
+                    }
+                    return self.linked_type(file, position, source, &path, work);
+                };
                 // Bindings that name each other can lengthen the path without end.
                 if followed.len() >= MODULE_BINDINGS_MAX {
                     work.rust_owners.end_walk(file, "exported modules");
@@ -2405,7 +2453,7 @@ impl<'source> Namespaces<'source> {
         method: &Method<'source>,
     ) -> Option<impl Iterator<Item = &'source rift_syntax::HeritageEdge>> {
         let files = &self.source_files.0;
-        let declaring = files.get(method.target.file.path.as_str())?;
+        let declaring = files.get(method.implementation_file)?;
         Some(declaring.heritage_from(method.implementation.type_path))
     }
 
@@ -2455,6 +2503,8 @@ impl<'source> Namespaces<'source> {
         visibility == Some(RustKeyword::Pub.as_str())
             || restricted
             || source == target_namespace
+            || (source.first().is_some_and(|key| test_build::is_test(key))
+                && namespace_visible(source, target_namespace, visibility))
             || (target.symbol.kinds.contains(&SymbolKind::Callable)
                 && self.has_method(path)
                 && target_namespace
@@ -2518,7 +2568,7 @@ impl<'source> Namespaces<'source> {
         let (head, tail) = parts.split_first()?;
         if RustKeyword::SelfType.matches(head) {
             if let Some(owner) = self.structural_self(file, position) {
-                let mut path = self.key_path(owner)?;
+                let mut path = self.reader_path(file, position, owner)?;
                 path.extend(tail.iter().map(|part| (*part).to_owned()));
                 return read(path);
             }
@@ -2531,7 +2581,7 @@ impl<'source> Namespaces<'source> {
                 if !RustSymbolKind::Trait.matches(owner.symbol.kind) {
                     return None;
                 }
-                let mut path = self.key_path(owner)?;
+                let mut path = self.reader_path(file, position, owner)?;
                 path.extend(tail.iter().map(|part| (*part).to_owned()));
                 return read(path);
             };
@@ -2557,14 +2607,14 @@ impl<'source> Namespaces<'source> {
         let mut local = module.to_vec();
         local.push((*head).to_owned());
         if let Some(target) = self.item(TableName::Types, &local).target()
-            && self.key_path(target).as_deref() == Some(local.as_slice())
+            && self.reader_path(file, position, target).as_deref() == Some(local.as_slice())
             && let Binding::Found(imported) = binding
         {
             let namespace = self.file_module_paths(file)?;
             let scope = namespace
                 .inline
                 .iter()
-                .find(|inline| inline.path.as_slice() == module)
+                .find(|inline| test_build::same_module(&inline.path, module))
                 .map_or(
                     crate::analyzer::module::rust_file_scope(file.document.source)?,
                     |inline| inline.body,
@@ -2585,7 +2635,7 @@ impl<'source> Namespaces<'source> {
                     }
                     let imported = file.use_parts(path, work)?;
                     let imported = imported.iter().map(String::as_str).collect::<Vec<_>>();
-                    let mut prefix = self.absolute_path(file, path.start, &imported, work)?;
+                    let mut prefix = self.absolute_path(file, position, &imported, work)?;
                     prefix.extend(tail.iter().map(|part| (*part).to_owned()));
                     read(prefix)
                 }
@@ -2600,7 +2650,7 @@ impl<'source> Namespaces<'source> {
                         .glob_target(file, position, head, Namespace::Type, None, work)
                         .and_then(GlobTarget::in_crate)
                 {
-                    let mut path = self.key_path(target)?;
+                    let mut path = self.reader_path(file, position, target)?;
                     path.extend(tail.iter().map(|part| (*part).to_owned()));
                     return Some((path, Some(ended)));
                 }
@@ -2664,18 +2714,19 @@ impl<'source> Namespaces<'source> {
                 continue;
             };
             let scope = imported.scope;
-            if !scope.contains(position)
+            if !file.visible_from(imported.range, position)
+                || !scope.contains(position)
                 || outer.is_some_and(|outer| scope == outer || !outer.encloses_scope(scope))
                 || selected.is_some_and(|(previous, _)| {
                     previous != scope && scope.encloses_scope(previous)
                 })
-                || self.module(file, imported.range.start, work)? != module
+                || !test_build::same_module(self.module(file, imported.range.start, work)?, module)
             {
                 continue;
             }
             let parts = file.use_parts(imported.range, work)?;
             let parts = parts.iter().map(String::as_str).collect::<Vec<_>>();
-            let Some(path) = self.absolute_path(file, imported.range.start, &parts, work) else {
+            let Some(path) = self.absolute_path(file, position, &parts, work) else {
                 continue;
             };
             // A child importing its parent also sees the parent's module-level
@@ -2705,7 +2756,7 @@ impl<'source> Namespaces<'source> {
                 }
                 let parent = &path[..path.len() - 1];
                 if parent.len() >= module.len()
-                    || !module.starts_with(parent)
+                    || !test_build::same_module(&module[..parent.len()], parent)
                     || self.claimed(namespace, &path)
                     || self.imports.at(&path).is_some()
                     || !visited.insert(parent.len())
@@ -2720,11 +2771,16 @@ impl<'source> Namespaces<'source> {
                     work.charge();
                     let glob = &file.facts.rust_uses()[at];
                     let start = glob.range.start;
-                    if self.module(file, start, work) == Some(parent)
+                    if file.visible_from(glob.range, position)
+                        && self
+                            .module(file, start, work)
+                            .is_some_and(|path| test_build::same_module(path, parent))
                         && glob.scope.resolve(file.document.source)
                             == self.module_scope(file, start, work)
-                        && let Some(imported) = self.import_path(file, glob.range, work)
+                        && let Some(mut imported) = self.import_path(file, glob.range, work)
                     {
+                        // Keep the parent's relative path in the reader's build.
+                        imported[0].clone_from(&module[0]);
                         open.push(imported);
                     }
                 }
@@ -2744,14 +2800,15 @@ impl<'source> Namespaces<'source> {
 
     /// A declaration's qualified path under its file's own crate key.
     fn key_path(&self, target: Target<'source>) -> Option<Vec<String>> {
-        let path = keyed_path(&self.crate_keys, target)?;
-        if let Some(module) = self.shared_module(target) {
-            let scope = self
-                .shared_files
-                .get(&(target.file.path.as_str(), module))?;
-            if let Some(keyed) = stated_rows::keyed(&path, scope.base.first()) {
-                return Some(keyed);
-            }
+        let source = target.file.path.as_str();
+        let mut path = target.admitted_path()?;
+        let key = match self.shared_module(target) {
+            Some(module) => self.shared_files.get(&(source, module))?.base.first(),
+            None => self.crate_keys.get(source).and_then(|keys| keys.first()),
+        };
+        stated_rows::apply_key(&mut path, key);
+        if self.test_only(target) {
+            test_build::in_test(&mut path);
         }
         Some(path)
     }
@@ -2764,7 +2821,8 @@ impl<'source> Namespaces<'source> {
     fn module_at(&self, file: &str, position: u64, work: &mut Work) -> Option<&[String]> {
         record_declarations(file);
         let scope = self.own_modules(file)?;
-        self.module_in(scope, position, work).map(|(path, _)| path)
+        self.module_in(scope, position, false, work)
+            .map(|(path, _)| path)
     }
 
     /// The module that declares `target`, at the other placement of its file it is declared
@@ -2776,7 +2834,8 @@ impl<'source> Namespaces<'source> {
         let scope = shared.and_then(|module| self.shared_files.get(&(path, module)));
         let scope = scope.or_else(|| self.own_modules(path))?;
         let position = target.symbol.item_range.start;
-        self.module_in(scope, position, work).map(|(path, _)| path)
+        self.module_in(scope, position, false, work)
+            .map(|(path, _)| path)
     }
 
     /// The module paths of `file` in the crate it is read in: a shared placement's own,
@@ -2822,16 +2881,26 @@ impl<'source> Namespaces<'source> {
         position: u64,
         work: &mut Work,
     ) -> Option<(&[String], Option<ByteRange>)> {
-        self.module_in(self.file_module_paths(file)?, position, work)
+        self.module_in(
+            self.file_module_paths(file)?,
+            position,
+            file.rust_admission(position).test_only(),
+            work,
+        )
     }
 
     fn module_in<'scope>(
         &self,
         namespace: &'scope FileModulePaths,
         position: u64,
+        test: bool,
         work: &mut Work,
     ) -> Option<(&'scope [String], Option<ByteRange>)> {
-        let mut path = namespace.base.as_slice();
+        let mut path = if test {
+            namespace.test_base.as_slice()
+        } else {
+            namespace.base.as_slice()
+        };
         let mut scope = None;
         let crate_name = path.first()?;
         if self
@@ -2844,7 +2913,11 @@ impl<'source> Namespaces<'source> {
         for inline in &namespace.inline {
             work.charge();
             if inline.path.len() > path.len() && inline.body.contains(position) {
-                path = &inline.path;
+                path = if test {
+                    &inline.test_path
+                } else {
+                    &inline.path
+                };
                 scope = Some(inline.body);
             }
         }
@@ -2857,6 +2930,13 @@ impl<'source> Namespaces<'source> {
     fn module_unavailable(&self, path: &[String]) -> bool {
         #[cfg(test)]
         call_admission_tests::PREFIXES.set(call_admission_tests::PREFIXES.get() + 1);
+        if path.len() > 1
+            && let Some(plain) = test_build::normal(path)
+            && self.states(TableName::Modules, &plain)
+            && !self.states(TableName::Modules, path)
+        {
+            return true;
+        }
         self.states(TableName::ConditionalModules, path)
             || self.states(TableName::InactiveModules, path)
                 && !self.has_item(TableName::Types, path)
@@ -2950,19 +3030,11 @@ impl File<'_> {
     }
 
     pub(super) fn conditional(&self, range: ByteRange) -> bool {
-        if self.is_unconditional() {
-            return false;
-        }
-        self.conditions
-            .any(range.start, |admitted| admitted != Some(true))
+        self.rust_admission(range.start).admitted() != Some(true)
     }
 
     pub(super) fn inactive(&self, range: ByteRange) -> bool {
-        if self.is_unconditional() {
-            return false;
-        }
-        self.conditions
-            .any(range.start, |admitted| admitted == Some(false))
+        self.rust_admission(range.start).admitted() == Some(false)
     }
 
     fn in_impl_or_trait(&self, symbol: &SyntaxSymbol) -> bool {
@@ -3116,20 +3188,6 @@ impl<'source> File<'source> {
     }
 }
 
-/// A declaration's qualified path under its file's own crate key: the address path, with
-/// the crate name of a target that shares its name with another crate replaced by its key.
-fn keyed_path(keys: &Table<&str, Vec<String>>, target: Target<'_>) -> Option<Vec<String>> {
-    let mut path = target.admitted_path()?;
-    if let (Some(keys), Some(first)) = (keys.get(target.file.path.as_str()), path.first_mut())
-        && keys[0]
-            .strip_prefix(first.as_str())
-            .is_some_and(|rest| rest.starts_with('@'))
-    {
-        first.clone_from(&keys[0]);
-    }
-    Some(path)
-}
-
 /// Whether two lookups found the same declaration. Declarations of two files are never the
 /// same, though both files can write the same text at the same place.
 fn same_declaration(first: Target<'_>, second: Target<'_>) -> bool {
@@ -3243,8 +3301,18 @@ fn receiver_form(source: &str, binding: &rift_syntax::StaticBinding) -> Option<S
     let before = source.get(start..name)?;
     let parameter = before.rsplit_once('(')?.1.trim();
     let after = source.get(end..)?.trim_start();
-    if after.starts_with(':') {
-        return Some(SelfKind::Other);
+    if let Some(typed) = after.strip_prefix(':') {
+        let written = typed.split([',', ')']).next()?;
+        let (references, inner) = receivers::split_references(written);
+        if !RustKeyword::SelfType.matches(inner) {
+            return Some(SelfKind::Other);
+        }
+        return Some(match references.as_slice() {
+            [] => SelfKind::Value,
+            [receivers::Reference::Shared] => SelfKind::Shared,
+            [receivers::Reference::Unique] => SelfKind::Unique,
+            _ => SelfKind::Other,
+        });
     }
     let (references, rest) = receivers::split_references(parameter);
     Some(match (references.as_slice(), rest) {
@@ -3464,6 +3532,10 @@ fn declaration_namespace<'path>(
 }
 
 fn namespace_visible(source: &[String], namespace: &[String], visibility: Option<&str>) -> bool {
+    if let Some(plain) = test_build::normal(source) {
+        let declared = test_build::normal(namespace);
+        return namespace_visible(&plain, declared.as_deref().unwrap_or(namespace), visibility);
+    }
     match visibility {
         Some(text) if RustKeyword::Pub.matches(text) => true,
         Some(text) if RustKeyword::PubCrate.matches(text) => source.first() == namespace.first(),
@@ -3541,34 +3613,37 @@ mod call_admission_tests {
         let mut inner = outer.clone();
         inner.push("inner".to_owned());
         let scope = ByteRange { start: 0, end };
-        let paths = FileModulePaths {
-            base: outer,
-            inline: vec![InlineModule {
-                path: inner,
-                body: scope,
-            }],
-        };
+        let paths = FileModulePaths::new(outer, vec![InlineModule::new(inner, scope)]);
         let namespaces = Namespaces::default();
-        let run = || {
+        let run = |test| {
+            let inline = &paths.inline[0];
+            let (inner, outer) = if test {
+                (&inline.test_path, &paths.test_base)
+            } else {
+                (&inline.path, &paths.base)
+            };
             PREFIXES.set(0);
             let mut work = Work::new();
             for (at, call) in calls.iter().enumerate() {
-                let found = namespaces.module_in(&paths, call.range.start, &mut work);
+                let found = namespaces.module_in(&paths, call.range.start, test, &mut work);
                 let expected = if at < CALLS {
-                    (paths.inline[0].path.as_slice(), Some(scope))
+                    (inner.as_slice(), Some(scope))
                 } else {
-                    (paths.base.as_slice(), None)
+                    (outer.as_slice(), None)
                 };
                 assert_eq!(found, Some(expected));
             }
             PREFIXES.get()
         };
         let depth = paths.inline[0].path.len();
-        assert_eq!(run(), CALLS * depth + paths.base.len());
-        for _ in 0..2 {
-            let (checked, questions) = record_step("src/outer.rs", &std::sync::Arc::default(), run);
-            assert!(questions.is_some());
-            assert_eq!(checked, depth + paths.base.len());
+        for test in [false, true] {
+            assert_eq!(run(test), CALLS * depth + paths.base.len());
+            for _ in 0..2 {
+                let (checked, questions) =
+                    record_step("src/outer.rs", &std::sync::Arc::default(), || run(test));
+                assert!(questions.is_some());
+                assert_eq!(checked, depth + paths.base.len());
+            }
         }
     }
 

@@ -91,9 +91,9 @@ pub(super) struct ModuleRows {
     /// The module files its `mod` items name.
     pub(super) ordinary: Vec<ChildModulePath>,
     /// Whether the configuration admits each item of `ordinary`.
-    pub(super) admission: Vec<Option<bool>>,
+    pub(super) admission: Vec<super::configuration::Admission>,
     /// The module files its conditional item chains name, with the branch's condition.
-    pub(super) conditioned: Vec<(String, Option<bool>)>,
+    pub(super) conditioned: Vec<(String, super::configuration::Admission)>,
     pub(super) children: Vec<macros::Child>,
     /// The macro invocations read as items.
     admitted: BTreeSet<ByteRange>,
@@ -130,13 +130,13 @@ impl ModuleRows {
         let items = self.ordinary.iter().zip(&self.admission);
         Established {
             items: items
-                .filter(|(_, admitted)| **admitted == Some(true))
+                .filter(|(_, admitted)| admitted.admitted() == Some(true))
                 .map(|((child, local, _), _)| (child.path.as_str(), local.as_slice()))
                 .collect(),
             branches: self
                 .conditioned
                 .iter()
-                .filter(|(_, admitted)| *admitted == Some(true))
+                .filter(|(_, admitted)| admitted.admitted() == Some(true))
                 .map(|(path, _)| path.as_str())
                 .collect(),
         }
@@ -162,6 +162,8 @@ impl ModuleRows {
             .fold(self.reads.heap_bytes(), usize::saturating_add)
             .saturating_add(self.directory.len())
             .saturating_add(self.ordinary.len() * size_of::<ChildModulePath>())
+            .saturating_add(size_of_val(self.admission.as_slice()))
+            .saturating_add(size_of_val(self.conditioned.as_slice()))
             .saturating_add(self.exports.len() * size_of::<macros::Export>())
             .saturating_add(self.admitted.len() * size_of::<ByteRange>())
             .saturating_add(self.statics.len() * size_of::<SyntaxSymbol>())
@@ -697,12 +699,12 @@ impl<'held> FileRows<'held> {
                 reads: reads.into_inner(),
                 admission: ordinary
                     .iter()
-                    .map(|(_, _, item)| configuration.admitted(file.syntax, file.source, *item))
+                    .map(|(_, _, item)| configuration.admission(file.syntax, file.source, *item))
                     .collect(),
                 ordinary,
                 conditioned: conditioned
                     .into_iter()
-                    .map(|(child, condition)| (child, configuration.condition(&condition)))
+                    .map(|(child, condition)| (child, configuration.conditions(&condition)))
                     .collect(),
                 children,
                 admitted,

@@ -54,6 +54,7 @@ pub(super) struct ValueReferences {
     /// Whether the value is declared with a type no selected source declares, such as
     /// `Box<Item>`, which has the methods of `Item` too.
     is_held: bool,
+    branches: Option<ByteRange>,
 }
 
 impl ValueReferences {
@@ -105,24 +106,61 @@ impl<'source> Namespaces<'source> {
         let at = (file, position, site);
         let mut choices = self.own_methods(at, (owner, member), work)?;
         choices.extend(self.reference_methods(at, (owner, member), work)?);
+        super::trait_scope::leave_out_open_defaults(&mut choices, |choice| {
+            Some((choice.visible.is_known, choice.visible.method))
+        });
         // Inherent methods of one type differ in its arguments, not in its references.
         let is_free_of_references = choices.iter().all(|choice| choice.visible.is_inherent)
             || choices
                 .windows(2)
                 .all(|pair| pair[0].form.is_some() && pair[0].form == pair[1].form);
-        let read = (!is_free_of_references).then(|| self.value_references(file, receiver, work));
+        let read = (!is_free_of_references).then(|| {
+            let mut read = self.value_references(file, receiver, work);
+            if let Some(value) = read.branches
+                && choices
+                    .iter()
+                    .any(|choice| choice.visible.method.is_default())
+                && let Some(branches) = file.facts.rust_branch_values(value)
+            {
+                let mut values = branches
+                    .iter()
+                    .map(|branch| self.value_references(file, *branch, work));
+                if let Some(first) = values.next()
+                    && let Some(form) = first.before_type()
+                    && let Some(joined) = values.try_fold(form.to_vec(), |mut joined, other| {
+                        let next = other.before_type()?;
+                        if joined != next {
+                            let (first, rest) = joined.split_first_mut()?;
+                            let (_, tail) = next.split_first()?;
+                            if rest != tail {
+                                return None;
+                            }
+                            *first = Reference::Shared;
+                        }
+                        Some(joined)
+                    })
+                {
+                    read.references.extend(joined);
+                    read.is_settled = true;
+                }
+            }
+            read
+        });
         // Such a value takes the method of its type, as one without references does.
         if read.as_ref().is_some_and(|read| read.is_cut) {
             return self.inherent_method(file, position, (owner, member), site, work);
         }
-        let is_known = |choice: &Choice<'source>| choice.visible.is_known;
-        let method = settled(&choices, is_known, |choices| match &read {
-            None => {
-                let visible = choices.iter().map(|choice| choice.visible);
-                self.selected_method(at, &visible.collect::<Vec<_>>(), work)
-            }
-            Some(read) => self.taken_method(at, read.known()?, choices, work),
-        })?;
+        let method = settled(
+            &choices,
+            |choice| &choice.visible,
+            |choices| match &read {
+                None => {
+                    let visible = choices.iter().map(|choice| choice.visible);
+                    self.selected_method(at, &visible.collect::<Vec<_>>(), work)
+                }
+                Some(read) => self.taken_method(at, read.known()?, choices, work),
+            },
+        )?;
         self.reached(file, position, method, work)
     }
 
@@ -173,7 +211,7 @@ impl<'source> Namespaces<'source> {
         let mut found = Vec::new();
         for other in self.owners_of_references(owner) {
             work.charge();
-            let Some(mut path) = self.key_path(*other) else {
+            let Some(mut path) = self.reader_path(at.0, at.1, *other) else {
                 continue;
             };
             path.push(member.to_owned());
@@ -249,7 +287,7 @@ impl<'source> Namespaces<'source> {
         (owner, member): (Target<'source>, &str),
         work: &mut Work,
     ) -> Option<Vec<Choice<'source>>> {
-        let mut path = self.key_path(owner)?;
+        let mut path = self.reader_path(at.0, at.1, owner)?;
         path.push(member.to_owned());
         let methods = self.visible_methods(at, self.methods_at(&path), work)?;
         let methods = methods.into_iter();
@@ -267,7 +305,9 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Choice<'source>> {
         let kind = self.written_self(visible.method.target, work);
-        if kind == Some(SelfKind::Absent) {
+        if kind == Some(SelfKind::Absent)
+            || (visible.method.is_default() && kind == Some(SelfKind::Other))
+        {
             return None;
         }
         let form = kind.and_then(form_references).map(|mut form| {
@@ -331,6 +371,7 @@ impl<'source> Namespaces<'source> {
             return self.called_step(file, call.unique()?, read, work);
         }
         if file.facts.rust_branch_values(value).is_some() {
+            read.branches = Some(value);
             return None;
         }
         if let Some((around, inner)) = inner_value(file, value) {
@@ -347,7 +388,7 @@ impl<'source> Namespaces<'source> {
         }
         match file.binding(name, value.start, is_value_binding, work) {
             Binding::Found(binding) => match binding.kind {
-                StaticBindingKind::RustValue { initializer } => Some(Step::Next(initializer)),
+                StaticBindingKind::RustValue { initializer, .. } => Some(Step::Next(initializer)),
                 StaticBindingKind::RustReceiver { type_path } => {
                     self.bound_step((file, type_path), binding, read, work)
                 }

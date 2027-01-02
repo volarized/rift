@@ -1160,7 +1160,8 @@ pub(crate) fn module_source_paths(
 }
 
 pub(crate) use rust::configuration::{
-    Configuration as RustConfiguration, Configurations as RustConfigurations,
+    Admission as RustAdmission, Configuration as RustConfiguration,
+    Configurations as RustConfigurations,
 };
 pub(crate) use rust::file_scope as rust_file_scope;
 pub(crate) use rust::{

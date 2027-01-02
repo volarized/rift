@@ -75,6 +75,9 @@ impl<'a, 'source> Opening<'a, 'source> {
         for &document in namespaces.placed.get(path).into_iter().flatten() {
             others.extend(self.placed(document, work));
         }
+        for other in &others {
+            namespaces.select_build(other);
+        }
         others
     }
 
@@ -230,6 +233,7 @@ impl PlacedTypes {
         let Some(file) = opening.placed(document, work) else {
             return Self::default();
         };
+        namespaces.select_build(&file);
         let written = file.facts.inherent_impls();
         let mut methods = Vec::new();
         for (ordinal, symbol) in document.facts.symbols().iter().enumerate() {
@@ -275,6 +279,7 @@ pub(super) fn context_rows<'source>(
     let read = |context| {
         let opened = opening.context(file, context, work);
         opened.map_or_else(ReadRows::default, |file| {
+            namespaces.select_build(&file);
             ReadRows::of(namespaces, &file, work)
         })
     };
@@ -505,6 +510,6 @@ impl<'source> Namespaces<'source> {
                 state(declared.owner.file.path.as_str());
             }
         });
-        declared
+        declared.or_else(|| self.own_field(&super::test_build::normal(path)?))
     }
 }

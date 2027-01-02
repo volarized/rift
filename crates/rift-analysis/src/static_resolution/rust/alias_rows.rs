@@ -535,11 +535,20 @@ impl<'source> Namespaces<'source> {
                 state(target.file.path.as_str());
             }
         });
+        if let Some(plain) = super::test_build::normal(path) {
+            return self.test_declarations(item, self.item(table, &plain));
+        }
         item
     }
 
     /// Whether a type or value claims `path`.
     pub(super) fn has_item(&self, table: TableName, path: &[String]) -> bool {
+        if path
+            .first()
+            .is_some_and(|key| super::test_build::is_test(key))
+        {
+            return !matches!(self.item(table, path), Stated::Missing);
+        }
         let stated = self.stated.row(table, path).map(address);
         let held = stated.or_else(|| self.claims_at(table, path).map(address));
         record_presence(self.item_form(table), path, held);
@@ -551,6 +560,7 @@ impl<'source> Namespaces<'source> {
         record_below(self.item_form(table), prefix);
         self.stated.below(table, prefix)
             || self.item_stage == Stage::FINISHED && self.aliases.below(table, prefix)
+            || super::test_build::normal(prefix).is_some_and(|plain| self.item_below(table, &plain))
     }
 }
 

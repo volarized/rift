@@ -22,7 +22,7 @@ use super::{
 pub(super) struct FileTypes {
     /// The module of the file, its admission, and the declarations these rows were read with.
     module: Vec<String>,
-    admission: Option<bool>,
+    admission: super::configuration::Admission,
     anchors: FileAnchors,
     /// Its modules, the file's own first, with whether the configuration admits each.
     modules: Vec<(String, Option<bool>)>,

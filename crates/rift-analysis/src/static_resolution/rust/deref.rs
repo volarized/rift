@@ -171,7 +171,7 @@ impl<'source> Namespaces<'source> {
     ) -> Option<Target<'source>> {
         let key = declaration_key(wrapper.file.path.as_str(), wrapper.symbol);
         let selected = self.local_deref.get(&(key, false))?.as_ref()?;
-        let mut path = self.key_path(wrapper)?;
+        let mut path = self.reader_path(file, receiver.start, wrapper)?;
         let crate_name = self.module(file, receiver.start, work)?.first()?;
         let origin = file.document.placement.origin();
         if path.first() != Some(crate_name) || wrapper.file.placement.origin() != origin {
@@ -186,7 +186,7 @@ impl<'source> Namespaces<'source> {
         else {
             return None;
         };
-        let StaticBindingKind::RustValue { initializer } = receiver_binding.kind else {
+        let StaticBindingKind::RustValue { initializer, .. } = receiver_binding.kind else {
             return None;
         };
         let call = self.initializer(file, initializer).unique()?;
@@ -197,7 +197,7 @@ impl<'source> Namespaces<'source> {
         let returned = self.returned(declared, callee)?;
         let _ = path.pop();
         let (_, wrapper_module) = path.split_last()?;
-        let callee_path = self.key_path(callee)?;
+        let callee_path = self.reader_path(file, receiver.start, callee)?;
         let (_, callee_module) = callee_path.split_last()?;
         if callee.file.path != wrapper.file.path
             || wrapper_module != callee_module
@@ -213,7 +213,7 @@ impl<'source> Namespaces<'source> {
         };
         record_declaration(target);
         if target.file.placement.origin() != origin
-            || self.key_path(target)?.first() != Some(crate_name)
+            || self.reader_path(file, receiver.start, target)?.first() != Some(crate_name)
         {
             return None;
         }

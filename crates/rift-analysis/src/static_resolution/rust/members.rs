@@ -23,6 +23,7 @@ use super::file_steps::FileSteps;
 use super::returns::{Opening, PlacedMethod, PlacedTypes, ReadRows, context_rows};
 use super::sorted_map::SortedMap;
 use super::stated_rows::{Contributor, PathKey, Sources, always_listed};
+use super::trait_implementations::Kept;
 use super::{
     FieldType, File, NamedType, Namespaces, PriorTables, ReadCrate, TableName, Target, Work,
     inherent_member,
@@ -202,6 +203,7 @@ impl Implemented {
 pub(super) struct FileOwners {
     /// By the place among the implementations of the file; only one with members is read.
     implementations: Box<[Implemented]>,
+    pub(super) provided: Box<[Kept]>,
     /// Each member of an implementation with the place of that one, in order.
     members: Box<[(usize, usize)]>,
     /// The methods at each other placement of the file, in the order of these.
@@ -219,7 +221,10 @@ impl FileOwners {
     pub(super) fn every(&self) -> impl Iterator<Item = &Implemented> {
         let placed = self.placed.iter().flat_map(|methods| methods.iter());
         let placed = placed.map(|method| &method.implemented);
-        self.implementations.iter().chain(placed)
+        self.implementations
+            .iter()
+            .chain(placed)
+            .chain(self.provided.iter().map(|kept| &kept.owner))
     }
 
     fn heap_bytes(&self) -> usize {
@@ -231,8 +236,18 @@ impl FileOwners {
             let methods = methods.iter().map(PlacedMethod::bytes);
             methods.fold(size_of::<Box<[PlacedMethod]>>(), usize::saturating_add)
         });
+        let provided = self.provided.iter().map(|kept| {
+            size_of::<Kept>()
+                .saturating_add(kept.owner.heap_bytes())
+                .saturating_add(
+                    kept.implementation
+                        .bytes()
+                        .saturating_sub(size_of::<super::trait_implementations::Implementation>()),
+                )
+        });
         implementations
             .chain(placed)
+            .chain(provided)
             .fold(size_of_val(self.members.as_ref()), usize::saturating_add)
     }
 }
@@ -317,6 +332,7 @@ impl Named {
         Self {
             owners: FileOwners {
                 implementations: implementations.into(),
+                provided: namespaces.retained_implementations(file, &mut work).into(),
                 members: members.into(),
                 placed: methods.into(),
             },
@@ -404,6 +420,8 @@ fn read_forms() -> BTreeSet<Form> {
         TableName::Imports,
         TableName::CrateRoots,
         TableName::CrateKeys,
+        TableName::LinkingCrates,
+        TableName::CrateDependencies,
     ];
     let mut forms = always_listed();
     forms.extend(finished.map(Form::from));
@@ -710,11 +728,11 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Implemented {
         match self.named_type(file, implementation.type_path, work) {
-            Some(NamedType::Item(owner, _)) => {
-                self.key_path(owner).map_or(Implemented::Unknown, |path| {
+            Some(NamedType::Item(owner, _)) => self
+                .reader_path(file, implementation.type_path.start, owner)
+                .map_or(Implemented::Unknown, |path| {
                     Implemented::Type(PathKey::new(&path))
-                })
-            }
+                }),
             Some(NamedType::Member(path)) => Implemented::Member(PathKey::new(&path)),
             None => Implemented::Unknown,
         }
