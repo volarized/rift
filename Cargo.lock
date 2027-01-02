@@ -4748,6 +4748,7 @@ dependencies = [
  "tree-sitter-typescript",
  "tree-sitter-vue-next",
  "tree-sitter-yaml",
+ "unicode-ident",
 ]
 
 [[package]]

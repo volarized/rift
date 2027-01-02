@@ -251,12 +251,19 @@ impl<'source> Index<'source> {
         starred: &mut Starred<'index>,
         work: &mut Work,
     ) -> Option<bool> {
-        if module.document.facts.has_errors() || module.blocked(0) {
+        if module.python_module_unread() {
             return None;
         }
         // An edit of the list reaches the readers that asked for its name, so it is asked for
         // before the list is read.
         let list = module.python_held_bindings(PythonName::All.as_str());
+        if module.document.facts.has_errors()
+            && list
+                .iter()
+                .any(|binding| module.blocked(binding.name.start))
+        {
+            return None;
+        }
         // A binding without a module source belongs to `__all__`: the first names the list,
         // the others its entries.
         let mut listed = module

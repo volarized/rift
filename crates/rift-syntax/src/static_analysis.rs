@@ -3650,11 +3650,13 @@ impl<'source> Capture<'source> {
     pub(crate) fn finish_python(
         mut self,
         root: tree_sitter::Node<'_>,
+        limits: SyntaxLimits,
     ) -> Result<(StaticFacts, bool), RiftError> {
         let Grammar::Python(kinds, names) = self.grammar else {
             return Ok((self.facts, false));
         };
         kinds.close_lists(root, self.source, &mut self.facts.0)?;
+        kinds.record_unread(root, self.source, limits, &mut self.facts.0)?;
         let invalid_default = !names.rows.invalid_type_parameter_defaults.is_empty();
         names.close(self.source, &mut self.facts.0);
         Ok((self.facts, invalid_default))

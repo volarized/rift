@@ -1,3 +1,5 @@
+mod rust_errors;
+
 use std::error::Error;
 use std::fs;
 

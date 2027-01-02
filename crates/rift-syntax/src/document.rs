@@ -1287,7 +1287,8 @@ impl SyntaxFacts {
     /// Adds the source-file declaration of a library established by its Cargo manifest.
     ///
     /// The caller supplies the selected crate name. The retained Rust facts must carry the
-    /// source's identity and hold no parse error or omitted declaration.
+    /// source's identity and hold no omitted declaration. The manifest identifies the
+    /// root even when an item in the file has a parse error.
     #[must_use]
     pub fn with_rust_library_root(
         mut self,
@@ -1333,7 +1334,7 @@ impl SyntaxFacts {
         qualified: crate::RustSourceModule,
     ) -> Option<SyntaxSymbol> {
         if ShippedLanguage::of(&self.language) != Some(ShippedLanguage::Rust)
-            || self.has_errors
+            || (self.has_errors && qualified == crate::RustSourceModule::ModuleSource)
             || self.left_out_declaration_count() != 0
             || !self.parsed_from(source)
             || !is_portable_name(name)

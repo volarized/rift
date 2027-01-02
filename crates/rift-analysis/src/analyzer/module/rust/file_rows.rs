@@ -634,7 +634,12 @@ impl<'held> FileRows<'held> {
             rows.library == library
                 && rows.outline == outline
                 && rows.directory == directory
-                && rows.scope == *scope
+                // A leaf without macro invocations only carries the prelude names.
+                && (rows.scope == *scope
+                    || (rows.children.is_empty()
+                        && rows.ordinary.is_empty()
+                        && rows.scope.prelude_macros() == scope.prelude_macros()
+                        && !file.source.contains('!')))
         };
         let made = self.made.modules.get(path);
         let made = made.and_then(|file| {

@@ -16,11 +16,9 @@ pub(super) fn receivers(
     facts: &StaticFacts,
     counts: &BTreeMap<&str, usize>,
 ) -> BTreeSet<ByteRange> {
-    if root.has_error()
-        || !symbols.iter().any(|symbol| {
-            symbol.is_python_parameter() && counts.get(symbol.qualified_name.as_str()) != Some(&1)
-        })
-    {
+    if !symbols.iter().any(|symbol| {
+        symbol.is_python_parameter() && counts.get(symbol.qualified_name.as_str()) != Some(&1)
+    }) {
         return BTreeSet::new();
     }
     let bindings: BTreeMap<_, _> = facts.bindings().iter().map(|b| (b.name, b)).collect();

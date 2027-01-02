@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod rust_root_tests;
+
 use std::collections::BTreeSet;
 use std::num::NonZeroU16;
 
@@ -5,6 +8,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::read::Language;
 use tree_sitter::{Node, Parser};
 
+use crate::python::unread::{UnreadText, unread_text};
 use crate::rust::RustGrammarSyntaxKind;
 use crate::{ByteRange, ShippedLanguage, SyntaxLimits, SyntaxNames, SyntaxSource, extract};
 
@@ -146,6 +150,8 @@ fn declarations_with_errors(
         &declarations,
         HeaderRules {
             whole_item,
+            root_items: *language == ShippedLanguage::Python.language(),
+            rust_root: *language == ShippedLanguage::Rust.language(),
             terminator: header_terminator,
             recovered: recovered_header,
             value: is_ecmascript(language)
@@ -173,6 +179,10 @@ fn declarations_with_errors(
 struct HeaderRules {
     /// Whether errors anywhere in the declaration's subtree invalidate the item.
     whole_item: bool,
+    /// A recovered file root can still hold independently readable declarations.
+    root_items: bool,
+    /// Rust may retain file items below an ERROR root.
+    rust_root: bool,
     /// Token that ends a header before an optional body.
     terminator: Option<u16>,
     /// Header field whose own errors leave the name and the other header parts intact.
@@ -192,6 +202,12 @@ fn invalid_ranges(
     declarations: &BTreeSet<ByteRange>,
     rules: HeaderRules,
 ) -> Result<BTreeSet<ByteRange>, RiftError> {
+    // Python can hold a declaration below another one than the source has it in.
+    let unread = if rules.root_items {
+        unread_text(root, source.text)
+    } else {
+        UnreadText::default()
+    };
     let mut invalid = BTreeSet::new();
     let body_field = root.language().field_id_for_name("body");
     let mut pending = vec![(root, 0_usize, false)];
@@ -212,7 +228,12 @@ fn invalid_ranges(
                 .fail();
         }
         let range = extract::byte_range(syntax_element)?;
-        let in_error = in_error || syntax_element.is_error() || syntax_element.is_missing();
+        let recovered_root = rules.rust_root && syntax_element == root && root.is_error();
+        let in_error = in_error
+            || (syntax_element.is_error()
+                && !recovered_root
+                && (syntax_element != root || !rules.root_items))
+            || syntax_element.is_missing();
         if declarations.contains(&range)
             && (in_error
                 || (syntax_element != root
@@ -225,11 +246,62 @@ fn invalid_ranges(
         {
             invalid.insert(range);
         }
-        extract::push_named_children(&mut pending, &mut cursor, syntax_element, |child| {
-            (child, depth + 1, in_error)
-        });
+        if recovered_root {
+            push_rust_root(&mut pending, root);
+        } else {
+            extract::push_named_children(&mut pending, &mut cursor, syntax_element, |child| {
+                let in_error = in_error || unread.holds(child.start_byte());
+                (child, depth + 1, in_error)
+            });
+        }
     }
     Ok(invalid)
+}
+
+/// Root recovery can leave an opening delimiter beside retained items. Such an item has
+/// no known module path until that delimiter closes. Read parser tokens, never source text.
+fn push_rust_root<'tree>(pending: &mut Vec<(Node<'tree>, usize, bool)>, root: Node<'tree>) {
+    use RustGrammarSyntaxKind as K;
+    let mut open = Vec::new();
+    let mut mismatched = false;
+    let mut cursor = root.walk();
+    let first = pending.len();
+    for child in root.children(&mut cursor) {
+        let kind = K::from_id(child.kind_id());
+        match kind {
+            Some(K::OpenBrace) => open.push(K::CloseBrace),
+            Some(K::OpenParen) => open.push(K::CloseParen),
+            Some(K::OpenBracket) => open.push(K::CloseBracket),
+            Some(K::CloseBrace | K::CloseParen | K::CloseBracket) => {
+                mismatched |= open.pop() != kind;
+            }
+            _ => {}
+        }
+        if child.is_named() {
+            let item = matches!(
+                kind,
+                Some(
+                    K::FunctionItem
+                        | K::FunctionSignatureItem
+                        | K::ModItem
+                        | K::StructItem
+                        | K::EnumItem
+                        | K::UnionItem
+                        | K::TraitItem
+                        | K::ImplItem
+                        | K::TypeItem
+                        | K::StaticItem
+                        | K::ConstItem
+                        | K::MacroDefinition
+                        | K::ForeignModItem
+                        | K::ExternCrateDeclaration
+                        | K::UseDeclaration
+                )
+            );
+            pending.push((child, 1, mismatched || !open.is_empty() || !item));
+        }
+    }
+    pending[first..].reverse();
 }
 
 /// A declaration's body does not decide whether its header can name a symbol.
@@ -387,6 +459,13 @@ mod tests {
                 &["broken"][..],
             ),
             ("py", "class Broken[???]:\n    pass\n", &["Broken"][..]),
+            // Both methods and their parameters have lost their class scope.
+            // The following top-level function still has its own declaration.
+            (
+                "py",
+                "class C(\n    def run(self):\n        pass\n\n    def next(self):\n        pass\n\ndef fine():\n    pass\n",
+                &["run", "self", "next", "self"][..],
+            ),
             ("py", "def container():\n    return ???\n", &[][..]),
             ("py", "class Container:\n    ???\n", &[][..]),
             ("pyx", "def container():\n    return ???\n", &[][..]),

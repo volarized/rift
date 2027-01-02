@@ -584,6 +584,14 @@ grammar_kinds! {
     OpenParen => "(",
     /// Grammar node `)`.
     CloseParen => ")",
+    /// Grammar token `{`.
+    OpenBrace => "{",
+    /// Grammar token `}`.
+    CloseBrace => "}",
+    /// Grammar token `[`.
+    OpenBracket => "[",
+    /// Grammar token `]`.
+    CloseBracket => "]",
     /// Grammar node `:`.
     Colon => ":",
     /// A separator between path segments.
@@ -663,6 +671,10 @@ fn grammar_kind_ids() -> &'static (Vec<u16>, Vec<Option<RustGrammarSyntaxKind>>)
                             | RustGrammarSyntaxKind::Comma
                             | RustGrammarSyntaxKind::OpenParen
                             | RustGrammarSyntaxKind::CloseParen
+                            | RustGrammarSyntaxKind::OpenBrace
+                            | RustGrammarSyntaxKind::CloseBrace
+                            | RustGrammarSyntaxKind::OpenBracket
+                            | RustGrammarSyntaxKind::CloseBracket
                             | RustGrammarSyntaxKind::Colon
                             | RustGrammarSyntaxKind::PathSeparator
                             | RustGrammarSyntaxKind::MacroRules
@@ -1834,6 +1846,8 @@ pub(crate) fn literal_function(
 
 #[cfg(test)]
 mod declaration_tests;
+#[cfg(test)]
+mod error_tests;
 
 #[cfg(test)]
 mod tests {

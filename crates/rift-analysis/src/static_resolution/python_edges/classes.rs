@@ -443,7 +443,12 @@ impl<'source> Index<'source> {
                 continue;
             }
             let written = symbol.name_range.and_then(|name| heritage.get(&name));
-            let bases = self.python_class_bases(file, written, work);
+            let bases = if file.python_class_unread(symbol) {
+                // Unread text can hold a member that hides the inherited one.
+                vec![None]
+            } else {
+                self.python_class_bases(file, written, work)
+            };
             classes.insert(symbol.qualified_name.as_str(), bases);
         }
         classes
@@ -532,7 +537,7 @@ impl<'source> Index<'source> {
             if !visited.insert((file.document.path.as_str(), name)) {
                 return false;
             }
-            if file.blocked(position.unwrap_or(0)) {
+            if position.map_or_else(|| file.python_module_unread(), |at| file.blocked(at)) {
                 return false;
             }
             // A binding of an inner scope around the read hides the star imports.
@@ -1349,6 +1354,9 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let file = self.files.declaring(class)?;
+        if file.python_class_unread(class.symbol) {
+            return None;
+        }
         let target = file.qualified_target(&format!("{}.{name}", class.symbol.qualified_name))?;
         let bindings = python_slot_bindings(file, class, name);
         if !target.symbol.kinds.contains(&SymbolKind::Callable) {

@@ -1,3 +1,5 @@
+mod root_errors;
+
 use std::collections::BTreeMap;
 
 use rift_core::{ContributionOrigin, ProjectPath};
