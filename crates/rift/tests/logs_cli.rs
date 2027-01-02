@@ -189,11 +189,7 @@ async fn the_logs_command_reads_the_linked_checkout_store() -> TestResult {
     );
     let storage = rift_mcp::WorkspaceStorage::open(&linked).await?;
     let store = storage.logs();
-    let folder = if cfg!(windows) {
-        main.join(".git/.rift/linked-logs")
-    } else {
-        linked.join(".rift")
-    };
+    let folder = main.join(".git/.rift/linked");
     assert!(
         store
             .path()
@@ -368,7 +364,7 @@ fn an_inherited_warn_filter_leaves_the_lifecycle_records_in_the_store() -> TestR
             commands.join("; ")
         );
     }
-    let stderr = std::fs::read_to_string(rift_mcp::stderr_file_path(root))?;
+    let stderr = std::fs::read_to_string(rift_mcp::stderr_file_path(root)?)?;
     assert!(
         !stderr.lines().any(|line| line.contains(" INFO ")),
         "the inherited filter keeps information records off stderr: {}",

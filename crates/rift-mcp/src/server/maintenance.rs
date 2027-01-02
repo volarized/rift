@@ -552,9 +552,14 @@ impl RiftMcp {
         ticket: &CollectionBuild,
         progress: &(impl Fn(IndexProgress) + Sync),
     ) -> Result<SyncResult, RiftError> {
-        let root = self.root.clone();
+        let state = self
+            .validation
+            .workspace
+            .get()
+            .map(|workspace| workspace.state.clone())
+            .ok_or_else(|| unavailable("prepare index sync", "no workspace state"))?;
         let _sync_lock =
-            tokio::task::spawn_blocking(move || crate::index_management::claim_sync(&root))
+            tokio::task::spawn_blocking(move || crate::index_management::claim_sync(&state))
                 .await
                 .map_err(|error| unavailable("prepare index sync", error))??;
         let cancellation = self.validation.cancellation.child_token();
@@ -777,9 +782,15 @@ impl RiftMcp {
         RiftError,
     > {
         self.prepared("prune index").await?;
+        let workspace = self
+            .validation
+            .workspace
+            .get()
+            .cloned()
+            .ok_or_else(|| unavailable("prune index", "no workspace state"))?;
         crate::index_management::prune_served(
             &self.lanes.read,
-            self.root.clone(),
+            workspace,
             self.validation.cancellation.clone(),
             job,
         )
@@ -801,10 +812,15 @@ impl RiftMcp {
     ) -> Result<bool, RiftError> {
         self.prepared("compact index").await?;
         progress(rift_protocol::lock::IndexCompactStep::Repository);
-        let root = self.root.clone();
+        let workspace = self
+            .validation
+            .workspace
+            .get()
+            .cloned()
+            .ok_or_else(|| unavailable("compact index", "no workspace state"))?;
         let (steps, mut received) = tokio::sync::mpsc::unbounded_channel();
         let work = tokio::task::spawn_blocking(move || {
-            rift_index::WorkspaceContentCache::compact_repository_with_progress(&root, &|step| {
+            workspace.compact(&|step| {
                 let _ = steps.send(step);
             })
         });

@@ -38,10 +38,14 @@ toasty-core.workspace = true
 toasty-driver-sqlite.workspace = true
 rayon.workspace = true
 same-file.workspace = true
+sha2.workspace = true
 zstd.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 nix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util.workspace = true
 
 [dev-dependencies]
 rift-analysis = { workspace = true, features = ["fixtures"] }

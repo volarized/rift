@@ -469,7 +469,7 @@ mod tests {
         let lanes = crate::blocking::WorkerLanes::isolated(1);
         crate::index_management::prune_served(
             &lanes.read,
-            root.clone(),
+            std::sync::Arc::new(crate::storage::WorkspaceIdentity::open(&root)?),
             tokio_util::sync::CancellationToken::new(),
             crate::index_prune::PruneJob::for_test(),
         )

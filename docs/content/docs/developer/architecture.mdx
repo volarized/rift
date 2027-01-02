@@ -151,16 +151,18 @@ The server stops itself once no request remains active and the
 
 <VersionBadge version="v0.0.62" />
 
-A served workspace keeps two databases under `.rift`:
+A served workspace uses two databases. Git worktrees share `.rift/index` in the common Git
+directory. Each linked project keeps its own state under `.rift/linked` there. Other projects
+keep their state in the project folder's `.rift`.
 
-- the index database, `.rift/index`, holds the lexical index `search` ranks from
+- the index database holds the lexical index `search` ranks from
 - the workspace metrics database holds the server's own log records. Under repository
   serving, each workspace's metrics database holds the records that name that workspace, and a
   record that names none reaches stderr alone
 
 Each database has its own connections and its own writes, so a long index write delays no log
-record and no other database's write. The folder's own `.gitignore` keeps every file in it out of
-Git. `rift server logs` reads the metrics database alone, with or without a running server, and
+record and no other database's write. A state folder inside a checkout has its own `.gitignore`
+to keep its files out of Git. `rift server logs` reads the metrics database alone, with or without a running server, and
 answers while the index database is locked, missing, or refused.
 
 `rift server status` reports which of these states the workspace is in - a serving server with
@@ -169,7 +171,7 @@ its port, pid, and version, a process that holds the workspace and has not writt
 taking its election and opening storage, a server that fails to start, or panics, records why
 under `rift server logs --level error` before it exits. A start refused by the election reports
 its error on standard error. A server `rift server start` spawned writes its standard error to
-`.rift/server.stderr`, truncated at each start.
+`server.stderr` in the launch folder's state directory, replaced at each start.
 
 ## Source discovery
 

@@ -284,25 +284,210 @@ pub enum PublishResult {
     Conflict,
 }
 
+/// The Git paths and checkout identity retained when a workspace is admitted.
 #[derive(Debug)]
-pub(crate) struct Location {
+pub struct Location {
+    pub(crate) reads_history: bool,
     common: Arc<Path>,
     directory: PathBuf,
     relative: PathBuf,
+    linked: Option<(same_file::Handle, Vec<u8>)>,
 }
 
 impl Location {
-    pub(crate) fn new(repo: &rift_history::Repository) -> Self {
-        Self {
+    /// Retains a linked worktree's private directory without writing to it.
+    ///
+    /// # Errors
+    /// Returns a storage error if the directory disappeared during discovery.
+    pub fn new(repo: &rift_history::Repository) -> Result<Self, RiftError> {
+        let directory = repo.administrative_directory();
+        let linked = (directory != repo.common_directory())
+            .then(|| linked_registration(directory))
+            .transpose()
+            .map_err(|error| storage_error(directory, "identify linked worktree", error))?;
+        Ok(Self {
+            reads_history: repo.require_history().is_ok(),
             common: Arc::from(repo.common_directory()),
-            directory: repo.administrative_directory().to_owned(),
+            directory: directory.to_owned(),
             relative: repo
                 .root()
                 .strip_prefix(repo.worktree_root())
-                .expect("repository discovery established the worktree root")
+                .map_err(|error| storage_error(directory, "locate worktree project", error))?
                 .to_owned(),
-        }
+            linked,
+        })
     }
+
+    /// The linked checkout's registration in the repository index.
+    #[must_use]
+    pub fn linked_registration(&self) -> Option<&[u8]> {
+        self.linked.as_ref().map(|(_, id)| id.as_slice())
+    }
+
+    /// The common directory that owns the index.
+    #[must_use]
+    pub fn common_directory(&self) -> &Path {
+        &self.common
+    }
+
+    /// The shared index of the admitted repository.
+    #[must_use]
+    pub fn index_path(&self) -> PathBuf {
+        RepositoryContent::path(&self.common)
+    }
+
+    /// Whether Git still has the same private directory at this name.
+    #[must_use]
+    pub fn current(&self) -> bool {
+        self.linked.as_ref().is_none_or(|(held, _)| {
+            same_file::Handle::from_path(&self.directory).is_ok_and(|now| now == *held)
+        })
+    }
+
+    /// The state of a project in a linked worktree, outside both removable directories.
+    #[must_use]
+    pub fn linked_state(&self, project: &Path) -> Option<PathBuf> {
+        let (_, id) = self.linked.as_ref()?;
+        Some(
+            self.common
+                .join(rift_core::constants::RIFT_STATE_DIRECTORY)
+                .join("linked")
+                .join(self.directory.file_name()?)
+                .join(format!(
+                    "{:032x}-{:032x}",
+                    first_128_bits(id),
+                    project_key(project)
+                )),
+        )
+    }
+}
+
+/// The file number and timestamp of the registered checkout at this admin path.
+///
+/// # Errors
+/// Returns an error when the directory or its identity cannot be read.
+pub fn linked_numbers(directory: &Path) -> io::Result<u128> {
+    linked_registration(directory).map(|(_, id)| first_128_bits(&id))
+}
+
+fn first_128_bits(id: &[u8]) -> u128 {
+    u128::from_be_bytes(id[..16].try_into().expect("at least 128 bits"))
+}
+
+// The directory's mtime moves during ordinary Git operations. Where birth time
+// is unavailable, Git creates commondir once for each new registration.
+fn linked_registration(directory: &Path) -> io::Result<(same_file::Handle, Vec<u8>)> {
+    let handle = same_file::Handle::from_path(directory)?;
+    let created = handle
+        .as_file()
+        .metadata()?
+        .created()
+        .or_else(|_| directory.join("commondir").metadata()?.modified())?;
+    #[cfg(unix)]
+    let file = (handle.dev(), handle.ino());
+    #[cfg(windows)]
+    let file = {
+        let info = winapi_util::file::information(handle.as_file())?;
+        (info.volume_serial_number(), info.file_index())
+    };
+    Ok((handle, linked_id(file, directory, created)?))
+}
+
+// A mount can have a different device number after a restart. Only the live
+// handle comparison needs it. Store the two numbers and Git's name verbatim.
+fn linked_id(
+    (_device, number): (u64, u64),
+    directory: &Path,
+    created: std::time::SystemTime,
+) -> io::Result<Vec<u8>> {
+    let nanos = created
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    let name = directory
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing worktree name"))?;
+    let mut id = number.to_be_bytes().to_vec();
+    id.extend(
+        u64::try_from(nanos)
+            .map_err(io::Error::other)?
+            .to_be_bytes(),
+    );
+    id.extend(native_bytes(name));
+    Ok(id)
+}
+
+#[cfg(unix)]
+fn native_bytes(name: &std::ffi::OsStr) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt as _;
+    name.as_bytes()
+}
+
+#[cfg(windows)]
+fn native_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt as _;
+    name.encode_wide().flat_map(u16::to_le_bytes).collect()
+}
+
+// Bound a potentially long canonical path to one case-insensitive component.
+fn project_key(project: &Path) -> u128 {
+    use sha2::{Digest as _, Sha256};
+    first_128_bits(&Sha256::digest(native_bytes(project.as_os_str())))
+}
+
+/// The registration numbers in a linked project directory name.
+#[must_use]
+pub fn linked_store_key(name: &std::ffi::OsStr) -> Option<u128> {
+    let (key, path) = name.to_str()?.split_once('-')?;
+    if [key, path].iter().all(|part| {
+        part.len() == 32
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    }) {
+        u128::from_str_radix(key, 16).ok()
+    } else {
+        None
+    }
+}
+
+/// Lease the linked project's store, including a named owner's files, against
+/// collection. Readers never create the store. Other workspaces need no lease.
+///
+/// # Errors
+/// Returns an error when the store is being collected or the lease cannot be opened.
+pub fn lease_linked_store(state: &Path, create: bool) -> io::Result<Option<Arc<std::fs::File>>> {
+    let Some(store) = state.ancestors().take(2).find(|path| {
+        path.file_name().and_then(linked_store_key).is_some()
+            && path
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|parent| parent.ends_with(".rift/linked"))
+    }) else {
+        return Ok(None);
+    };
+    if create {
+        std::fs::create_dir_all(store)?;
+    }
+    let path = store.join("active");
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.is_file() => return Err(io::Error::other("invalid linked store lease")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let file = std::fs::File::options()
+        .read(true)
+        .write(create)
+        .create(create)
+        .truncate(false)
+        .open(&path)?;
+    file.try_lock_shared()?;
+    // The collector may have unlinked the file between our open and lock.
+    if same_file::Handle::from_file(file.try_clone()?)? != same_file::Handle::from_path(&path)? {
+        return Err(io::Error::other("linked store changed while opening"));
+    }
+    Ok(Some(Arc::new(file)))
 }
 
 /// Names the files a source policy admits of a commit.
@@ -334,7 +519,7 @@ pub struct RepositoryView {
     common: Arc<Path>,
     scope: Arc<[u8]>,
     selection: Arc<str>,
-    registration: [u8; 16],
+    registration: Vec<u8>,
     contexts: Arc<Mutex<BTreeMap<usize, ContextRow>>>,
 }
 
@@ -373,7 +558,10 @@ impl RepositoryView {
         field(&mut scope, location.relative.as_os_str().as_encoded_bytes());
         field(&mut scope, &owner);
         field(&mut scope, policy.as_bytes());
-        let registration = registration(&location.directory, &store)?;
+        let registration = match location.linked_registration() {
+            Some(id) => id.to_vec(),
+            None => registration(&location.common, &store)?.to_vec(),
+        };
         Ok(Self {
             store,
             files: None,
@@ -553,7 +741,7 @@ impl RepositoryView {
             let live = schema::registrations(&self.common)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
             loop {
-                if live.contains(&row.get::<_, [u8; 16]>(3)?) {
+                if live.contains(&row.get::<_, Vec<u8>>(3)?) {
                     return head(row).map(Some);
                 }
                 let Some(next) = rows.next()? else {

@@ -5780,7 +5780,9 @@ mod tests {
             ],
         );
         let _held = claim(&linked)?;
-        std::fs::rename(&main, parent.path().join("moved"))?;
+        // The held election lies inside the main checkout, and Windows does not move a
+        // folder with an open file. Break the link to it instead.
+        std::fs::write(linked.join(".git"), "gitdir: missing/worktrees/linked\n")?;
         let refusal = super::observed(&linked)
             .await
             .expect_err("broken repository");

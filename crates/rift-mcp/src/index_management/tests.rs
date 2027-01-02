@@ -337,7 +337,7 @@ fn pruning_keeps_every_selected_revision_in_the_shared_store() -> TestResult {
     let worktree_state = state::state_directory(&worktree)?;
     assert_eq!(
         history::sync(
-            &root,
+            &crate::storage::WorkspaceIdentity::open(&root)?,
             &root_config,
             (SyncMode::Initial, None),
             &tokio_util::sync::CancellationToken::new(),
@@ -401,7 +401,7 @@ fn older_checkout(
     );
     let configuration = ConfigurationState::accept(&root);
     history::sync(
-        &root,
+        &crate::storage::WorkspaceIdentity::open(&root)?,
         &configuration,
         (SyncMode::Initial, None),
         &tokio_util::sync::CancellationToken::new(),
@@ -474,8 +474,12 @@ fn prune_keeps_a_live_index_and_releases_only_removed_checkouts() -> TestResult 
     let directory = tempfile::tempdir()?;
     let (root, worktree, shared) = older_checkout(directory.path())?;
     drop(rift_index::WorkspaceContentCache::default().for_workspace(&root)?);
-    let admin = root.join(".git/worktrees/older");
-    fs::write(admin.join("rift-worktree-id"), [0; 16])?;
+    let location = rift_index::repository_generation::Location::new(
+        &rift_history::Repository::open(&worktree)?,
+    )?;
+    let registration = location
+        .linked_registration()
+        .ok_or("linked registration")?;
     lock_and_remove(&root, &worktree)?;
     let db = rusqlite::Connection::open(shared.database())?;
     db.execute(
@@ -484,9 +488,12 @@ fn prune_keeps_a_live_index_and_releases_only_removed_checkouts() -> TestResult 
     )?;
     db.execute_batch(
         "INSERT INTO repo_generations(id,scope,revision) VALUES(1,x'01','live');
-         INSERT INTO repo_views(scope,registration,generation) VALUES(x'01',zeroblob(16),1);
          INSERT INTO repo_payloads VALUES('held',x'01');
          INSERT INTO repo_paths(generation,path,source,executable) VALUES(1,'held.rs','held',0);",
+    )?;
+    db.execute(
+        "INSERT INTO repo_views(scope,registration,generation) VALUES(x'01',?1,1)",
+        [registration],
     )?;
     db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     let version = || db.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0));
@@ -530,7 +537,7 @@ fn prune_rechecks_a_checkout_registered_after_the_first_read() -> TestResult {
         "INSERT INTO repo_generations(id,scope,revision) VALUES(1,x'01','published');
          INSERT INTO repo_views(scope,registration,generation) VALUES(x'01',zeroblob(16),1);",
     )?;
-    let marker = root.join(".git/worktrees/older/rift-worktree-id");
+    let marker = root.join(".git/rift-worktree-id");
     super::PruneRun::default().prune(&root, &|_, _| {}, &|step, _| {
         if step == "removing data from deleted worktrees" {
             fs::write(&marker, [0; 16]).expect("publish the checkout marker");
@@ -633,7 +640,7 @@ fn prune_reads_the_history_window_beside_an_old_profile_setting() -> TestResult 
     let shared =
         StoreLocation::repository(&root.join(".git"), &history::store_revision(&configuration));
     history::sync(
-        &root,
+        &crate::storage::WorkspaceIdentity::open(&root)?,
         &configuration,
         (SyncMode::Full, None),
         &tokio_util::sync::CancellationToken::new(),
@@ -696,7 +703,7 @@ fn a_sync_goes_on_past_a_commit_it_cannot_analyze() -> TestResult {
     let configuration = ConfigurationState::accept(root);
 
     let written = history::sync(
-        root,
+        &crate::storage::WorkspaceIdentity::open(root)?,
         &configuration,
         (SyncMode::Initial, None),
         &tokio_util::sync::CancellationToken::new(),
@@ -919,7 +926,7 @@ async fn a_locked_store_leaves_history_unfilled_until_the_next_sync() -> TestRes
     let history_root = root.to_path_buf();
     tokio::task::spawn_blocking(move || {
         super::history::sync(
-            &history_root,
+            &crate::storage::WorkspaceIdentity::open(&history_root)?,
             &crate::validation::ConfigurationState::accept(&history_root),
             (SyncMode::Initial, None),
             &tokio_util::sync::CancellationToken::new(),
@@ -1258,7 +1265,7 @@ fn prune_older_checkout(older: &str, invalid_window: bool) -> TestResult {
         "the default branch's configuration accepts"
     );
     history::sync(
-        &root,
+        &crate::storage::WorkspaceIdentity::open(&root)?,
         &configuration,
         (SyncMode::Initial, None),
         &tokio_util::sync::CancellationToken::new(),
@@ -1833,7 +1840,12 @@ fn a_prune_counts_each_history_file_once_across_scopes() -> TestResult {
     let stop = tokio_util::sync::CancellationToken::new();
     for workspace in [&root, &linked] {
         let configuration = ConfigurationState::accept(workspace);
-        history::sync(workspace, &configuration, (SyncMode::Initial, None), &stop)?;
+        history::sync(
+            &crate::storage::WorkspaceIdentity::open(workspace)?,
+            &configuration,
+            (SyncMode::Initial, None),
+            &stop,
+        )?;
     }
     let first = history::store_revision(&ConfigurationState::accept(&root));
     let second = history::store_revision(&ConfigurationState::accept(&linked));

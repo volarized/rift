@@ -163,6 +163,25 @@ impl Repository {
         }
     }
 
+    /// Discover a repository before choosing where to keep workspace state.
+    /// A vanished repository inside a linked checkout must not create local
+    /// state there. An unreadable object format still admits live files.
+    ///
+    /// # Errors
+    /// As [`Self::discover`], also refusing a linked checkout that lost its repository.
+    pub fn discover_for_storage(root: &Path) -> Result<Option<Self>, RiftError> {
+        match Self::open(root) {
+            Err(error)
+                if error.slug() == errors::history::unversioned::SLUG
+                    && root.ancestors().any(Self::is_linked_worktree) =>
+            {
+                Err(error)
+            }
+            Err(error) if crate::is_live_only(&error) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
     /// As [`Self::open`], handing a repository in an unread object format to `unread`.
     pub(crate) fn open_noting(
         root: &Path,

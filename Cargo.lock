@@ -4498,12 +4498,14 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "toasty",
  "toasty-core",
  "toasty-driver-sqlite",
  "tokio",
  "toml",
+ "winapi-util",
  "zstd",
 ]
 

@@ -1307,7 +1307,9 @@ impl WorkspaceReads {
                 let _ = writeln!(text, "not read: {error}");
             }
         }
-        let stderr_file = rift_mcp::stderr_file_path(&self.root);
+        let Ok(stderr_file) = rift_mcp::stderr_file_path(&self.root) else {
+            return text;
+        };
         let _ = writeln!(
             text,
             "---- {} ----\n{}",

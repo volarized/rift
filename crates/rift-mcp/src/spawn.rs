@@ -18,7 +18,6 @@ mod process;
 pub(crate) use executable::ClientExecutable;
 use process::{Child, Command, Stdio, detached_command_for, spawn_detached};
 
-use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_core::{CapturedStream, STREAM_READ_BYTES, STREAM_TOTAL_BYTES_MAX};
 use rift_error::{RiftError, errors};
 
@@ -88,8 +87,8 @@ pub(crate) struct StartupRefusal {
 /// only counted, the same split [`CapturedStream`] reports for captured streams.
 const STARTUP_STDERR_CAPTURE_BYTES: usize = 8 << 10;
 
-/// The file under `.rift`, beside `server.json`, that holds the standard
-/// error of the server `rift server start` spawns. Each start replaces it.
+/// Each detached start replaces this file in the launch workspace's state
+/// directory with the new server's standard error.
 pub const SERVER_STDERR_FILE_NAME: &str = "server.stderr";
 /// Pause between presence probes while waiting on a workspace's server.
 pub const PRESENCE_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -174,8 +173,8 @@ fn detached_command_with_owner(
 /// surface. A stderr file that cannot be created is reported and the
 /// child's stderr is discarded, so a full or read-only `.rift` never stops
 /// a start.
-pub fn spawn_detached_server(root: &Path) -> Result<SpawnedServer, io::Error> {
-    spawn_with_stderr_file(detached_command(root)?, root)
+pub fn spawn_detached_server(root: &Path, state: &Path) -> Result<SpawnedServer, io::Error> {
+    spawn_with_stderr_file(detached_command(root)?, state)
 }
 
 /// [`spawn_detached_server`] for a server that replaces this process on its own decision: the
@@ -184,10 +183,10 @@ pub fn spawn_detached_server(root: &Path) -> Result<SpawnedServer, io::Error> {
 /// # Errors
 ///
 /// The failures of [`spawn_detached_server`].
-pub fn spawn_replacement_server(root: &Path) -> Result<SpawnedServer, io::Error> {
+pub fn spawn_replacement_server(root: &Path, state: &Path) -> Result<SpawnedServer, io::Error> {
     let mut command = detached_command(root)?;
     command.arg("--replacement");
-    spawn_with_stderr_file(command, root)
+    spawn_with_stderr_file(command, state)
 }
 
 /// Launches a one-shot index sync through the same platform process adapter as the server.
@@ -216,10 +215,7 @@ pub fn spawn_detached_server_with_owner(
 ) -> Result<SpawnedServer, RiftError> {
     let command = detached_command_with_owner(root, owner)?;
     let state = crate::storage::workspace_state_directory(root, owner)?;
-    let path = state.join(SERVER_STDERR_FILE_NAME);
-    let destination = stderr_file_in(&state);
-    let destination = stderr_destination_result(destination, &path);
-    spawn_with_stderr_output(command, destination, path).map_err(|source| {
+    spawn_with_stderr_file(command, &state).map_err(|source| {
         errors::cli::server_spawn_failed()
             .operation("spawn detached server")
             .source(source)
@@ -227,12 +223,12 @@ pub fn spawn_detached_server_with_owner(
     })
 }
 
-/// Spawns `command` detached, with its stderr on the workspace's
-/// [`SERVER_STDERR_FILE_NAME`] below `root`, or discarded when that file
-/// cannot be created.
-fn spawn_with_stderr_file(command: Command, root: &Path) -> Result<SpawnedServer, io::Error> {
-    let destination = stderr_destination(root);
-    spawn_with_stderr_output(command, destination, stderr_file_path(root))
+/// Spawns `command` with stderr at [`stderr_file_path`], or discarded when
+/// that file cannot be created.
+fn spawn_with_stderr_file(command: Command, state: &Path) -> Result<SpawnedServer, io::Error> {
+    let path = state.join(SERVER_STDERR_FILE_NAME);
+    let destination = stderr_destination_result(stderr_file_in(state), &path);
+    spawn_with_stderr_output(command, destination, path)
 }
 
 fn spawn_with_stderr_output(
@@ -271,17 +267,14 @@ fn record_exit(pid: Option<u32>, exit_code: Option<i32>) {
     rift_tracing::info!(component = "mcp", pid, exit_code, "spawned server exited");
 }
 
-/// The path of the detached server's standard error file below `root`.
-#[must_use]
-pub fn stderr_file_path(root: &Path) -> PathBuf {
-    root.join(RIFT_STATE_DIRECTORY)
-        .join(SERVER_STDERR_FILE_NAME)
-}
-
-/// Where a detached server's standard error goes: the workspace's stderr
-/// file, created for this start, or nowhere when it cannot be created.
-fn stderr_destination(root: &Path) -> Option<File> {
-    stderr_destination_result(stderr_file(root), &stderr_file_path(root))
+/// The startup log of the checkout currently at `root`.
+///
+/// # Errors
+/// Returns an error when the checkout cannot be identified.
+pub fn stderr_file_path(root: &Path) -> Result<PathBuf, RiftError> {
+    Ok(crate::storage::WorkspaceIdentity::open(root)?
+        .state
+        .join(SERVER_STDERR_FILE_NAME))
 }
 
 fn stderr_destination_result(result: io::Result<File>, path: &Path) -> Option<File> {
@@ -300,20 +293,37 @@ fn stderr_destination_result(result: io::Result<File>, path: &Path) -> Option<Fi
     }
 }
 
+#[cfg(test)]
 fn stderr_file(root: &Path) -> io::Result<File> {
-    stderr_file_in(&root.join(RIFT_STATE_DIRECTORY))
+    stderr_file_in(
+        &crate::storage::WorkspaceIdentity::open(root)
+            .map_err(io::Error::other)?
+            .state,
+    )
 }
 
 /// The previous server can still write after releasing the election. Replace the file
 /// so its last write at the old offset cannot push the new server's error out of the tail.
 fn stderr_file_in(state: &Path) -> io::Result<File> {
+    let lease = rift_index::repository_generation::lease_linked_store(state, true)?;
     std::fs::create_dir_all(state)?;
-    let (file, staged) = tempfile::NamedTempFile::new_in(state)?.keep()?;
+    let staged = tempfile::NamedTempFile::new_in(state)?;
+    hold_output(staged.as_file(), lease.as_deref())?;
+    let (file, staged) = staged.keep()?;
     // As in the election, use rename so Windows can replace an open file.
     std::fs::rename(&staged, state.join(SERVER_STDERR_FILE_NAME)).inspect_err(|_| {
         let _ = std::fs::remove_file(&staged);
     })?;
     Ok(file)
+}
+
+/// On Unix the shared lock follows the redirected descriptor into the child.
+/// Windows cleanup instead opens the file denying concurrent writers.
+pub(crate) fn hold_output(file: &File, lease: Option<&File>) -> io::Result<()> {
+    if cfg!(unix) && lease.is_some() {
+        file.try_lock_shared()?;
+    }
+    Ok(())
 }
 
 /// One detached server this process spawned.
@@ -965,7 +975,8 @@ mod tests {
     #[cfg(unix)]
     fn spawn_detached_script(root: &std::path::Path, script: &str) -> TestResult<SpawnedServer> {
         let command = super::detached_command_for("sh", ["-c", script], root);
-        Ok(super::spawn_with_stderr_file(command, root)?)
+        let state = crate::storage::WorkspaceIdentity::open(root)?.state;
+        Ok(super::spawn_with_stderr_file(command, &state)?)
     }
 
     /// Runs `script` as [`spawn_detached_script`] does and waits for it to exit.
@@ -988,16 +999,77 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let _first = run_detached_script(directory.path(), "echo first start >&2")?;
         assert_eq!(
-            std::fs::read_to_string(stderr_file_path(directory.path()))?,
+            std::fs::read_to_string(stderr_file_path(directory.path())?)?,
             "first start\n"
         );
 
         let _second = run_detached_script(directory.path(), "echo second start >&2")?;
         assert_eq!(
-            std::fs::read_to_string(stderr_file_path(directory.path()))?,
+            std::fs::read_to_string(stderr_file_path(directory.path())?)?,
             "second start\n",
             "each start replaces the file"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn removal_round_two_detached_stderr_of_a_bare_repository_uses_common_state() -> TestResult {
+        use rift_history::fixture::{commit_all, git, init};
+        use std::io::Write as _;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        init(root);
+        std::fs::write(root.join("lib.rs"), "pub fn example() {}")?;
+        commit_all(root, "add source");
+        git(root, &["clone", "-q", "--bare", ".", "bare.git"]);
+        let bare = root.join("bare.git");
+        git(
+            &bare,
+            &["worktree", "add", "-q", "--detach", "../agent-a", "HEAD"],
+        );
+        let linked = root.join("agent-a");
+        let state = crate::workspace_state_directory(
+            &linked,
+            &rift_protocol::identity::SymbolNamespace::Local,
+        )?;
+        super::stderr_file(&linked)?.write_all(b"start")?;
+        assert!(state.starts_with(bare.canonicalize()?.join(".rift")));
+        assert_eq!(
+            std::fs::read(state.join(super::SERVER_STDERR_FILE_NAME))?,
+            b"start"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn removal_with_git_still_present_keeps_detached_stderr_in_the_linked_store() -> TestResult {
+        use std::io::Write as _;
+        let main = tempfile::tempdir()?;
+        rift_history::fixture::init(main.path());
+        std::fs::write(main.path().join("lib.rs"), "pub fn beacon() {}")?;
+        rift_history::fixture::commit_all(main.path(), "add source");
+        let parent = tempfile::tempdir()?;
+        let linked = parent.path().join("agent-a");
+        rift_history::fixture::git(
+            main.path(),
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().ok_or("worktree path")?,
+                "HEAD",
+            ],
+        );
+        let state = linked.join(".rift");
+        std::fs::create_dir(&state)?;
+        super::stderr_file(&linked)?.write_all(b"start")?;
+        std::fs::remove_dir(&state)
+            .expect("Git must be able to remove the listed state folder after server start");
+        assert!(
+            stderr_file_path(&linked)?
+                .starts_with(main.path().canonicalize()?.join(".git/.rift/linked"))
+        );
+        assert_eq!(std::fs::read(stderr_file_path(&linked)?)?, b"start");
         Ok(())
     }
 
@@ -1015,7 +1087,7 @@ mod tests {
         writeln!(previous, "status=0  process exits")?;
         writeln!(replacement, "[error] port 6 is in use")?;
 
-        let tail = stderr_tail(&stderr_file_path(root));
+        let tail = stderr_tail(&stderr_file_path(root)?);
         assert_eq!(
             super::reported_failure(&tail).as_deref(),
             Some("port 6 is in use")
@@ -1061,7 +1133,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         std::fs::write(directory.path().join(".rift"), b"a file in the way")?;
         let mut discarded = run_detached_script(directory.path(), "echo lost >&2")?;
-        assert!(!stderr_file_path(directory.path()).exists());
+        assert!(!stderr_file_path(directory.path())?.exists());
         assert!(
             matches!(discarded.observed_exit(), Some(StartExit::Failed(_))),
             "an exit with no stderr file to read is a failure, never a lost election"

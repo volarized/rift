@@ -90,7 +90,7 @@ fn register(path: &Path, required: bool, add: impl FnOnce(&Path) -> Result<()>) 
     }
 }
 
-fn path_missing(path: &Path, error: &Error) -> bool {
+pub(super) fn path_missing(path: &Path, error: &Error) -> bool {
     match &error.kind {
         notify::ErrorKind::Io(error) => error.kind() == ErrorKind::NotFound,
         // inotify reports this only for NotFound. FSEvents and ReadDirectoryChangesW
@@ -112,7 +112,7 @@ fn path_missing(path: &Path, error: &Error) -> bool {
     }
 }
 
-fn missing_metadata(path: &Path) -> bool {
+pub(super) fn missing_metadata(path: &Path) -> bool {
     fs::metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
@@ -231,6 +231,35 @@ mod tests {
         assert!(!branch_files.exists());
         assert!(registered.contains(root));
         assert!(registered.contains(&kept));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removal_while_the_watcher_adds_the_root_ends_registration()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::validation::{
+            IndexValidation, PendingWatcher, accept_rebuild, unwatched, workspace_watch_error,
+        };
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("agent-a");
+        fs::create_dir(&root)?;
+        let (validation, _events) = IndexValidation::new(100);
+        let pending = PendingWatcher::start(
+            &root,
+            &validation,
+            |root: &std::path::Path, validation: &std::sync::Arc<IndexValidation>| {
+                register_tree(root, true, |path| {
+                    fs::remove_dir(path)?;
+                    fs::metadata(path).map(|_| ()).map_err(Error::io_watch)
+                })
+                .map_err(|error| workspace_watch_error(&error))?;
+                unwatched(root, validation)
+            },
+        );
+        let lanes = crate::blocking::WorkerLanes::isolated(1);
+        assert!(pending.settle(&lanes, &validation).await.is_none());
+        accept_rebuild(&validation)?;
+        assert!(validation.cancellation.is_cancelled());
         Ok(())
     }
 

@@ -1193,7 +1193,7 @@ impl PortRange {
 
 /// The `[logs]` table bounds log delivery, retention, capture, and metric attribute sets.
 ///
-/// The server records diagnostics in `.rift/metrics`, where `rift server logs` reads them.
+/// Run `rift server logs` in a worktree to read its recorded diagnostics.
 /// The table also bounds stall reports and standard error that is not a terminal.
 /// The server reads the table at startup, so a change applies on the next start.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]

@@ -177,9 +177,9 @@ A repository's server has one row, and its path names the repository's main work
 
 <CliCommand path="server logs" />
 
-Run `rift server logs` in the worktree whose records you want to read. On Windows, Rift keeps
-logs for linked worktrees under `.rift/linked-logs` in the common Git directory. Elsewhere,
-including the main worktree, the database is `.rift/metrics`.
+Run `rift server logs` in the worktree whose records you want to read. A linked worktree
+keeps its logs in the common Git directory, so Git can remove it while Rift is running.
+Adding a worktree again at the same path starts a new log.
 
 ## rift mcp
 

@@ -2002,16 +2002,6 @@ impl RiftMcp {
         Ok(assembled.deferred())
     }
 
-    async fn resolve_storage(
-        root: &Path,
-        storage: Option<WorkspaceStorage>,
-    ) -> Result<WorkspaceStorage, RiftError> {
-        match storage {
-            Some(storage) => Ok(storage),
-            None => WorkspaceStorage::open(root).await,
-        }
-    }
-
     /// Accepts startup configuration without blocking the serving runtime.
     async fn startup_configuration(root: &Path) -> Result<ConfigurationState, RiftError> {
         let root = root.to_path_buf();
@@ -2098,10 +2088,13 @@ impl RiftMcp {
         ) -> LexicalLane,
         options: AssembleOptions,
     ) -> Result<AssembledServer, RiftError> {
-        let state_directory = crate::storage::workspace_state_directory(&root, &options.owner)?;
-        if let Some(storage) = &options.storage {
+        let location = if let Some(storage) = &options.storage {
             storage.validate_owner(&root, &options.owner)?;
-        }
+            Arc::clone(&storage.identity)
+        } else {
+            Arc::new(crate::storage::WorkspaceIdentity::open(&root)?)
+        };
+        let state_directory = location.state.clone();
         let identity = crate::identity::product_identity(options.checkout)
             .await
             .map_err(|error| {
@@ -2112,13 +2105,14 @@ impl RiftMcp {
             })?;
         let analyzer_revision: Arc<str> = Arc::from(rift_analysis::analyzer_revision().0);
         let startup_configuration = Self::startup_configuration(&root).await?;
-        let lanes = Self::assembly_lanes(&root, &startup_configuration, options.lanes).await?;
+        let lanes = Self::assembly_lanes(&location, &startup_configuration, options.lanes).await?;
         let files_max = startup_configuration.index_limits(limits)?.files_max();
         let (validation, invalidations) = if options.one_shot {
             IndexValidation::new_for_sync(files_max)
         } else {
             IndexValidation::new(files_max)
         };
+        let _ = validation.workspace.set(Arc::clone(&location));
         let watcher = PendingWatcher::start(&root, &validation, watch);
         let published = Self::empty_publication(
             &root,
@@ -2132,12 +2126,16 @@ impl RiftMcp {
         // The empty index validates the root before opening workspace storage.
         // A serving process supplies the owner it opened for foreground log
         // capture; that path creates `.rift` only below an already-existing root.
-        let storage = Self::resolve_storage(&root, options.storage).await?;
+        location.check(&root)?;
+        let storage = match options.storage {
+            Some(storage) => storage,
+            None => WorkspaceStorage::open_admitted(&root, location).await?,
+        };
         let (activity, history) = if options.one_shot {
             (Arc::new(IdleTracker::new()), None)
         } else {
             Self::open_history_tier(
-                &root,
+                Arc::clone(&storage.identity),
                 &options.owner,
                 &startup_configuration,
                 &analyzer_revision,
@@ -2187,7 +2185,7 @@ impl RiftMcp {
     }
 
     async fn assembly_lanes(
-        root: &Path,
+        location: &crate::storage::WorkspaceIdentity,
         startup_configuration: &ConfigurationState,
         configured: Option<WorkerLanes>,
     ) -> Result<WorkerLanes, RiftError> {
@@ -2199,13 +2197,12 @@ impl RiftMcp {
         };
         // Every assembled server resolves workspace storage, and a Git workspace's index
         // lives in the repository store, so reads and publications share one repository cache.
-        {
-            let repository_root = root.to_path_buf();
+        if let Some(repository) = location.repository.clone() {
             let content_cache = lanes.content_cache();
             lanes.content_cache = lanes
                 .read
                 .run("repository index open", move || {
-                    content_cache.for_workspace(&repository_root)
+                    content_cache.for_location(repository)
                 })
                 .await?;
         }
@@ -2345,12 +2342,16 @@ impl RiftMcp {
         let owner = owner.clone();
         let configuration = configuration.clone();
         let epoch = validation.observed_epoch();
+        let state = validation
+            .workspace
+            .get()
+            .map(|workspace| workspace.state.clone());
         let content_cache = lanes.content_cache();
         let (published, preparation) = lanes
             .read
             .run("empty workspace publication", move || {
                 crate::validation::empty_workspace_preparation_with_owner(
-                    (&root, &owner),
+                    (&root, &owner, state),
                     limits,
                     configuration,
                     epoch,
@@ -2366,7 +2367,7 @@ impl RiftMcp {
     /// counts, and the history lane that waits on them before each batch and gives way to
     /// the rebuilds `builds` counts, with its fill held for the supervisor's start.
     async fn open_history_tier(
-        root: &Path,
+        workspace: Arc<crate::storage::WorkspaceIdentity>,
         owner: &rift_protocol::identity::SymbolNamespace,
         configuration: &ConfigurationState,
         analyzer_revision: &str,
@@ -2375,9 +2376,13 @@ impl RiftMcp {
     ) -> (Arc<IdleTracker>, Option<(HistoryLane, HistoryFill)>) {
         let activity = Arc::new(IdleTracker::new());
         let task = ((Arc::clone(&activity), builds), cancellation, gate);
-        let history =
-            HistoryLane::open_with_owner((root, owner), configuration, analyzer_revision, task)
-                .await;
+        let history = HistoryLane::open_with_owner(
+            (workspace, owner),
+            configuration,
+            analyzer_revision,
+            task,
+        )
+        .await;
         (activity, history)
     }
 

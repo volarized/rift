@@ -292,8 +292,36 @@ impl WorkspaceContentCache {
         if repository.require_history().is_err() {
             return Ok(None);
         }
-        let location = Arc::new(crate::repository_generation::Location::new(&repository));
-        let path = RepositoryContent::path(repository.common_directory());
+        self.attach(Arc::new(crate::repository_generation::Location::new(
+            &repository,
+        )?))
+        .map(Some)
+    }
+
+    /// Attaches the index that admission selected, without discovering Git again.
+    ///
+    /// # Errors
+    /// Returns a database error if the admitted index cannot be opened.
+    pub fn for_location(
+        &self,
+        location: Arc<crate::repository_generation::Location>,
+    ) -> Result<Self, RiftError> {
+        Ok(Self {
+            repository: Arc::new(if location.reads_history {
+                OnceLock::from(self.attach(location)?)
+            } else {
+                OnceLock::new()
+            }),
+            replay: None,
+            ..self.clone()
+        })
+    }
+
+    fn attach(
+        &self,
+        location: Arc<crate::repository_generation::Location>,
+    ) -> Result<AttachedRepository, RiftError> {
+        let path = location.index_path();
         let mut repositories = self
             .repositories
             .lock()
@@ -306,7 +334,7 @@ impl WorkspaceContentCache {
             repositories.insert(path, Arc::downgrade(&cached));
             cached
         };
-        Ok(Some(AttachedRepository { content, location }))
+        Ok(AttachedRepository { content, location })
     }
 
     pub(crate) fn has_repository_location(&self) -> bool {
@@ -436,7 +464,17 @@ impl WorkspaceContentCache {
             Err(error) if rift_history::is_live_only(&error) => return Ok(false),
             Err(error) => return Err(error),
         };
-        let common = repository.common_directory();
+        Self::compact_in(repository.common_directory(), progress)
+    }
+
+    /// Compacts the admitted common directory's shared index.
+    ///
+    /// # Errors
+    /// Returns a database error when compaction cannot finish.
+    pub fn compact_in(
+        common: &Path,
+        progress: &dyn Fn(rift_protocol::lock::IndexCompactStep),
+    ) -> Result<bool, RiftError> {
         let path = RepositoryContent::path(common);
         if !path.exists() {
             return Ok(false);

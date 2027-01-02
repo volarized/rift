@@ -76,6 +76,112 @@ fn remove_worktree(root: &Path, linked: &Path) -> TestResult {
 }
 
 #[test]
+fn removal_round_three_device_changes_keep_the_same_registration() -> TestResult {
+    let directory = Path::new("worktrees/agent-a");
+    let created = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(123);
+    let first = super::linked_id((16_777_232, 71), directory, created)?;
+    let mounted = super::linked_id((16_777_240, 71), directory, created)?;
+    assert_eq!(
+        first, mounted,
+        "a remount must preserve the checkout's identity"
+    );
+    assert_ne!(
+        first,
+        super::linked_id((16_777_232, 72), directory, created)?
+    );
+    assert_ne!(
+        first,
+        super::linked_id((16_777_232, 71), directory, std::time::UNIX_EPOCH)?
+    );
+    assert_ne!(
+        first,
+        super::linked_id((16_777_232, 71), Path::new("worktrees/codex-1"), created)?
+    );
+    Ok(())
+}
+
+#[test]
+fn concurrent_openers_share_one_key_until_git_recreates_the_checkout() -> TestResult {
+    let parent = tempfile::tempdir()?;
+    let git = parent.path().join("agent-a");
+    let register = || -> std::io::Result<()> {
+        std::fs::create_dir(&git)?;
+        std::fs::write(git.join("commondir"), "../..")
+    };
+    register()?;
+    let first = std::thread::scope(|scope| {
+        let other = scope.spawn(|| super::linked_numbers(&git));
+        let first = super::linked_numbers(&git)?;
+        assert_eq!(other.join().expect("second opener")?, first);
+        Ok::<_, std::io::Error>(first)
+    })?;
+    std::fs::write(git.join("gitdir"), "agent-a/.git")?;
+    assert_eq!(super::linked_numbers(&git)?, first);
+    std::fs::rename(&git, parent.path().join("codex-1"))?;
+    register()?;
+    assert_ne!(super::linked_numbers(&git)?, first);
+    Ok(())
+}
+
+#[test]
+fn project_keys_keep_case_on_a_case_insensitive_volume() {
+    let key = |project: &str| super::project_key(Path::new(project));
+    assert_ne!(key("Docs"), key("docs"));
+    assert_ne!(key("docs/api"), key("docsapi"));
+}
+
+#[test]
+fn removal_round_three_the_project_key_is_stable_across_rust_releases() {
+    #[cfg(unix)]
+    let expected = 0x46b4_2b42_29cd_7a39_c564_e780_bb66_5a8b;
+    #[cfg(windows)]
+    let expected = 0x26fd_5abc_ffc4_c630_c335_797b_1f9b_3559;
+    assert_eq!(super::project_key(Path::new("docs")), expected);
+    assert_ne!(super::project_key(Path::new("Docs")), expected);
+}
+
+#[test]
+fn removal_round_three_a_new_checkout_with_the_same_name_gets_a_new_registration() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    init(root);
+    std::fs::write(root.join("lib.rs"), "pub fn example() {}")?;
+    commit_all(root, "add source");
+    let linked = root.join("agent-a");
+    add_detached_worktree(root, &linked)?;
+    let before = view(&linked, "index")?.registration;
+    remove_worktree(root, &linked)?;
+    add_detached_worktree(root, &linked)?;
+    assert_ne!(before, view(&linked, "index")?.registration);
+    Ok(())
+}
+
+#[test]
+fn removal_round_two_a_standalone_build_leaves_existing_checkout_state_untouched() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    init(root);
+    std::fs::write(root.join("lib.rs"), "pub fn example() {}")?;
+    commit_all(root, "add source");
+    let linked = root.join("agent-a");
+    add_detached_worktree(root, &linked)?;
+    let local = linked.join(".rift");
+    std::fs::create_dir(&local)?;
+    #[cfg(unix)]
+    std::fs::File::open(&local)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    let listed = std::fs::metadata(&local)?.modified()?;
+    let _index = crate::WorkspaceIndex::build(
+        &linked,
+        crate::WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+    )?;
+    assert_eq!(std::fs::metadata(&local)?.modified()?, listed);
+    std::fs::remove_dir(&local).expect("Git can remove the listed folder after a cold build");
+    Ok(())
+}
+
+#[test]
 fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_changed() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
@@ -1118,7 +1224,7 @@ impl Revisions {
             store: crate::repository_content::RepositoryContent::path(
                 repository.common_directory(),
             ),
-            location: super::Location::new(&repository),
+            location: super::Location::new(&repository)?,
             paths: (0..64)
                 .map(|file| ProjectPath::new(format!("src/{file}.rs")))
                 .collect::<Result<_, _>>()?,

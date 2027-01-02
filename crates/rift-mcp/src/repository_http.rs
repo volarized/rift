@@ -25,7 +25,9 @@ use tower_service::Service as _;
 
 use crate::RiftMcp;
 use crate::blocking::WorkerLanes;
-use crate::election::{ElectionGuard, claim};
+use crate::election::ElectionGuard;
+#[cfg(test)]
+use crate::election::claim;
 use crate::http::{
     HttpServer, INDEX_COMPACT_PATH, INDEX_COMPACT_STATUS_PATH, INDEX_SYNC_PATH,
     INDEX_SYNC_STATUS_PATH, IdleTracker, MCP_PATH, RequestGate, STATUS_PATH, STOP_PATH, TokenCheck,
@@ -33,12 +35,10 @@ use crate::http::{
     mint_token, server_result_metadata, watch_idle_under,
 };
 use crate::identity::BuildCheckout;
-use crate::repository::{
-    ConfigurationHold, RepositoryServing, discover_common_directory, settled_configuration_hold,
-};
+use crate::repository::{ConfigurationHold, RepositoryServing, settled_configuration_hold};
 use crate::server::EngineHold;
 use crate::server_settings::ServerSettings;
-use crate::storage::{RepositoryDatabases, WorkspaceStorage};
+use crate::storage::{RepositoryDatabases, WorkspaceIdentity, WorkspaceStorage};
 use crate::validation::IndexSupervisor;
 use crate::validation::{ConfigurationFileState, ConfigurationState, configuration_file_state};
 
@@ -164,7 +164,6 @@ async fn serve_repository(
     let authority_root = canonical_folder("repository authority root", authority_root).await?;
     let common_directory =
         canonical_folder("repository common directory", common_directory).await?;
-    crate::storage::linked_logs::clean_at_start(&common_directory).await;
     let lanes = WorkerLanes::for_configuration(&server_configuration, Some(&authority_root))?;
     let identity = crate::identity::product_identity(checkout)
         .await
@@ -203,6 +202,7 @@ async fn serve_repository(
     registry.peers.open_through(&registry);
     registry.lanes.memory.repository(&registry);
     registry.route_server_records();
+    crate::storage::linked_logs::clean(&registry.common_directory).await;
     start_worktree_activity(&registry, &stop).await;
     start_background_indexing(&registry, indexing);
     let router =
@@ -304,13 +304,6 @@ async fn start_worktree_activity(registry: &RepositoryWorkspaceRegistry, stop: &
     }
 }
 
-/// Retained directory and Git entry identities, without reading workspace contents.
-struct WorkspaceIdentity {
-    root: same_file::Handle,
-    git: Option<(PathBuf, same_file::Handle)>,
-    checking: std::sync::Mutex<Option<watch::Sender<bool>>>,
-}
-
 impl WorkspaceIdentity {
     /// File identity checks must stay available when index work occupies every
     /// compute and Tokio blocking thread. One slow root occupies at most one worker.
@@ -327,20 +320,6 @@ impl WorkspaceIdentity {
             })
     }
 
-    fn open(root: &Path) -> std::io::Result<Self> {
-        let git = root
-            .ancestors()
-            .map(|folder| folder.join(".git"))
-            .find(|entry| entry.exists())
-            .map(|entry| same_file::Handle::from_path(&entry).map(|handle| (entry, handle)))
-            .transpose()?;
-        Ok(Self {
-            root: same_file::Handle::from_path(root)?,
-            git,
-            checking: std::sync::Mutex::default(),
-        })
-    }
-
     fn checking(&self) -> std::sync::MutexGuard<'_, Option<watch::Sender<bool>>> {
         self.checking
             .lock()
@@ -349,7 +328,7 @@ impl WorkspaceIdentity {
 
     /// Share a queued or running check, even if its first caller left. Remove
     /// it before sending the answer so the next request checks the disk again.
-    async fn check(
+    async fn check_shared(
         self: &Arc<Self>,
         pool: &rayon::ThreadPool,
         compare: impl FnOnce(&Self) -> bool + Send + 'static,
@@ -384,15 +363,6 @@ impl WorkspaceIdentity {
         };
         answer.changed().await?;
         Ok(*answer.borrow())
-    }
-
-    fn matches(&self, root: &Path) -> bool {
-        let same_root =
-            same_file::Handle::from_path(root).is_ok_and(|current| current == self.root);
-        let same_git = self.git.as_ref().is_none_or(|(entry, handle)| {
-            same_file::Handle::from_path(entry).is_ok_and(|current| current == *handle)
-        });
-        same_root && same_git
     }
 }
 
@@ -1097,7 +1067,8 @@ impl RepositoryWorkspaceRegistry {
         let workspace;
         let remaining;
         let elapsed = rift_tracing::measure_elapsed!("repository.workspace", {
-            cell = self
+            let identity;
+            (cell, identity) = self
                 .admitted_cell(&root, Admission::Read { deadline })
                 .await?;
             remaining = deadline.saturating_duration_since(Instant::now());
@@ -1112,7 +1083,7 @@ impl RepositoryWorkspaceRegistry {
                 async {
                     // Admission ends at the reader's deadline. The shared opening can
                     // continue after that reader has received its preparation refusal.
-                    cell.get_or_try_init(|| self.build_read_workspace(root.clone()))
+                    cell.get_or_try_init(|| self.build_read_workspace(root.clone(), identity))
                         .await
                 }
             )
@@ -1168,12 +1139,15 @@ impl RepositoryWorkspaceRegistry {
     }
 
     /// Refuses a workspace outside the repository this process serves.
-    async fn validate_membership(&self, root: PathBuf) -> Result<(), (StatusCode, &'static str)> {
-        let common_directory = self
+    async fn validate_membership(
+        &self,
+        root: PathBuf,
+    ) -> Result<WorkspaceIdentity, (StatusCode, &'static str)> {
+        let membership = self
             .lanes
             .read
             .run_with_cancellation("workspace.repository", self.stop.clone(), move |_| {
-                Ok(discover_common_directory(&root))
+                Ok(WorkspaceIdentity::open(&root).ok())
             })
             .await
             .map_err(|error| {
@@ -1191,8 +1165,13 @@ impl RepositoryWorkspaceRegistry {
                     )
                 }
             })?;
-        if common_directory.as_deref() == Some(self.common_directory.as_path()) {
-            Ok(())
+        if let Some(identity) = membership
+            && identity
+                .repository
+                .as_ref()
+                .is_some_and(|repo| repo.common_directory() == self.common_directory)
+        {
+            Ok(identity)
         } else {
             Err(WORKSPACE_OUTSIDE)
         }
@@ -1204,17 +1183,25 @@ impl RepositoryWorkspaceRegistry {
         &self,
         root: &Path,
         admission: Admission,
-    ) -> Result<Arc<OnceCell<RepositoryWorkspace>>, (StatusCode, &'static str)> {
+    ) -> Result<(WorkspaceCell, WorkspaceIdentity), (StatusCode, &'static str)> {
         let checking = self.validate_membership(root.to_path_buf());
-        match admission {
+        let identity = match admission {
             Admission::Read { deadline } => {
                 crate::blocking::OPERATION_END
                     .scope(deadline, checking)
-                    .await?;
+                    .await?
             }
-            Admission::Background { .. } => checking.await?,
-        }
-        self.workspace_cell(root, admission).await
+            Admission::Background { .. } => {
+                let identity = checking.await?;
+                // A scheduled worktree can lose its .git entry before admission.
+                // Discovery then names the enclosing checkout of a nested worktree.
+                if identity.worktree_root() != Some(root) {
+                    return Err(WORKSPACE_OUTSIDE);
+                }
+                identity
+            }
+        };
+        Ok((self.workspace_cell(root, admission).await?, identity))
     }
 
     /// The cell of the workspace at `root`, registered at once when a place is free. With
@@ -1479,8 +1466,9 @@ impl RepositoryWorkspaceRegistry {
     async fn build_read_workspace(
         &self,
         root: PathBuf,
+        identity: WorkspaceIdentity,
     ) -> Result<RepositoryWorkspace, (StatusCode, &'static str)> {
-        let workspace = self.build_workspace(root.clone()).await?;
+        let workspace = self.build_admitted(root.clone(), identity).await?;
         drop(tokio::spawn(crate::worktree_indexing::record_served_index(
             root,
             workspace.server.clone(),
@@ -1527,9 +1515,19 @@ impl RepositoryWorkspaceRegistry {
         }
     }
 
+    #[cfg(test)]
     async fn build_workspace(
         &self,
         root: PathBuf,
+    ) -> Result<RepositoryWorkspace, (StatusCode, &'static str)> {
+        let identity = WorkspaceIdentity::open(&root).map_err(|_| WORKSPACE_CHANGING)?;
+        self.build_admitted(root, identity).await
+    }
+
+    async fn build_admitted(
+        &self,
+        root: PathBuf,
+        identity: WorkspaceIdentity,
     ) -> Result<RepositoryWorkspace, (StatusCode, &'static str)> {
         let reopening = self.reopening_lease(&root).await?;
         let timeout = crate::storage::REFUSAL_CLOSE_BOUND;
@@ -1559,7 +1557,7 @@ impl RepositoryWorkspaceRegistry {
                 permit,
                 "workspace.election",
                 self.stop.clone(),
-                move |_, _| Ok(reopening.map_or_else(|| claim_workspace(&lease_root), Ok)),
+                move |_, _| Ok(reopen_workspace(&lease_root, identity, reopening)),
             )
             .await
             .map_err(|_| Self::stopping())??;
@@ -1588,7 +1586,7 @@ impl RepositoryWorkspaceRegistry {
                 storage,
                 self.checkout,
                 (self.lanes.clone(), self.peers.clone()),
-            )) => Some(built),
+            )) => Some(built.and_then(|server| root_identity.check(&root).map(|()| server))),
         };
         let Some(Ok(server)) = built else {
             // The storage workers hold the store lease: the refusal answers once they
@@ -1647,7 +1645,7 @@ impl RepositoryWorkspaceRegistry {
         tokio::select! {
             biased;
             () = self.stop.cancelled() => Err(Self::stopping()),
-            result = identity.check(&self.identity_checks, move |identity| identity.matches(&root)) =>
+            result = identity.check_shared(&self.identity_checks, move |identity| identity.matches(&root)) =>
                 result.map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace identity check failed")),
         }
     }
@@ -1962,7 +1960,7 @@ impl RepositoryWorkspaceRegistry {
             activity: wanted.activity(),
             deadline: Instant::now() + WORKSPACE_STOP_BOUND,
         };
-        let cell = match self.admitted_cell(&root, admission).await {
+        let (cell, identity) = match self.admitted_cell(&root, admission).await {
             Ok(cell) => cell,
             Err(_) if self.stop.is_cancelled() => return Ok(()),
             Err(WORKSPACE_OUTSIDE) => {
@@ -1972,13 +1970,18 @@ impl RepositoryWorkspaceRegistry {
             Err(refusal) => return Err(refusal),
         };
         let built = cell
-            .get_or_try_init(|| self.build_workspace(root.clone()))
+            .get_or_try_init(|| self.build_admitted(root.clone(), identity))
             .await;
         let Ok(workspace) = built else {
             self.store_state(wanted, WorktreeState::NotIndexed).await;
             self.remove_failed_cell(&root, &cell).await;
             return Ok(());
         };
+        if !workspace.root_identity.matches(&root) {
+            workspace.stop.cancel();
+            self.store_state(wanted, WorktreeState::NotIndexed).await;
+            return Ok(());
+        }
         let active = workspace.activity.begin_background();
         workspace.server.supervise_unasked().await;
         let mut stored = None;
@@ -2217,7 +2220,17 @@ impl RepositoryWorkspaceRegistry {
     /// A workspace whose stop for a newer worktree failed answers no request any more, so the
     /// pass stops it again until its place is free, and stores that it left the index.
     async fn evict_released(&self) {
-        let _pass = self.release_gate.lock().await;
+        let clean = {
+            let _pass = self.release_gate.lock().await;
+            self.release_workspaces().await
+        };
+        if clean {
+            crate::storage::linked_logs::clean(&self.common_directory).await;
+        }
+    }
+
+    /// Returns whether Git removed or replaced a workspace during this pass.
+    async fn release_workspaces(&self) -> bool {
         let (built, roots) = {
             let mut workspaces = self.workspaces.lock().await;
             // Keep an empty cell while callers can retry through it.
@@ -2235,6 +2248,7 @@ impl RepositoryWorkspaceRegistry {
             (built, roots)
         };
         let removed = removed_roots(roots).await;
+        let mut clean = !removed.is_empty();
         self.workspaces
             .lock()
             .await
@@ -2311,8 +2325,13 @@ impl RepositoryWorkspaceRegistry {
             }
             drop(workspaces);
             Self::record_release(&root, cause, started);
-            drop(tokio::task::spawn_blocking(move || drop(cell)));
+            let dropped = tokio::task::spawn_blocking(move || drop(cell));
+            if removed || replaced {
+                clean = true;
+                let _ = dropped.await;
+            }
         }
+        clean
     }
 }
 
@@ -2354,13 +2373,35 @@ fn warn_not_stored(error: &RiftError) {
     );
 }
 
+/// A stored workspace can reopen while the previous owner finishes stopping.
+fn reopen_workspace(
+    root: &Path,
+    admitted: WorkspaceIdentity,
+    reopening: Option<WorkspaceLease>,
+) -> Result<WorkspaceLease, (StatusCode, &'static str)> {
+    if let Some((lease, identity)) = reopening {
+        return if admitted.matches(root) && identity.matches(root) {
+            Ok((lease, identity))
+        } else {
+            Err(WORKSPACE_CHANGING)
+        };
+    }
+    claim_workspace(root, admitted).map(|(lease, identity)| (Arc::new(lease), identity))
+}
+
 /// Claims storage only after retaining the identities its workspace will serve.
-fn claim_workspace(root: &Path) -> Result<WorkspaceLease, (StatusCode, &'static str)> {
-    let identity = WorkspaceIdentity::open(root)
-        .map(Arc::new)
-        .map_err(|_| WORKSPACE_CHANGING)?;
-    claim(root)
-        .map(|lease| (Arc::new(lease), identity))
+fn claim_workspace(
+    root: &Path,
+    identity: WorkspaceIdentity,
+) -> Result<(ElectionGuard, Arc<WorkspaceIdentity>), (StatusCode, &'static str)> {
+    // Admission may have waited for a workspace slot or the build gate. Never
+    // claim a checkout Git has since emptied as an unversioned folder.
+    if identity.repository.is_none() || !identity.matches(root) {
+        return Err(WORKSPACE_CHANGING);
+    }
+    let identity = Arc::new(identity);
+    crate::election::claim_location(Arc::clone(&identity), std::fs::File::try_lock)
+        .map(|lease| (lease, identity))
         .map_err(|_| WORKSPACE_HELD)
 }
 
@@ -2481,9 +2522,13 @@ async fn watch_repository_idle(
     stop: CancellationToken,
 ) {
     let mut tick = tokio::time::interval(IDLE_EVICTION_TICK);
+    // A disconnected reader or a late Git unregister can finish after eviction.
+    let mut sweep = tokio::time::interval(Duration::from_secs(60));
+    sweep.reset();
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
+            _ = sweep.tick() => crate::storage::linked_logs::clean(&registry.common_directory).await,
             _ = tick.tick() => registry.evict_released().await,
         }
     }
@@ -6160,14 +6205,10 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let _log = diagnostic_log()?;
         let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
-        let state = linked.join(rift_core::constants::RIFT_STATE_DIRECTORY);
-        std::fs::create_dir_all(&state)?;
-        let directory = if cfg!(windows) {
-            let repository = rift_history::Repository::open(&linked)?;
-            crate::storage::linked_logs::locate(Some(&repository), &linked, &state, true)?.0
-        } else {
-            state
-        };
+        let directory = crate::workspace_state_directory(
+            &linked,
+            &rift_protocol::identity::SymbolNamespace::Local,
+        )?;
         let metrics = directory.join(rift_core::constants::METRICS_DATABASE_FILE_NAME);
         std::fs::create_dir_all(metrics)?;
         let server = repository_server(&main).await?;
@@ -7771,7 +7812,7 @@ mod tests {
         let (release, held) = std::sync::mpsc::channel::<()>();
         // Drop the first caller as soon as the worker starts the check.
         tokio::select! {
-            result = slow.check(&pool, move |_| {
+            result = slow.check_shared(&pool, move |_| {
                 let _ = started.send(());
                 let _ = held.recv();
                 false
@@ -7779,18 +7820,18 @@ mod tests {
             ready = tokio::time::timeout(STEP_MAX, ready) => ready??,
         }
 
-        let mut joined = std::pin::pin!(slow.check(&pool, |_| true));
+        let mut joined = std::pin::pin!(slow.check_shared(&pool, |_| true));
         let root = second.path().to_path_buf();
         tokio::select! {
             biased;
             result = &mut joined => panic!("a second check ran: {result:?}"),
-            answer = tokio::time::timeout(STEP_MAX, other.check(&pool, move |identity| identity.matches(&root))) => {
+            answer = tokio::time::timeout(STEP_MAX, other.check_shared(&pool, move |identity| identity.matches(&root))) => {
                 assert!(answer.map_err(|_| "one stalled root blocked another workspace")??);
             }
         }
         drop(release);
         assert!(!tokio::time::timeout(STEP_MAX, joined).await??);
-        assert!(slow.check(&pool, |_| true).await?);
+        assert!(slow.check_shared(&pool, |_| true).await?);
         Ok(())
     }
 
@@ -7810,12 +7851,12 @@ mod tests {
         let (read, opened) = tokio::sync::oneshot::channel();
         tokio::select! {
             biased;
-            result = identity.check(&pool, move |_| read.send(()).is_ok()) => panic!("worker is busy: {result:?}"),
+            result = identity.check_shared(&pool, move |_| read.send(()).is_ok()) => panic!("worker is busy: {result:?}"),
             () = std::future::ready(()) => {}
         }
         drop(release);
         assert!(tokio::time::timeout(STEP_MAX, opened).await?.is_err());
-        assert!(identity.check(&pool, |_| true).await?);
+        assert!(identity.check_shared(&pool, |_| true).await?);
         Ok(())
     }
 
@@ -7968,6 +8009,427 @@ mod tests {
         registry
             .shutdown(tokio::time::Instant::now() + STEP_MAX)
             .await?;
+        Ok(())
+    }
+
+    /// A sync requested before removal takes its lock only after leaving the queue.
+    #[tokio::test]
+    async fn removal_with_git_unlinked_keeps_a_queued_sync_in_its_original_store()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        let registry = unserved_registry_of(&main, 2)?;
+        let workspace = registry
+            .build_workspace(linked.clone())
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let ticket = workspace.server.sync_ticket();
+        let state = linked.join(".rift");
+        std::fs::remove_file(linked.join(".git"))?;
+        if state.is_dir() {
+            std::fs::remove_dir_all(&state)?;
+        }
+        let lock = workspace.logs.path().with_file_name("index-sync.lock");
+        tokio::select! {
+            result = workspace.server.sync_served((crate::index_management::SyncMode::Initial, None), &ticket, &|_| {}) => { result?; }
+            () = async {
+                while !lock.is_file() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert!(lock.is_file());
+        for entry in std::fs::read_dir(&linked)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        std::fs::remove_dir(&linked)
+            .expect("Git must be able to remove the listed checkout after sync admission");
+        super::stop_repository_workspace(
+            &registry.databases,
+            &linked,
+            &workspace,
+            tokio::time::Instant::now() + STEP_MAX,
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removal_round_three_startup_collects_only_closed_unregistered_stores()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, parent, main, linked) = main_and_linked_worktree()?;
+        let state = |path: &Path| -> Result<_, Box<dyn std::error::Error>> {
+            let claim = crate::claim(path)?;
+            Ok(claim.state_directory.clone())
+        };
+        let project = |name: &str| -> std::io::Result<_> {
+            let path = linked.join(name);
+            std::fs::create_dir(&path)?;
+            Ok(path)
+        };
+        let closed = state(&linked)?;
+        let held = crate::claim(&project("busy")?)?;
+        let busy = held.state_directory.clone();
+        let other = state(&project("other")?)?;
+        std::fs::write(other.join("notes"), "keep")?;
+        #[cfg(unix)]
+        let symlink = {
+            let path = state(&project("links")?)?.join("metrics");
+            std::os::unix::fs::symlink(other.join("notes"), &path)?;
+            path
+        };
+        let logs = project("logs")?;
+        let storage = crate::WorkspaceStorage::open(&logs).await?;
+        let reader = crate::WorkspaceStorage::open_logs(&logs).ok_or("linked logs")?;
+        let metrics = reader.path().to_owned();
+        crate::http::close_logs(
+            Some(&*storage.logs()),
+            tokio::time::Instant::now() + STEP_MAX,
+        )
+        .await?;
+        drop(storage);
+        rift_history::fixture::git(&main, &["worktree", "remove", "--force", "linked"]);
+        let replacement = add_linked_worktree(&main, parent.path())?;
+        let live = state(&replacement)?;
+        assert_ne!(live, closed);
+        let server = repository_server(&main).await?;
+        assert!(live.join("server.lock").is_file());
+        assert!(busy.join("server.lock").is_file());
+        assert!(metrics.is_file());
+        assert_eq!(std::fs::read(other.join("notes"))?, b"keep");
+        #[cfg(unix)]
+        assert!(symlink.is_symlink());
+        assert!(
+            !closed.exists(),
+            "startup left a closed orphan at {closed:?}"
+        );
+        stop_server(server).await?;
+        drop(held);
+        drop(reader);
+        let server = repository_server(&main).await?;
+        assert!(!busy.exists());
+        assert!(!metrics.exists());
+        stop_server(server).await
+    }
+
+    #[tokio::test]
+    async fn removal_round_three_release_collects_a_removed_worktrees_store()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        let mut registry = unserved_registry_of(&main, 2)?;
+        registry.common_directory = main.join(".git");
+        let store = crate::claim(&linked)?.state_directory.clone();
+        registry.workspaces.lock().await.stored.insert(linked, None);
+        rift_history::fixture::git(&main, &["worktree", "remove", "--force", "linked"]);
+        registry.evict_released().await;
+        assert!(!store.exists(), "release left a closed orphan at {store:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removal_round_two_a_first_read_cannot_admit_the_enclosing_checkout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let main = committed_workspace(directory.path())?;
+        let linked = add_linked_worktree(&main, directory.path())?;
+        let mut registry = unserved_registry_of(&main, 2)?;
+        registry.common_directory = std::fs::canonicalize(main.join(".git"))?;
+        std::fs::remove_file(linked.join(".git"))?;
+        let admission = registry.admitted_cell(&linked, asked()).await;
+        assert!(
+            matches!(admission, Err(reason) if reason == super::WORKSPACE_OUTSIDE),
+            "a read must refuse the missing linked checkout before claiming its parent's storage"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removal_round_two_a_claim_cannot_open_a_replacement_repository()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, _main, linked) = main_and_linked_worktree()?;
+        let (lease, _) = super::claim_workspace(&linked, super::WorkspaceIdentity::open(&linked)?)
+            .map_err(|e| format!("{e:?}"))?;
+        std::fs::remove_file(linked.join(".git"))?;
+        rift_history::fixture::init(&linked);
+        let opened = crate::WorkspaceStorage::open_shared(
+            &linked,
+            Arc::new(lease),
+            &super::RepositoryDatabases::default(),
+        )
+        .await;
+        assert!(
+            opened.is_err(),
+            "the old claim opened the replacement's index"
+        );
+        assert!(!linked.join(".git/.rift").exists());
+        Ok(())
+    }
+
+    fn entries(root: &Path) -> std::io::Result<std::collections::BTreeSet<std::ffi::OsString>> {
+        std::fs::read_dir(root)?
+            .map(|entry| entry.map(|file| file.file_name()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn removal_round_two_first_metrics_open_leaves_the_admin_listing_intact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, parent, main, linked) = main_and_linked_worktree()?;
+        let admin = rift_history::Repository::open(&linked)?
+            .administrative_directory()
+            .to_path_buf();
+        let before = entries(&admin)?;
+        let storage = crate::WorkspaceStorage::open(&linked).await?;
+        let first = storage.logs().path().to_path_buf();
+        assert!(first.is_file());
+        assert_eq!(
+            entries(&admin)?,
+            before,
+            "metrics refilled Git's private directory"
+        );
+        drop(storage);
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                parent.path().join("linked").to_str().ok_or("linked path")?,
+            ],
+        );
+        let replacement = add_linked_worktree(&main, parent.path())?;
+        let reopened = crate::WorkspaceStorage::open(&replacement).await?;
+        assert_ne!(first, reopened.logs().path());
+        Ok(())
+    }
+
+    #[test]
+    fn removal_round_two_opening_a_generation_leaves_the_admin_listing_intact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, _main, linked) = main_and_linked_worktree()?;
+        let admin = rift_history::Repository::open(&linked)?
+            .administrative_directory()
+            .to_path_buf();
+        let before = entries(&admin)?;
+        let cache = rift_index::WorkspaceContentCache::default().for_workspace(&linked)?;
+        let _view = cache
+            .repository_view(&rift_protocol::identity::SymbolNamespace::Local, "index")?
+            .ok_or("linked generation")?;
+        assert_eq!(
+            entries(&admin)?,
+            before,
+            "the generation refilled Git's private directory"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removal_round_two_serve_read_edit_sync_and_stop_leave_only_the_user_edit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        let admin = rift_history::Repository::open(&linked)?
+            .administrative_directory()
+            .to_path_buf();
+        let git_files = entries(&admin)?;
+        let mut checkout = entries(&linked)?
+            .into_iter()
+            .map(|name| {
+                let bytes = std::fs::read(linked.join(&name))?;
+                Ok((name, bytes))
+            })
+            .collect::<std::io::Result<std::collections::BTreeMap<_, _>>>()?;
+        let server = repository_server(&main).await?;
+        let read = repository_symbol(&server, &linked, "cedar").await?;
+        assert_eq!(read.entry["name"], "cedar");
+        let edit = b"pub fn maple() {}\n";
+        std::fs::write(linked.join("lib.rs"), edit)?;
+        checkout.insert("lib.rs".into(), edit.to_vec());
+        {
+            let registry = server
+                .repository_workspaces
+                .as_ref()
+                .ok_or("workspace registry")?;
+            let cell = registry
+                .workspaces
+                .lock()
+                .await
+                .get(&linked)
+                .cloned()
+                .ok_or("linked cell")?;
+            let workspace = cell.get().ok_or("linked workspace")?;
+            let ticket = workspace.server.sync_ticket();
+            workspace
+                .server
+                .sync_served(
+                    (crate::index_management::SyncMode::Initial, Some(1)),
+                    &ticket,
+                    &|_| {},
+                )
+                .await?;
+        }
+        let read = repository_symbol(&server, &linked, "maple").await?;
+        assert_eq!(read.entry["name"], "maple");
+        stop_server(server).await?;
+        assert_eq!(entries(&linked)?, checkout.keys().cloned().collect());
+        for (file, bytes) in checkout {
+            assert_eq!(std::fs::read(linked.join(file))?, bytes);
+        }
+        assert_eq!(entries(&admin)?, git_files);
+        Ok(())
+    }
+
+    /// Background enumeration knows a checkout root, never a project of its parent.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn removal_before_the_workspace_admission_of_a_nested_background_build()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let main = committed_workspace(directory.path())?;
+        let linked = add_linked_worktree(&main, directory.path())?;
+        let mut registry = unserved_registry_of(&main, 2)?;
+        registry.common_directory = std::fs::canonicalize(main.join(".git"))?;
+        let wanted = crate::worktree_indexing::wanted(&main, 2)?
+            .into_iter()
+            .find(|wanted| wanted.root() == linked)
+            .ok_or("linked worktree scheduled")?;
+        for entry in std::fs::read_dir(&linked)? {
+            std::fs::remove_file(entry?.path())?;
+        }
+        registry
+            .index_in_background(&wanted)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        std::fs::remove_dir(&linked)
+            .expect("Git must be able to remove the listed checkout after background admission");
+        Ok(())
+    }
+
+    /// Losing the .git file of a nested checkout exposes the enclosing repository.
+    /// Hold the build gate until membership is settled and Git has emptied the folder.
+    #[tokio::test]
+    async fn removal_before_the_workspace_claim_inside_main_keeps_the_admitted_checkout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let main = committed_workspace(directory.path())?;
+        let linked = add_linked_worktree(&main, directory.path())?;
+        let mut registry = unserved_registry_of(&main, 2)?;
+        registry.common_directory = std::fs::canonicalize(main.join(".git"))?;
+        let registry = Arc::new(registry);
+        let gate = registry.build_gate.lock().await;
+        let deadline = tokio::time::Instant::now() + STEP_MAX;
+        let mut opening =
+            std::pin::pin!(Arc::clone(&registry).opened(linked.clone(), deadline, None));
+        tokio::select! {
+            _ = &mut opening => return Err("the build must wait at the gate".into()),
+            () = async {
+                while !registry.workspaces.lock().await.contains_key(&linked) {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        for entry in std::fs::read_dir(&linked)? {
+            std::fs::remove_file(entry?.path())?;
+        }
+        drop(gate);
+        let built = opening.await;
+        std::fs::remove_dir(&linked).expect("Git must be able to remove the nested worktree");
+        assert!(matches!(built, Err(refusal) if refusal == super::WORKSPACE_CHANGING));
+        Ok(())
+    }
+
+    /// Git has listed the checkout and unlinked every entry, but has yet to remove
+    /// the directory. Resume a workspace build admitted before the listing.
+    #[tokio::test]
+    async fn removal_before_the_workspace_claim_leaves_git_an_empty_folder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        let mut registry = unserved_registry_of(&main, 2)?;
+        registry.common_directory = std::fs::canonicalize(main.join(".git"))?;
+        let (cell, identity) = registry
+            .admitted_cell(&linked, asked())
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        for entry in std::fs::read_dir(&linked)? {
+            std::fs::remove_file(entry?.path())?;
+        }
+        let build = cell
+            .get_or_try_init(|| registry.build_admitted(linked.clone(), identity))
+            .await;
+        std::fs::remove_dir(&linked)
+            .expect("Git must be able to remove the listed checkout after the claim");
+        assert!(matches!(build, Err(refusal) if refusal == super::WORKSPACE_CHANGING));
+        Ok(())
+    }
+
+    /// The election finished before Git emptied the checkout. Only the storage open
+    /// runs between the last unlink and the final rmdir.
+    #[tokio::test]
+    async fn removal_after_the_workspace_claim_cannot_open_an_unversioned_index()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, _main, linked) = main_and_linked_worktree()?;
+        let (lease, _identity) =
+            super::claim_workspace(&linked, super::WorkspaceIdentity::open(&linked)?)
+                .map_err(|e| format!("{e:?}"))?;
+        for entry in std::fs::read_dir(&linked)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        let opened = crate::WorkspaceStorage::open_shared(
+            &linked,
+            Arc::new(lease),
+            &super::RepositoryDatabases::default(),
+        )
+        .await;
+        std::fs::remove_dir(&linked)
+            .expect("Git must be able to remove the listed checkout after storage opens");
+        assert!(opened.is_err());
+        Ok(())
+    }
+
+    /// Git can visit the state folder before the .git file. Even with that file
+    /// still readable, opening a workspace must leave both listings valid.
+    #[tokio::test]
+    async fn removal_with_git_still_present_keeps_workspace_writes_outside_the_checkout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _parent, main, linked) = main_and_linked_worktree()?;
+        let state = linked.join(".rift");
+        std::fs::create_dir(&state)?;
+        let registry = unserved_registry_of(&main, 2)?;
+        let workspace = registry
+            .build_workspace(linked.clone())
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        std::fs::remove_dir(&state).expect("Git must be able to remove the listed state folder");
+        let store = workspace.logs.path().parent().ok_or("state folder")?;
+        assert!(
+            store.starts_with(main.join(".git/.rift/linked")),
+            "{store:?}"
+        );
+        assert!(store.join("server.lock").is_file());
+        assert!(store.join("tree-origin").is_file());
+        assert_eq!(
+            crate::WorkspaceStorage::open_logs(&linked)
+                .ok_or("linked logs")?
+                .path(),
+            workspace.logs.path()
+        );
+        assert!(
+            crate::claim(&linked).is_err(),
+            "the workspace still owns its lease"
+        );
+        super::stop_repository_workspace(
+            &registry.databases,
+            &linked,
+            &workspace,
+            tokio::time::Instant::now() + STEP_MAX,
+        )
+        .await?;
         Ok(())
     }
 
@@ -10093,7 +10555,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_directory, _parent, main, linked, mut registry) =
             registry_of_linked(&["agent-a", "codex-1"])?;
-        registry.common_directory = super::discover_common_directory(&main).ok_or("repository")?;
+        registry.common_directory =
+            crate::repository::discover_common_directory(&main).ok_or("repository")?;
         let registry = Arc::new(registry);
         for root in [&main, &linked[0], &linked[1]] {
             let (_, activity) = registry.server_for(root).await?.ok_or("opened")?;

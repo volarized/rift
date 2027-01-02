@@ -117,22 +117,28 @@ pub(crate) struct CaptureBoundary {
 }
 
 impl CaptureBoundary {
-    /// Takes the time from a state folder; failure disables reuse for this capture.
-    ///
-    /// The folder is `<root>/.rift`. Where it is gone, as after `git clean -fdx`, it is the
-    /// one under the common Git directory, if that lies on the same filesystem. A capture
-    /// makes neither folder and adds nothing to them: it can run while `git worktree remove`
-    /// deletes `root`, and Git cannot remove a folder that gains an entry behind it.
-    ///
-    /// Without a verified status change time there is no boundary, so the capture reads
-    /// every path.
+    #[cfg(test)]
     pub(crate) fn create(root: &Path, status_change_time: StatusChangeTime) -> Option<Self> {
+        Self::in_state(root, status_change_time, None)
+    }
+
+    /// Read the filesystem clock from the admitted state directory. A linked checkout
+    /// uses only its external directory, even if a local `.rift` still exists. Captures
+    /// create no files and read every path when the clock cannot be verified.
+    pub(crate) fn in_state(
+        root: &Path,
+        status_change_time: StatusChangeTime,
+        external: Option<&Path>,
+    ) -> Option<Self> {
         if status_change_time == StatusChangeTime::Unverified {
             return None;
         }
         let root_metadata = fs::metadata(root).ok()?;
         if !root_metadata.is_dir() {
             return None;
+        }
+        if let Some(state) = external {
+            return Self::from_folder(state, &root_metadata);
         }
         Self::from_folder(&root.join(RIFT_STATE_DIRECTORY), &root_metadata).or_else(|| {
             let repository = rift_history::Repository::open(root).ok()?;
@@ -289,6 +295,7 @@ impl LastCapture {
     }
 
     /// The boundary for the next capture of `root` from this record.
+    #[cfg(test)]
     pub(crate) fn boundary_at(&self, root: &Path) -> Option<CaptureBoundary> {
         CaptureBoundary::create(root, self.status_change_time_at(root))
     }

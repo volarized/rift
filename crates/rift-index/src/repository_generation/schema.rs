@@ -246,11 +246,11 @@ fn release_removed_checkouts(
 fn stale_registrations(
     db: &Connection,
     common: &std::path::Path,
-) -> rusqlite::Result<Vec<[u8; 16]>> {
+) -> rusqlite::Result<Vec<Vec<u8>>> {
     let markers =
         registrations(common).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     db.prepare("SELECT DISTINCT registration FROM repo_views")?
-        .query_map([], |row| row.get::<_, [u8; 16]>(0))?
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))?
         .filter(|entry| entry.as_ref().map_or(true, |id| !markers.contains(id)))
         .collect()
 }
@@ -258,7 +258,7 @@ fn stale_registrations(
 /// Reads checkout identities from Git administrative directories, including locked worktrees.
 pub(super) fn registrations(
     common: &std::path::Path,
-) -> std::io::Result<std::collections::BTreeSet<[u8; 16]>> {
+) -> std::io::Result<std::collections::BTreeSet<Vec<u8>>> {
     let mut directories = vec![common.to_owned()];
     match std::fs::read_dir(common.join("worktrees")) {
         Ok(entries) => {
@@ -274,7 +274,12 @@ pub(super) fn registrations(
     }
     let mut markers = std::collections::BTreeSet::new();
     for dir in directories {
-        match super::read_registration(&dir.join("rift-worktree-id")) {
+        let registration = if dir == common {
+            super::read_registration(&dir.join("rift-worktree-id")).map(|id| id.to_vec())
+        } else {
+            super::linked_registration(&dir).map(|(_, id)| id)
+        };
+        match registration {
             Ok(id) => {
                 markers.insert(id);
             }

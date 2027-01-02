@@ -813,6 +813,10 @@ impl StaleCause {
 /// probes [`STOP_WAIT_MAX`] spans.
 async fn start_detached(root: &Path, stop_attempt_count: u32) -> Result<ServerOutcome, RiftError> {
     rift_mcp::repository::accept_repository_location(root)?;
+    let state = rift_mcp::workspace_state_directory(
+        root,
+        &rift_protocol::identity::SymbolNamespace::Local,
+    )?;
     // A stale document keeps its bytes until the elected child scrubs it.
     // Remember them so the wait below never answers with the old document
     // read in the instant the child already holds the election. Read before the
@@ -845,7 +849,7 @@ async fn start_detached(root: &Path, stop_attempt_count: u32) -> Result<ServerOu
     };
     if !holder_building {
         spawns
-            .spawn(|| spawn_detached_server(root))
+            .spawn(|| spawn_detached_server(root, &state))
             .map_err(|source| {
                 errors::cli::server_spawn_failed()
                     .operation("spawn detached server")
@@ -858,7 +862,7 @@ async fn start_detached(root: &Path, stop_attempt_count: u32) -> Result<ServerOu
         START_POLL_ATTEMPT_COUNT,
         stale_bytes.as_deref(),
         &mut spawns,
-        || spawn_detached_server(root),
+        || spawn_detached_server(root, &state),
     )
     .await
 }
@@ -1264,9 +1268,6 @@ async fn serve_foreground(
     // `shutdown` alone, so `signalled` still tells a later stop signal from the stop's own.
     let signalled = CancellationToken::new();
     let shutdown = signalled.child_token();
-    // Installed before the election is claimed: a stop that meets the server still
-    // starting signals it, and the serving that start leads to stops at once.
-    let stop_signals = cancel_on_stop_signal(signalled.clone());
     let selection = rift_mcp::repository::repository_serving(root);
     let repository = selection.is_some();
     // A restart the main worktree's rift.toml asked for starts the replacement there: the
@@ -1275,6 +1276,12 @@ async fn serve_foreground(
         || root.to_path_buf(),
         |selection| selection.authority_root.clone(),
     );
+    let replacement_state = rift_mcp::workspace_state_directory(
+        &replacement_root,
+        &rift_protocol::identity::SymbolNamespace::Local,
+    )?;
+    // Install the listener before the election so a stop during startup reaches this server.
+    let stop_signals = cancel_on_stop_signal(signalled.clone());
     let (log_drain, serving) = if let Some(selection) = selection {
         let log_drain = start_log_drain(drain, None, retention_records);
         let serving = rift_mcp::serve_repository_elected(
@@ -1363,7 +1370,7 @@ async fn serve_foreground(
     stop_signals.abort();
     let _ = stop_signals.await;
     if restart && !signalled.is_cancelled() && !rift_mcp::stop_marked(&state_directory) {
-        start_replacement(&replacement_root);
+        start_replacement(&replacement_root, &replacement_state);
     }
     stopped.and(search).and(logs)
 }
@@ -1371,8 +1378,8 @@ async fn serve_foreground(
 /// Starts the server that replaces this one: the main worktree's `rift.toml` changed a
 /// setting the server reads when it starts. The new server is detached, so it outlives this
 /// process, and retries its claim while this process still holds the retired election.
-fn start_replacement(root: &Path) {
-    if let Err(error) = spawn_replacement_server(root) {
+fn start_replacement(root: &Path, state: &Path) {
+    if let Err(error) = spawn_replacement_server(root, state) {
         rift_tracing::error!(
             component = "mcp",
             operation = "server.restart",
@@ -3509,6 +3516,11 @@ mod tests {
         );
         assert!(
             exited.contains("rift server logs --level error"),
+            "{exited}"
+        );
+        assert!(exited.contains("linked worktree"), "{exited}");
+        assert!(
+            exited.contains("rift server start --foreground"),
             "{exited}"
         );
         assert!(

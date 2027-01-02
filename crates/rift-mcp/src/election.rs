@@ -4,7 +4,7 @@
 //! `<common git directory>/.rift`. A folder outside Git has its own server, whose election
 //! lives under `<root>/.rift`. [`crate::repository::serving_state_directory`] selects the
 //! folder. Inside a repository, the server also holds each served worktree's own
-//! `<root>/.rift/server.lock`, the lease on that worktree's databases.
+//! `server.lock`, the lease on that worktree's databases.
 //!
 //! Two files under the state directory carry the election. `server.lock` is a
 //! zero-byte file the serving process holds an exclusive advisory lock on
@@ -36,7 +36,8 @@ use crate::http::{DeferredDatabaseShutdown, HttpServer, TokenCheck, serve_reposi
 use crate::identity::BuildCheckout;
 use crate::metrics::SCOPE;
 use crate::repository::{RepositoryServing, serving_state_directory};
-use crate::storage::WorkspaceStorage;
+use crate::storage::owner::workspace_location;
+use crate::storage::{WorkspaceIdentity, WorkspaceStorage};
 
 /// The zero-byte election file's name under the `.rift` state directory.
 ///
@@ -98,7 +99,7 @@ fn election_document_invalid(violation: &ServerLockViolation) -> RiftError {
     builder.error()
 }
 
-/// Claims the election under `<root>/.rift` for this process: the serving election of a
+/// Claims the workspace election for this process: the serving election of a
 /// folder outside Git, and inside a repository the lease on one worktree's databases.
 ///
 /// Creates the `.rift` state directory when absent, opens or creates the
@@ -116,7 +117,20 @@ fn election_document_invalid(violation: &ServerLockViolation) -> RiftError {
 /// Returns a registered error when another process holds the election or
 /// the state directory or election file cannot be prepared.
 pub fn claim(root: &Path) -> Result<ElectionGuard, RiftError> {
-    claim_state_directory(&root.join(RIFT_STATE_DIRECTORY))
+    // A standalone folder server may start in a new directory.
+    if !root.exists() {
+        std::fs::create_dir_all(root).map_err(|source| {
+            errors::mcp::election_storage_failed()
+                .operation("create state directory")
+                .path(root)
+                .source(source)
+                .error()
+        })?;
+    }
+    claim_location(
+        Arc::new(WorkspaceIdentity::open(root)?),
+        std::fs::File::try_lock,
+    )
 }
 
 /// Claims the election as [`claim`] does, and waits for probes that hold its file, as
@@ -126,7 +140,7 @@ pub fn claim(root: &Path) -> Result<ElectionGuard, RiftError> {
 ///
 /// Returns the same failures as [`claim`].
 pub(crate) fn claim_past_probes(root: &Path) -> Result<ElectionGuard, RiftError> {
-    claim_with_lock(&root.join(RIFT_STATE_DIRECTORY), lock_past_probes)
+    claim_location(Arc::new(WorkspaceIdentity::open(root)?), lock_past_probes)
 }
 
 /// Claims the independent election for a validated local owner and root.
@@ -138,9 +152,10 @@ pub fn claim_with_owner(
     owner: &rift_protocol::identity::SymbolNamespace,
 ) -> Result<ElectionGuard, RiftError> {
     let canonical = crate::storage::owner::validated_root(root, owner)?;
-    let mut guard = claim_state_directory(&crate::storage::workspace_state_directory(
-        &canonical, owner,
-    )?)?;
+    let mut guard = claim_location(
+        Arc::new(workspace_location(&canonical, owner)?),
+        std::fs::File::try_lock,
+    )?;
     guard.workspace = Some((canonical, owner.clone()));
     Ok(guard)
 }
@@ -148,6 +163,20 @@ pub fn claim_with_owner(
 /// Claims an election whose files live in `state_directory`, in one attempt.
 pub(crate) fn claim_state_directory(state_directory: &Path) -> Result<ElectionGuard, RiftError> {
     claim_with_lock(state_directory, std::fs::File::try_lock)
+}
+
+/// Keep the checkout leased from the claim through the last database close.
+pub(crate) fn claim_location(
+    identity: Arc<WorkspaceIdentity>,
+    lock: impl FnOnce(&std::fs::File) -> Result<(), TryLockError>,
+) -> Result<ElectionGuard, RiftError> {
+    let lease = identity.lease()?;
+    let mut guard = claim_with_lock(&identity.state, lock)?;
+    guard.claimed = Some(ClaimedWorkspace {
+        identity,
+        _lease: lease,
+    });
+    Ok(guard)
 }
 
 /// Claims the election in `state_directory`, taking the exclusive lock of its file with `lock`.
@@ -188,6 +217,7 @@ fn claim_with_lock(
                 state_directory,
                 published: std::sync::Mutex::new(None),
                 workspace: None,
+                claimed: None,
             };
             // The folder can be made again between the open and the lock, and claimed there.
             // The files in it are that claimer's then, so this claim must touch none of them.
@@ -267,6 +297,13 @@ fn record_refused_claim(state_directory: &Path) {
     );
 }
 
+/// Retain the checkout's lease for as long as its election holds the store.
+#[derive(Debug)]
+struct ClaimedWorkspace {
+    identity: Arc<WorkspaceIdentity>,
+    _lease: Option<Arc<std::fs::File>>,
+}
+
 /// The held election: proof this process may publish and serve the
 /// workspace.
 ///
@@ -285,7 +322,8 @@ pub struct ElectionGuard {
     /// Held open for the guard's whole life; the advisory lock lives on it,
     /// recorded as the hold of the lock `server.election`.
     election_file: rift_tracing::Held<std::fs::File>,
-    state_directory: PathBuf,
+    pub(crate) state_directory: PathBuf,
+    claimed: Option<ClaimedWorkspace>,
     document_path: PathBuf,
     /// The document as last written, and `None` before it is published and once it is
     /// retired: nothing writes it again after that. Held across each write of the document.
@@ -295,7 +333,10 @@ pub struct ElectionGuard {
 
 impl ElectionGuard {
     /// Checks that this guard holds the requested workspace's election.
-    pub(crate) fn validate_workspace(&self, root: &Path) -> Result<(), RiftError> {
+    pub(crate) fn validate_workspace(
+        &self,
+        root: &Path,
+    ) -> Result<Arc<WorkspaceIdentity>, RiftError> {
         self.validate_workspace_owner(root, &rift_protocol::identity::SymbolNamespace::Local)
     }
 
@@ -303,46 +344,29 @@ impl ElectionGuard {
         &self,
         root: &Path,
         owner: &rift_protocol::identity::SymbolNamespace,
-    ) -> Result<(), RiftError> {
-        if let Some((held_root, held_owner)) = &self.workspace
-            && (held_owner != owner
-                || &crate::storage::owner::validated_root(root, owner)? != held_root)
+    ) -> Result<Arc<WorkspaceIdentity>, RiftError> {
+        let same_owner = match &self.workspace {
+            Some((held_root, held_owner)) => {
+                held_owner == owner
+                    && &crate::storage::owner::validated_root(root, owner)? == held_root
+            }
+            None => matches!(owner, rift_protocol::identity::SymbolNamespace::Local),
+        };
+        if same_owner
+            && let Some(claimed) = &self.claimed
+            && claimed.identity.matches(root)
         {
-            return errors::mcp::election_storage_failed()
-                .operation("validate workspace election")
-                .path(root)
-                .source(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "election belongs to another workspace",
-                ))
-                .fail();
+            self.require_state_directory("validate workspace election")?;
+            return Ok(Arc::clone(&claimed.identity));
         }
-        let state = crate::storage::workspace_state_directory(root, owner)?;
-        let requested = std::fs::canonicalize(&state).map_err(|source| {
-            errors::mcp::election_storage_failed()
-                .operation("read election directory")
-                .path(&state)
-                .source(source)
-                .error()
-        })?;
-        let held = std::fs::canonicalize(&self.state_directory).map_err(|source| {
-            errors::mcp::election_storage_failed()
-                .operation("read election directory")
-                .path(&self.state_directory)
-                .source(source)
-                .error()
-        })?;
-        if requested != held {
-            return errors::mcp::election_storage_failed()
-                .operation("validate workspace election")
-                .path(root)
-                .source(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "election belongs to another workspace",
-                ))
-                .fail();
-        }
-        Ok(())
+        errors::mcp::election_storage_failed()
+            .operation("validate workspace election")
+            .path(root)
+            .source(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "election belongs to another workspace",
+            ))
+            .fail()
     }
 
     /// Publishes the lock document for readers, atomically.
