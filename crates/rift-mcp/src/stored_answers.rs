@@ -1,6 +1,7 @@
 //! Completed comparisons beside the repository index.
 
 use rift_protocol::configuration::StoredAnswers;
+use rift_protocol::read::{Pagination, ReadWarning, SearchHit, SearchResult};
 use rift_server::{CommitComparison, CommitPage};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension as _, params};
 use std::fs::{self, File};
@@ -8,8 +9,10 @@ use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 
 const LAYOUT: &[&str] = &[
-    "CREATE TABLE answers (id INTEGER PRIMARY KEY, inputs BLOB NOT NULL UNIQUE, total INTEGER NOT NULL, metadata BLOB NOT NULL)",
+    "CREATE TABLE answers (id INTEGER PRIMARY KEY, inputs BLOB NOT NULL UNIQUE, total INTEGER NOT NULL, metadata BLOB NOT NULL, hits INTEGER)",
     "CREATE TABLE changes (answer INTEGER NOT NULL REFERENCES answers(id) ON DELETE CASCADE, position INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY(answer, position)) WITHOUT ROWID",
+    "CREATE TABLE paths (answer INTEGER NOT NULL REFERENCES answers(id) ON DELETE CASCADE, path TEXT NOT NULL, position INTEGER NOT NULL, total INTEGER NOT NULL, PRIMARY KEY(answer, path)) WITHOUT ROWID",
+    "CREATE TABLE hits (answer INTEGER NOT NULL REFERENCES answers(id) ON DELETE CASCADE, position INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY(answer, position)) WITHOUT ROWID",
 ];
 
 fn private(path: &Path) -> io::Result<File> {
@@ -145,6 +148,268 @@ impl Drop for Store {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct Comparison {
+    pub(crate) change: CommitComparison,
+    pub(crate) hits: Vec<SearchHit>,
+}
+
+pub(crate) struct Entry<'a> {
+    db: &'a Connection,
+    id: i64,
+    total: u64,
+    warnings: Vec<ReadWarning>,
+    submodules: [rift_history::RecordedSubmodules; 2],
+    hits: Option<u64>,
+}
+
+impl Entry<'_> {
+    fn rows(
+        &self,
+        query: &str,
+        (start, count): (u64, u64),
+        ended: &dyn Fn() -> bool,
+        mut add: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<bool> {
+        let start = i64::try_from(start).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let count = i64::try_from(count).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let end = start
+            .checked_add(count)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let mut query = self.db.prepare(query)?;
+        let mut rows = query.query(params![self.id, start, count])?;
+        for position in start..end {
+            if ended() {
+                return Ok(false);
+            }
+            let row = rows.next()?.ok_or(rusqlite::Error::InvalidQuery)?;
+            if row.get::<_, i64>(0)? != position {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            add(row)?;
+        }
+        Ok(true)
+    }
+}
+
+fn nonnegative(value: i64) -> rusqlite::Result<u64> {
+    u64::try_from(value).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+fn window(page: &Pagination, total: u64) -> (u64, u64) {
+    let start = (page.offset() as u64).min(total);
+    (start, (total - start).min(page.max_results))
+}
+
+pub(crate) trait Page: Send + 'static {
+    fn read(&mut self, entry: Entry<'_>, ended: &dyn Fn() -> bool) -> rusqlite::Result<bool>;
+    fn select(&mut self, answer: &Comparison, ended: &dyn Fn() -> bool);
+}
+
+impl Page for CommitPage {
+    fn select(&mut self, answer: &Comparison, _: &dyn Fn() -> bool) {
+        CommitPage::select(self, &answer.change);
+    }
+
+    fn read(&mut self, entry: Entry<'_>, ended: &dyn Fn() -> bool) -> rusqlite::Result<bool> {
+        const PAGE: &str = "SELECT position, body FROM changes
+            WHERE answer = ?1 AND position >= ?2 ORDER BY position LIMIT ?3";
+        let bounds = window(&self.pagination, entry.total);
+        let hit = entry.rows(PAGE, bounds, ended, |row| {
+            self.changes.push(body(row)?);
+            Ok(())
+        })?;
+        self.pagination.total = entry.total;
+        self.warnings = entry.warnings;
+        self.submodules = entry.submodules;
+        Ok(hit)
+    }
+}
+
+fn body<T: serde::de::DeserializeOwned>(row: &rusqlite::Row<'_>) -> rusqlite::Result<T> {
+    let bytes = row
+        .get_ref(1)?
+        .as_blob()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    serde_json::from_slice(bytes).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+pub(crate) struct SearchPage {
+    pub(crate) root: PathBuf,
+    pub(crate) paths: Option<rift_analysis::PathMatcher>,
+    pub(crate) files: Option<Vec<String>>,
+    pub(crate) source: bool,
+    pub(crate) answer: SearchResult,
+}
+
+impl SearchPage {
+    fn includes(&mut self, path: &str) -> bool {
+        if let Some(paths) = &self.paths
+            && !paths.includes(&self.root.join(path))
+        {
+            return false;
+        }
+        let page = &mut self.answer.pagination;
+        let position = page.total;
+        page.total += 1;
+        position >= page.offset() as u64 && (self.answer.results.len() as u64) < page.max_results
+    }
+
+    fn push(&mut self, mut hit: SearchHit) {
+        if !self.source {
+            hit.source = None;
+        }
+        self.answer.results.push(hit);
+    }
+
+    fn finish(&mut self, mut warnings: Vec<ReadWarning>) {
+        warnings.retain(|w| !matches!(w, ReadWarning::ManifestSyntax { .. }));
+        self.answer.warnings = warnings;
+        let page = &mut self.answer.pagination;
+        *page = Pagination::new(page.page, page.max_results, page.total);
+    }
+}
+
+impl Page for SearchPage {
+    fn select(&mut self, answer: &Comparison, ended: &dyn Fn() -> bool) {
+        self.answer.pagination.total = 0;
+        self.answer.results.clear();
+        for hit in &answer.hits {
+            if ended() {
+                return;
+            }
+            if let Some(path) = &hit.path
+                && self.includes(&path.0)
+            {
+                self.push(hit.clone());
+            }
+        }
+        self.finish(answer.change.warnings.clone());
+    }
+
+    fn read(&mut self, entry: Entry<'_>, ended: &dyn Fn() -> bool) -> rusqlite::Result<bool> {
+        let Some(total) = entry.hits else {
+            return Ok(false);
+        };
+        self.answer.results.clear();
+        let page = &mut self.answer.pagination;
+        let found = if self.paths.is_none() {
+            page.total = total;
+            let bounds = window(page, total);
+            self.read_hits(&entry, bounds, None, ended)?
+        } else {
+            page.total = 0;
+            self.read_paths(&entry, total, ended)?
+        };
+        self.finish(entry.warnings);
+        Ok(found)
+    }
+}
+
+// A name without a slash can match at any depth. Only plain rooted
+// includes can go straight to their rows. The matcher still checks exclusions.
+pub(crate) fn exact_files(params: &rift_protocol::read::SearchParams) -> Option<Vec<String>> {
+    let include = &params.paths.as_ref()?.include;
+    if include.is_empty()
+        || include.iter().any(|pattern| {
+            let text = &pattern.0;
+            !text.contains('/')
+                || text.starts_with(['!', '#'])
+                || text.contains(['*', '?', '[', '{', '\\'])
+                || text.trim_end() != text
+        })
+    {
+        return None;
+    }
+    let mut paths: Vec<_> = include.iter().map(|pattern| pattern.0.clone()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    Some(paths)
+}
+
+impl SearchPage {
+    fn read_hits(
+        &mut self,
+        entry: &Entry<'_>,
+        bounds: (u64, u64),
+        path: Option<&str>,
+        ended: &dyn Fn() -> bool,
+    ) -> rusqlite::Result<bool> {
+        const PAGE: &str = "SELECT position, body FROM hits
+            WHERE answer = ?1 AND position >= ?2 ORDER BY position LIMIT ?3";
+        entry.rows(PAGE, bounds, ended, |row| {
+            let hit: SearchHit = body(row)?;
+            if hit
+                .path
+                .as_ref()
+                .is_none_or(|p| path.is_some_and(|expected| p.0 != expected))
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            self.push(hit);
+            Ok(())
+        })
+    }
+
+    fn read_paths(
+        &mut self,
+        entry: &Entry<'_>,
+        total: u64,
+        ended: &dyn Fn() -> bool,
+    ) -> rusqlite::Result<bool> {
+        const ALL: &str = "SELECT path, position, total FROM paths WHERE answer=?1 ORDER BY path";
+        const ONE: &str = "SELECT path, position, total FROM paths WHERE answer=?1 AND path=?2";
+        let files = self.files.take();
+        let mut query = entry.db.prepare(if files.is_some() { ONE } else { ALL })?;
+        let mut visit = |row: &rusqlite::Row<'_>| {
+            if ended() {
+                return Ok(false);
+            }
+            let path = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            if self
+                .paths
+                .as_ref()
+                .is_some_and(|matcher| !matcher.includes(&self.root.join(path)))
+            {
+                return Ok(true);
+            }
+            let start = nonnegative(row.get(1)?)?;
+            let count = nonnegative(row.get(2)?)?;
+            let page = &mut self.answer.pagination;
+            if count == 0 || count > total.saturating_sub(start) || count > total - page.total {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let skip = (page.offset() as u64).saturating_sub(page.total).min(count);
+            page.total += count;
+            let take = (count - skip).min(page.max_results - self.answer.results.len() as u64);
+            Ok(take == 0 || self.read_hits(entry, (start + skip, take), Some(path), ended)?)
+        };
+        if let Some(files) = files {
+            for path in files {
+                if ended() {
+                    return Ok(false);
+                }
+                if let Some(row) = query.query(params![entry.id, path])?.next()?
+                    && !visit(row)?
+                {
+                    return Ok(false);
+                }
+            }
+        } else {
+            let mut rows = query.query([entry.id])?;
+            while let Some(row) = rows.next()? {
+                if !visit(row)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl Store {
     pub(crate) fn open(root: &Path, settings: StoredAnswers) -> Option<Self> {
         if !settings.enabled {
@@ -223,70 +488,44 @@ impl Store {
         }
     }
 
-    pub(crate) fn read(&self, key: &[u8], page: &mut CommitPage, ended: &dyn Fn() -> bool) -> bool {
-        const PAGE: &str = "SELECT position, body FROM changes
-            WHERE answer = ?1 AND position >= ?2 ORDER BY position LIMIT ?3";
+    pub(crate) fn read(&self, key: &[u8], page: &mut impl Page, ended: &dyn Fn() -> bool) -> bool {
         self.access(|db| {
             self.trim(db, ended)?;
+            let db: &Connection = db;
             let found = db
                 .query_row(
-                    "SELECT id, total, metadata FROM answers WHERE inputs = ?1",
+                    "SELECT id, total, metadata, hits FROM answers WHERE inputs = ?1",
                     [key],
                     |row| {
                         let bytes = row
                             .get_ref(2)?
                             .as_blob()
                             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                        let (warnings, submodules): (_, [rift_history::RecordedSubmodules; 2]) =
-                            serde_json::from_slice(bytes)
-                                .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                        for (path, commit) in submodules.iter().flatten() {
+                        let (warnings, submodules) = serde_json::from_slice(bytes)
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                        let entry = Entry {
+                            db,
+                            id: row.get(0)?,
+                            total: nonnegative(row.get(1)?)?,
+                            warnings,
+                            submodules,
+                            hits: row.get::<_, Option<i64>>(3)?.map(nonnegative).transpose()?,
+                        };
+                        for (path, commit) in entry.submodules.iter().flatten() {
                             if rift_core::ProjectPath::new(path.clone()).is_err()
                                 || !rift_protocol::revision::is_commit_id(commit)
                             {
                                 return Err(rusqlite::Error::InvalidQuery);
                             }
                         }
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, i64>(1)?,
-                            warnings,
-                            submodules,
-                        ))
+                        Ok(entry)
                     },
                 )
                 .optional()?;
-            let Some((id, total, warnings, submodules)) = found else {
+            let Some(entry) = found else {
                 return Ok(false);
             };
-            let invalid = || rusqlite::Error::InvalidQuery;
-            let total = u64::try_from(total).map_err(|_| invalid())?;
-            let offset = (page.pagination.offset() as u64).min(total);
-            let expected = (total - offset).min(page.pagination.max_results);
-            let mut query = db.prepare(PAGE)?;
-            let mut rows =
-                query.query(params![id, offset.cast_signed(), expected.cast_signed()])?;
-            let mut changes = Vec::new();
-            while let Some(row) = rows.next()? {
-                if ended() {
-                    return Ok(false);
-                }
-                if row.get::<_, i64>(0)? != (offset + changes.len() as u64).cast_signed() {
-                    break;
-                }
-                let bytes = row.get_ref(1)?.as_blob().map_err(|_| invalid())?;
-                changes.push(serde_json::from_slice(bytes).map_err(|_| invalid())?);
-            }
-            if expected != changes.len() as u64 {
-                drop(rows);
-                db.execute("DELETE FROM answers WHERE id = ?1", [id])?;
-                return Ok(false);
-            }
-            page.pagination.total = total;
-            page.changes = changes;
-            page.warnings = warnings;
-            page.submodules = submodules;
-            Ok(true)
+            page.read(entry, ended)
         })
         .unwrap_or(false)
     }
@@ -295,7 +534,7 @@ impl Store {
         &self,
         generation: u64,
         key: &[u8],
-        answer: &CommitComparison,
+        answer: &Comparison,
         ended: &dyn Fn() -> bool,
     ) {
         if generation != self.generation || key.len() as u64 >= self.limit || ended() {
@@ -306,32 +545,94 @@ impl Store {
                 remaining: self.limit.saturating_sub(key.len() as u64),
                 bytes: Vec::new(),
             };
-            if serde_json::to_writer(&mut buffer, &(&answer.warnings, &answer.submodules)).is_err()
-                || ended()
-            {
+            let change = &answer.change;
+            let metadata = (&change.warnings, &change.submodules);
+            if serde_json::to_writer(&mut buffer, &metadata).is_err() || ended() {
                 return Ok(());
             }
-            let tx = db.transaction()?;
+            let mut tx = db.transaction()?;
             tx.execute(
                 "INSERT OR REPLACE INTO answers(inputs,total,metadata) VALUES (?1,?2,?3)",
-                params![key, answer.changes.len().cast_signed(), buffer.bytes],
+                params![key, change.changes.len().cast_signed(), buffer.bytes],
             )?;
             let id = tx.last_insert_rowid();
             let mut insert = tx.prepare("INSERT INTO changes VALUES (?1,?2,?3)")?;
-            for (position, change) in answer.changes.iter().enumerate() {
+            for (position, row) in change.changes.iter().enumerate() {
                 buffer.bytes.clear();
-                if ended() || serde_json::to_writer(&mut buffer, change).is_err() {
+                if ended() || serde_json::to_writer(&mut buffer, row).is_err() {
                     return Ok(());
                 }
                 insert.execute(params![id, position.cast_signed(), buffer.bytes])?;
             }
             drop(insert);
-            self.trim(&tx, ended)?;
+            // Changes can fit on their own even when the source excerpts do not.
+            // Roll back the optional rows and any evictions they caused together.
+            let optional = tx.savepoint()?;
+            if self.write_hits(&optional, id, &answer.hits, &mut buffer, ended)? {
+                optional.commit()?;
+            } else {
+                optional.finish()?;
+                self.trim(&tx, ended)?;
+            }
             if !ended() && !self.path.with_extension("prune").exists() {
                 tx.commit()?;
             }
             Ok(())
         });
+    }
+
+    fn write_hits(
+        &self,
+        db: &Connection,
+        id: i64,
+        hits: &[SearchHit],
+        buffer: &mut Bounded,
+        ended: &dyn Fn() -> bool,
+    ) -> rusqlite::Result<bool> {
+        // A source excerpt takes at least its own length in the stored row.
+        // Avoid filling the journal when the excerpts alone exceed the budget.
+        let mut remaining = buffer.remaining;
+        for hit in hits {
+            let bytes = hit.source.as_ref().map_or(0, String::len) as u64;
+            if ended() || bytes > remaining {
+                return Ok(false);
+            }
+            remaining -= bytes;
+        }
+        let mut paths = db.prepare("INSERT INTO paths VALUES (?1,?2,?3,?4)")?;
+        let mut insert = db.prepare("INSERT INTO hits VALUES (?1,?2,?3)")?;
+        let mut start = 0usize;
+        // The comparison supplies consecutive hits in project path order.
+        for group in hits.chunk_by(|a, b| a.path == b.path) {
+            let Some(path) = &group[0].path else {
+                return Ok(false);
+            };
+            paths.execute(params![
+                id,
+                path.0,
+                start.cast_signed(),
+                group.len().cast_signed()
+            ])?;
+            for hit in group {
+                buffer.bytes.clear();
+                if ended() || serde_json::to_writer(&mut *buffer, hit).is_err() {
+                    return Ok(false);
+                }
+                insert.execute(params![id, start.cast_signed(), buffer.bytes])?;
+                start += 1;
+            }
+        }
+        db.execute(
+            "UPDATE answers SET hits=?2 WHERE id=?1",
+            params![id, start.cast_signed()],
+        )?;
+        // Account for SQLite pages as well as serialized bytes.
+        self.trim(db, ended)?;
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM answers WHERE id=?1)",
+            [id],
+            |row| row.get(0),
+        )
     }
 
     fn trim(&self, db: &Connection, ended: &dyn Fn() -> bool) -> rusqlite::Result<()> {
@@ -375,18 +676,132 @@ mod tests {
     use rift_protocol::configuration::ByteSize;
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    fn answer(count: usize) -> CommitComparison {
+    fn answer(count: usize) -> Comparison {
         let change: ContributionChange = serde_json::from_value(serde_json::json!({
             "kind": "added",
             "after": {"source":"rift://source?namespace=local&path=lib.rs#0-12"}
         }))
         .expect("declaration");
-        CommitComparison {
-            changes: vec![change; count],
-            complete: true,
-            submodules: Default::default(),
-            warnings: vec![],
+        Comparison {
+            change: CommitComparison {
+                changes: vec![change; count],
+                complete: true,
+                ..Default::default()
+            },
+            hits: Vec::new(),
         }
+    }
+
+    fn stored_hit(path: &str, source: &str) -> SearchHit {
+        serde_json::from_value(serde_json::json!({
+            "hit": {"target": "file", "size": source.len()},
+            "path": path, "source": source, "matched_by": ["change"]
+        }))
+        .expect("search hit")
+    }
+
+    fn search_page(
+        root: &Path,
+        include: &[&str],
+        page: u64,
+    ) -> Result<SearchPage, rift_error::RiftError> {
+        let params: rift_protocol::read::SearchParams = serde_json::from_value(serde_json::json!({
+            "change": {"from":{"revision":"baseline"}, "to":{"revision":"HEAD"}},
+            "paths": {"include": include}, "page": page, "max_results": 1
+        }))
+        .expect("search parameters");
+        let (pagination, paths) = CommitPage::search(root, &params, rift_server::SearchRows::Page)?;
+        Ok(SearchPage {
+            root: root.to_owned(),
+            paths,
+            files: exact_files(&params),
+            source: true,
+            answer: SearchResult {
+                text_revisions: Vec::new(),
+                view: None,
+                revision: None,
+                results: Vec::new(),
+                pagination,
+                warnings: Vec::new(),
+            },
+        })
+    }
+
+    #[test]
+    fn stored_answers_keep_changes_when_hits_with_source_exceed_the_budget() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        let settings = StoredAnswers {
+            enabled: true,
+            size: ByteSize::from_bytes(1 << 20),
+        };
+        let open = || Store::open(root, settings).ok_or("cache");
+        let mut rows = answer(32);
+        // The second set exceeds the budget only after JSON escapes its newlines.
+        for source in ["x".repeat(64 << 10), "\n".repeat(24 << 10)] {
+            let store = open()?;
+            rows.hits = vec![stored_hit("lib.rs", &source); 32];
+            store.write(store.generation, b"pair", &rows, &|| false);
+            drop(store);
+            let store = open()?;
+            let mut page = CommitPage::change(&ChangeSelection {
+                max_results: Some(1),
+                ..Default::default()
+            })?;
+            assert!(store.read(b"pair", &mut page, &|| false));
+            assert_eq!(page.pagination.total, 32);
+            assert_eq!(page.changes, rows.change.changes[..1]);
+            assert!(store.path.metadata()?.len() <= settings.size.bytes());
+            // Missing search rows must trigger a search, even on a page that would fit.
+            assert!(!store.read(b"pair", &mut search_page(root, &[], 1)?, &|| false));
+        }
+        let store = open()?;
+        rows.hits.clear();
+        store.write(store.generation, b"pair", &rows, &|| false);
+        let mut empty = search_page(root, &[], 1)?;
+        assert!(store.read(b"pair", &mut empty, &|| false));
+        assert_eq!(empty.answer.pagination.total, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn stored_answers_seek_to_a_filtered_page_without_visiting_other_hits() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        let store = Store::open(root, StoredAnswers::default()).ok_or("cache")?;
+        let mut rows = answer(1);
+        for at in 0..1000 {
+            rows.hits
+                .push(stored_hit(&format!("src/{at:04}.rs"), "other"));
+        }
+        rows.hits.extend([
+            stored_hit("src/one.rs", "first"),
+            stored_hit("src/one.rs", "second"),
+            stored_hit("tests/one.rs", "third"),
+        ]);
+        store.write(store.generation, b"pair", &rows, &|| false);
+        let mut page = search_page(root, &["src/one.rs"], 2)?;
+        let visits = std::cell::Cell::new(0);
+        assert!(store.read(b"pair", &mut page, &|| {
+            visits.set(visits.get() + 1);
+            false
+        }));
+        assert_eq!(page.answer.pagination.total, 2);
+        assert_eq!(page.answer.results, rows.hits[1001..1002]);
+        assert!(visits.get() < 10, "{} row checks for one hit", visits.get());
+        for include in [
+            vec!["one.rs"],
+            vec!["**/one.rs"],
+            vec!["tests/one.rs", "src/one.rs", "tests/one.rs"],
+        ] {
+            let mut page = search_page(root, &include, 3)?;
+            assert!(store.read(b"pair", &mut page, &|| false));
+            assert_eq!(page.answer.pagination.total, 3);
+            assert_eq!(page.answer.results, rows.hits[1002..]);
+        }
+        Ok(())
     }
 
     #[test]
@@ -412,8 +827,8 @@ mod tests {
         };
         let store = Store::open(root.path(), settings).ok_or("cache")?;
         let mut answer = answer(3000);
-        answer.submodules[0].insert("vendor/child".to_owned(), "a".repeat(40));
-        answer.submodules[1].insert("vendor/child".to_owned(), "b".repeat(40));
+        answer.change.submodules[0].insert("vendor/child".to_owned(), "a".repeat(40));
+        answer.change.submodules[1].insert("vendor/child".to_owned(), "b".repeat(40));
         let read = |key: &[u8], page| -> Result<bool, rift_error::RiftError> {
             let mut selected = CommitPage::change(&ChangeSelection {
                 page,
@@ -422,7 +837,7 @@ mod tests {
             })?;
             let hit = store.read(key, &mut selected, &|| false);
             if hit {
-                assert_eq!(selected.submodules, answer.submodules);
+                assert_eq!(selected.submodules, answer.change.submodules);
             }
             Ok(hit)
         };
@@ -447,7 +862,7 @@ mod tests {
             remaining: 4,
             bytes: Vec::new(),
         };
-        assert!(serde_json::to_writer(&mut budget, &answer.changes).is_err());
+        assert!(serde_json::to_writer(&mut budget, &answer.change.changes).is_err());
         assert!(budget.bytes.len() <= 4);
         Ok(())
     }

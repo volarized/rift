@@ -3478,7 +3478,7 @@ impl RiftMcp {
         change: rift_protocol::change::ChangeSelection,
     ) -> Result<Json<SearchResult>, ToolFailure> {
         let deadline = self.request_deadline().await;
-        let (resolved, awaited, others) = self.comparison_workspace(&change, deadline).await?;
+        let (resolved, mut awaited, others) = self.comparison_workspace(&change, deadline).await?;
         // A committed head reads no publication, so only the working tree answers for the
         // publication's lag or a Git workspace's refusal of it.
         if ((change.from.revision.is_none() && !change.from.cached)
@@ -3499,6 +3499,36 @@ impl RiftMcp {
                 .configuration
                 .accepted_for_tool(wire::ErrorPhase::Read)?,
         };
+        if two_commits(&change) {
+            let (pagination, paths) = rift_server::CommitPage::search(&root, &params, rows)
+                .map_err(candidates::read_failure)?;
+            let page = crate::stored_answers::SearchPage {
+                root: root.clone(),
+                paths,
+                files: crate::stored_answers::exact_files(&params),
+                source: params.include.source,
+                answer: SearchResult {
+                    text_revisions: Vec::new(),
+                    view: None,
+                    revision: None,
+                    results: Vec::new(),
+                    pagination,
+                    warnings: Vec::new(),
+                },
+            };
+            if let Some((_, page)) = Box::pin(self.commit_page(
+                (root.clone(), deadline.asked()),
+                change.clone(),
+                current.clone(),
+                &mut awaited,
+                page,
+            ))
+            .await
+            .map_err(candidates::read_failure)?
+            {
+                return Ok(Json(page.answer));
+            }
+        }
         let comparing = match &awaited {
             Some(_) => {
                 let comparing = current.reads.comparing();
@@ -10496,7 +10526,7 @@ done
         let first = server.comparison(Arc::clone(&key), move |token| async move {
             start.send(token).expect("waiting");
             wait.await.expect("release");
-            Ok(rift_server::CommitComparison::default())
+            Ok(crate::stored_answers::Comparison::default())
         });
         let mut first = Box::pin(crate::blocking::answering(ended.clone(), first));
         let token = tokio::select! { _ = &mut first => panic!("worker ended early"), worker=&mut running=>worker? };
@@ -10562,7 +10592,7 @@ done
 
         let mut retry = Box::pin(server.comparison(key, |token| async move {
             assert!(!token.is_cancelled());
-            Ok(rift_server::CommitComparison::default())
+            Ok(crate::stored_answers::Comparison::default())
         }));
         // Register the retry while the cancelled worker still holds its place.
         assert!(futures_util::poll!(retry.as_mut()).is_pending());
@@ -10618,8 +10648,11 @@ done
         let (release, wait) = tokio::sync::oneshot::channel();
         let mut first = Box::pin(server.comparison(Arc::clone(&key), |_| async move {
             wait.await.expect("release");
-            Ok(rift_server::CommitComparison {
-                complete: true,
+            Ok(crate::stored_answers::Comparison {
+                change: rift_server::CommitComparison {
+                    complete: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             })
         }));

@@ -2,11 +2,11 @@
 //! inside the request, joining a running comparison when the key matches.
 
 use super::RiftMcp;
-use crate::stored_answers::Store;
+use crate::stored_answers::{Comparison, Store};
 use notify::Watcher as _;
 use rift_error::{RiftError, errors};
 use rift_protocol::change::{ChangeResult, ChangeSelection};
-use rift_server::{CommitComparison, CommitPage, CommitPair, ComparedCheckout};
+use rift_server::{CommitPage, CommitPair, ComparedCheckout};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, watch};
@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const IDLE: Duration = Duration::from_secs(300);
-type Answer = Result<Arc<(CommitComparison, crate::memory::Reservation)>, RiftError>;
+type Answer = Result<Arc<(Comparison, crate::memory::Reservation)>, RiftError>;
 type Key = Arc<[u8]>;
 
 struct Job {
@@ -83,8 +83,44 @@ impl RiftMcp {
         awaited: &mut Option<rift_server::AwaitedCommit>,
         asked: SystemTime,
     ) -> Result<Option<ChangeResult>, RiftError> {
+        let page = CommitPage::change(&selection)?;
+        let Some((pair, mut page)) = self
+            .commit_page((root, asked), selection, current, awaited, page)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let children = if page.submodules.iter().any(|links| !links.is_empty()) {
+            let recorded = std::mem::take(&mut page.submodules);
+            let check = self.workspace_check();
+            let selected = Arc::clone(&pair);
+            self.lanes
+                .read
+                .run_while_awaited("comparison submodules", move |token| {
+                    check()?;
+                    let children = selected.submodules(recorded, &|| token.is_cancelled())?;
+                    check()?;
+                    Ok(children)
+                })
+                .await?
+        } else {
+            Vec::new()
+        };
+        if !pair.current() || crate::blocking::request_cancelled() {
+            return errors::server::read_cancelled().fail();
+        }
+        Ok(Some(page.finish(children)))
+    }
+
+    pub(super) async fn commit_page<P: crate::stored_answers::Page>(
+        &self,
+        (root, asked): (std::path::PathBuf, SystemTime),
+        selection: ChangeSelection,
+        current: ComparedCheckout,
+        awaited: &mut Option<rift_server::AwaitedCommit>,
+        mut page: P,
+    ) -> Result<Option<(Arc<CommitPair>, P)>, RiftError> {
         let check = self.workspace_check();
-        let mut page = CommitPage::change(&selection)?;
         let settings = self
             .validation
             .server_settings()
@@ -130,28 +166,20 @@ impl RiftMcp {
                 ticket,
             ))
             .await?;
-            page.select(&answer.0);
-        }
-        let children = if page.submodules.iter().any(|links| !links.is_empty()) {
-            let recorded = std::mem::take(&mut page.submodules);
-            let check = self.workspace_check();
-            let selected = Arc::clone(&pair);
-            self.lanes
-                .read
-                .run_while_awaited("comparison submodules", move |token| {
-                    check()?;
-                    let children = selected.submodules(recorded, &|| token.is_cancelled())?;
-                    check()?;
-                    Ok(children)
+            let token = crate::blocking::flow_token();
+            let _cancel = token.clone().drop_guard();
+            page = self
+                .lanes
+                .comparison_step(token, move |token| {
+                    page.select(&answer.0, &|| token.is_cancelled());
+                    Ok(page)
                 })
-                .await?
-        } else {
-            Vec::new()
-        };
+                .await?;
+        }
         if !pair.current() || crate::blocking::request_cancelled() {
             return errors::server::read_cancelled().fail();
         }
-        Ok(Some(page.finish(children)))
+        Ok(Some((pair, page)))
     }
 
     async fn build_comparison(
@@ -180,19 +208,20 @@ impl RiftMcp {
                     None
                 };
                 let inputs = Arc::clone(&selected);
-                let charge = lanes.memory.listing();
+                let reserve = lanes.memory.listing();
                 lanes
                     .comparison_step(token.clone(), move |stop| {
                         let _held = (guard, awaited);
                         let ended = || stop.is_cancelled();
                         check()?;
-                        let answer = inputs.build(&charge, &ended)?;
+                        let (change, hits) = inputs.build_with_hits(&reserve, &ended)?;
+                        let answer = Comparison { change, hits };
                         check()?;
                         if ended() || !inputs.current() {
                             return errors::server::read_cancelled().fail();
                         }
                         if let Some(ticket) = ticket
-                            && answer.complete
+                            && answer.change.complete
                             && let Some(store) = Store::open(&store_root, settings)
                             && !ended()
                         {
@@ -223,7 +252,7 @@ impl RiftMcp {
         start: impl FnOnce(CancellationToken) -> F + Send + 'static,
     ) -> Answer
     where
-        F: Future<Output = Result<CommitComparison, RiftError>> + Send + 'static,
+        F: Future<Output = Result<Comparison, RiftError>> + Send + 'static,
     {
         let registry = &self.lanes.comparisons;
         let mut answer = loop {
