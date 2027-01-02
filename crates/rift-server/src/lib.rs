@@ -23,7 +23,10 @@ mod search;
 mod traversal;
 
 pub use callee::{CalleeDeclaration, CalleePackage, CalleeRoots, PackageCallee};
-pub use change::{ComparedCheckout, ComparedReads, local_change, search_change};
+pub use change::{
+    CommitComparison, CommitPage, CommitPair, ComparedCheckout, ComparedReads, local_change,
+    search_change,
+};
 pub use configuration::{
     CONFIGURATION_FILE_BYTES_MAX, ProjectOrigin, accept_root_document, configuration_file,
     home_relative, load_configuration, load_configuration_document, load_configuration_within,

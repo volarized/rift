@@ -537,27 +537,52 @@ impl Repository {
         includes: &dyn Fn(&str) -> bool,
         gitlinks: bool,
     ) -> Result<Vec<TreeFile>, RiftError> {
-        let records = self.tree_records(revision)?;
-        Ok(self.selected_records(&records, includes, gitlinks))
+        self.list_tree(revision, includes, gitlinks, None, &|_| Ok(()))
     }
 
-    /// The files of [`Self::tree_files`] and the submodules of the revision, from one walk of
-    /// its tree. No submodule is opened, and one that no project path can spell is left out.
-    ///
-    /// # Errors
-    /// Returns [`RiftError`] for an unreadable object store.
+    /// The files and gitlinks of a revision in one cancellable walk.
     pub(crate) fn tree_inventory(
         &self,
         revision: &ResolvedRevision,
         includes: &dyn Fn(&str) -> bool,
+        check: &dyn Fn(usize) -> Result<(), RiftError>,
     ) -> Result<(Vec<TreeFile>, RecordedSubmodules), RiftError> {
-        let records = self.tree_records(revision)?;
-        let submodules = records
-            .iter()
-            .filter(|record| record.mode.is_commit())
-            .filter_map(|record| self.recorded_submodule(record.filepath.as_ref(), record.oid))
-            .collect();
-        Ok((self.selected_records(&records, includes, false), submodules))
+        let mut recorded = RecordedSubmodules::new();
+        let files = self.list_tree(revision, includes, false, Some(&mut recorded), check)?;
+        Ok((files, recorded))
+    }
+
+    fn list_tree(
+        &self,
+        revision: &ResolvedRevision,
+        includes: &dyn Fn(&str) -> bool,
+        gitlinks: bool,
+        recorded: Option<&mut RecordedSubmodules>,
+        check: &dyn Fn(usize) -> Result<(), RiftError>,
+    ) -> Result<Vec<TreeFile>, RiftError> {
+        check(0)?;
+        let tree = self.commit_tree(revision)?;
+        let mut listing = TreeListing {
+            repository: self,
+            includes,
+            gitlinks,
+            recorded,
+            check,
+            error: None,
+            paths: gix::traverse::tree::Recorder::default(),
+            files: Vec::new(),
+        };
+        tree.traverse().depthfirst(&mut listing).map_err(|error| {
+            errors::history::storage()
+                .operation("walk commit tree")
+                .detail(&error)
+                .error()
+        })?;
+        if let Some(error) = listing.error {
+            return Err(error);
+        }
+        self.keep_one_per_path(&mut listing.files);
+        Ok(listing.files)
     }
 
     /// The path in the workspace of the submodule stored as `filepath`, beside its commit. A
@@ -588,67 +613,9 @@ impl Repository {
             );
         }
         self.resolve("HEAD")
-            .and_then(|head| self.tree_inventory(&head, &|_| false))
+            .and_then(|head| self.tree_inventory(&head, &|_| false, &|_| Ok(())))
             .map(|(_, submodules)| submodules)
             .unwrap_or_default()
-    }
-
-    /// Every entry of the revision's tree, in the order Git holds them.
-    fn tree_records(
-        &self,
-        revision: &ResolvedRevision,
-    ) -> Result<Vec<gix::traverse::tree::recorder::Entry>, RiftError> {
-        let commit = self.inner.find_commit(revision.commit).map_err(|error| {
-            errors::history::storage()
-                .operation("read commit")
-                .detail(&error)
-                .error()
-        })?;
-        let tree = commit.tree().map_err(|error| {
-            errors::history::storage()
-                .operation("read commit tree")
-                .detail(&error)
-                .error()
-        })?;
-        let mut recorder = gix::traverse::tree::Recorder::default();
-        tree.traverse().depthfirst(&mut recorder).map_err(|error| {
-            errors::history::storage()
-                .operation("walk commit tree")
-                .detail(&error)
-                .error()
-        })?;
-        Ok(recorder.records)
-    }
-
-    /// The files among `records`, or the gitlinks, whose path passes `includes`.
-    fn selected_records(
-        &self,
-        records: &[gix::traverse::tree::recorder::Entry],
-        includes: &dyn Fn(&str) -> bool,
-        gitlinks: bool,
-    ) -> Vec<TreeFile> {
-        let mut files = Vec::new();
-        for record in records {
-            let is_selected = if gitlinks {
-                record.mode.is_commit()
-            } else {
-                record.mode.is_blob()
-            };
-            if !is_selected {
-                continue;
-            }
-            let Some(path) = self.selected_name(record.filepath.as_ref(), includes) else {
-                continue;
-            };
-            files.push(TreeFile {
-                stored: self.stored_name(&path, record.filepath.as_ref()),
-                path: path.into_owned(),
-                blob: record.oid,
-                executable: record.mode.is_executable(),
-            });
-        }
-        self.keep_one_per_path(&mut files);
-        files
     }
 
     /// The revision's committed regular file at one workspace-relative path; `None` for an
@@ -825,6 +792,90 @@ impl Repository {
             }
             is_second
         });
+    }
+}
+
+/// Keep Git's path stack and only the selected entries. A refusal stops
+/// descent immediately, even in a subtree with no visible files.
+struct TreeListing<'a> {
+    repository: &'a Repository,
+    includes: &'a dyn Fn(&str) -> bool,
+    gitlinks: bool,
+    recorded: Option<&'a mut RecordedSubmodules>,
+    check: &'a dyn Fn(usize) -> Result<(), RiftError>,
+    error: Option<RiftError>,
+    paths: gix::traverse::tree::Recorder,
+    files: Vec<TreeFile>,
+}
+
+impl TreeListing<'_> {
+    fn proceed(&mut self) -> gix::traverse::tree::visit::Action {
+        match (self.check)(0) {
+            Ok(()) => std::ops::ControlFlow::Continue(true),
+            Err(error) => {
+                self.error = Some(error);
+                std::ops::ControlFlow::Break(())
+            }
+        }
+    }
+}
+
+impl gix::traverse::tree::Visit for TreeListing<'_> {
+    fn pop_back_tracked_path_and_set_current(&mut self) {
+        self.paths.pop_back_tracked_path_and_set_current();
+    }
+
+    fn pop_front_tracked_path_and_set_current(&mut self) {
+        self.paths.pop_front_tracked_path_and_set_current();
+    }
+
+    fn push_back_tracked_path_component(&mut self, component: &gix::bstr::BStr) {
+        self.paths.push_back_tracked_path_component(component);
+    }
+
+    fn push_path_component(&mut self, component: &gix::bstr::BStr) {
+        self.paths.push_path_component(component);
+    }
+
+    fn pop_path_component(&mut self) {
+        self.paths.pop_path_component();
+    }
+
+    fn visit_tree(
+        &mut self,
+        _: &gix::objs::tree::EntryRef<'_>,
+    ) -> gix::traverse::tree::visit::Action {
+        self.proceed()
+    }
+
+    fn visit_nontree(
+        &mut self,
+        entry: &gix::objs::tree::EntryRef<'_>,
+    ) -> gix::traverse::tree::visit::Action {
+        self.proceed()?;
+        let raw = self.paths.path();
+        if entry.mode.is_commit()
+            && let Some(recorded) = &mut self.recorded
+            && let Some((path, commit)) = self
+                .repository
+                .recorded_submodule(raw, entry.oid.to_owned())
+        {
+            recorded.insert(path, commit);
+        }
+        let selected = if self.gitlinks {
+            entry.mode.is_commit()
+        } else {
+            entry.mode.is_blob()
+        };
+        if selected && let Some(path) = self.repository.selected_name(raw, self.includes) {
+            self.files.push(TreeFile {
+                stored: self.repository.stored_name(&path, raw),
+                path: path.into_owned(),
+                blob: entry.oid.to_owned(),
+                executable: entry.mode.is_executable(),
+            });
+        }
+        std::ops::ControlFlow::Continue(true)
     }
 }
 

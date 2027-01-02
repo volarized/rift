@@ -87,6 +87,10 @@ mod tests {
         let started = ServerConfiguration::default();
         let settings = ServerSettings::new(started.clone());
         let edited = ServerConfiguration {
+            stored_answers: rift_protocol::configuration::StoredAnswers {
+                enabled: false,
+                ..Default::default()
+            },
             limits: rift_protocol::configuration::ServerLimits {
                 cpu: started.limits.cpu + 1,
                 ..started.limits

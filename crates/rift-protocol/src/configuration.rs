@@ -987,6 +987,31 @@ impl Default for ServerTimeouts {
     }
 }
 
+/// Smallest file for completed comparisons.
+pub const STORED_ANSWERS_MIN: u64 = 1 << 20;
+/// Largest file for completed comparisons.
+pub const STORED_ANSWERS_MAX: u64 = 64 << 30;
+
+/// The `[server.stored_answers]` table controls reuse of completed comparisons across worktrees.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(transform = crate::schema::declare_stored_answer_ranges)]
+pub struct StoredAnswers {
+    /// Rift saves comparisons of two commits beside the index in the Git common directory. Defaults to true.
+    pub enabled: bool,
+    /// Maximum file size, 1mb to 64gb. Defaults to 512mb. Rift removes the oldest answers first.
+    pub size: ByteSize,
+}
+
+impl Default for StoredAnswers {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            size: ByteSize::from_bytes(512 << 20),
+        }
+    }
+}
+
 /// The `[server]` table. Filesystem scans and parses run on a bounded
 /// worker pool; this table sets the worker count, bounds the queue wait,
 /// sets how long the server serves with no request before it stops, and
@@ -997,6 +1022,8 @@ impl Default for ServerTimeouts {
 #[serde(default, deny_unknown_fields)]
 #[schemars(transform = crate::schema::declare_server_ranges)]
 pub struct ServerConfiguration {
+    /// Comparisons saved for later requests.
+    pub stored_answers: StoredAnswers,
     /// CPU and memory budgets shared by all worktrees.
     pub limits: ServerLimits,
     /// Workspaces one repository process may retain, 1 to 64.
@@ -1020,6 +1047,7 @@ pub struct ServerConfiguration {
 impl Default for ServerConfiguration {
     fn default() -> Self {
         Self {
+            stored_answers: StoredAnswers::default(),
             limits: ServerLimits::default(),
             workspaces: SERVER_WORKSPACES_DEFAULT,
             timeouts: ServerTimeouts::default(),
@@ -1047,6 +1075,12 @@ impl ServerConfiguration {
     /// The table's bounds in key order.
     fn violation(&self) -> Option<ConfigurationViolation> {
         first_out_of_range([
+            (
+                "server.stored_answers.size",
+                self.stored_answers.size.bytes(),
+                STORED_ANSWERS_MIN,
+                STORED_ANSWERS_MAX,
+            ),
             ("server.limits.cpu", self.limits.cpu, 1, SERVER_CPU_MAX),
             (
                 "server.limits.memory",
@@ -3485,6 +3519,31 @@ mod tests {
         configuration.execution.max_output = ByteSize::from_bytes(0);
         configuration.execution.max_concurrent = EXECUTION_CONCURRENT_MAX;
         assert_eq!(configuration.validate(), Ok(()));
+    }
+
+    #[test]
+    fn stored_answers_bounds_apply_to_the_file_and_schema() {
+        let mut configuration = WorkspaceConfiguration::default();
+        assert!(configuration.server.stored_answers.enabled);
+        assert_eq!(configuration.server.stored_answers.size.bytes(), 512 << 20);
+        for bytes in [
+            STORED_ANSWERS_MIN - 1,
+            STORED_ANSWERS_MIN,
+            STORED_ANSWERS_MAX,
+            STORED_ANSWERS_MAX + 1,
+        ] {
+            configuration.server.stored_answers.size = ByteSize::from_bytes(bytes);
+            assert_eq!(
+                configuration.validate().is_ok(),
+                (STORED_ANSWERS_MIN..=STORED_ANSWERS_MAX).contains(&bytes)
+            );
+        }
+        let schema =
+            serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration)).expect("schema");
+        assert_eq!(
+            schema["$defs"]["StoredAnswers"]["properties"]["size"]["rift:range"],
+            json!({"min":"1mb","max":"64gb"})
+        );
     }
 
     #[test]

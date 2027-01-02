@@ -1355,6 +1355,20 @@ pub fn declare_search_ranges(schema: &mut Schema) {
     );
 }
 
+/// File size bounds for saved comparisons.
+pub fn declare_stored_answer_ranges(schema: &mut Schema) {
+    use crate::configuration::{ByteSize, STORED_ANSWERS_MAX, STORED_ANSWERS_MIN, StoredAnswers};
+    annotate_property(
+        schema,
+        property!(StoredAnswers, size),
+        RIFT_RANGE,
+        range(
+            &ByteSize::from_bytes(STORED_ANSWERS_MIN),
+            &ByteSize::from_bytes(STORED_ANSWERS_MAX),
+        ),
+    );
+}
+
 /// Memory bounds for `server.limits.memory`, expressed as byte sizes.
 pub fn declare_limit_ranges(schema: &mut Schema) {
     use crate::configuration::{ByteSize, SERVER_MEMORY_MAX, SERVER_MEMORY_MIN, ServerLimits};

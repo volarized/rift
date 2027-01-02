@@ -6648,3 +6648,128 @@ fn binary_files_of_two_checkouts_are_compared() -> TestResult {
     assert!(is_of_a_file(&answer.changes[0]), "{answer:?}");
     Ok(())
 }
+
+#[test]
+fn stored_answers_capture_the_effective_settings_for_the_whole_comparison() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[
+        ("first", &[("lib.rs", "pub fn lantern() {}\n")]),
+        ("second", &[("lib.rs", "pub fn candle() {}\n")]),
+    ])?;
+    let checkout = captured(checkouts.whole_main()?)?;
+    let linked = checkouts.whole()?;
+    let path = checkout.reads.index().root();
+    let other = linked.index().root();
+    let selection: ChangeSelection = serde_json::from_value(
+        json!({"from":{"revision":"HEAD~1","worktree":other},"to":{"revision":"HEAD","worktree":other}}),
+    )?;
+    let pair = CommitPair::capture(path, selection.clone(), checkout.clone(), SystemTime::now())?;
+    let direct = whole_change(
+        path,
+        &selection,
+        &checkout.reads,
+        checkout.reads.workspace_limits(),
+    )?;
+    assert!(!direct.changes.is_empty());
+    fs::write(other.join("rift.toml"), "[source]\nexclude=['lib.rs']\n")?;
+    assert!(!pair.current());
+    let answer = pair.build(&|| false)?;
+    assert_eq!(answer.changes, direct.changes);
+    let next = CommitPair::capture(path, selection, checkout.clone(), SystemTime::now())?;
+    assert_ne!(pair.key, next.key);
+    assert!(next.build(&|| false)?.changes.is_empty());
+    assert!(pair.build(&|| true).is_err());
+    Ok(())
+}
+
+#[test]
+fn stored_answers_leave_partial_comparisons_out() -> TestResult {
+    let root = contribution_fixture()?;
+    let path = root.path();
+    fs::write(path.join("short.rs"), "pub fn small() {}\n")?;
+    fs::write(
+        path.join("long.rs"),
+        format!("pub fn large() {{ {} }}\n", " ".repeat(8192)),
+    )?;
+    commit_all(path, "two additions");
+    let limits = WorkspaceIndexLimits::new(100, 4096, 65_536, 30)?;
+    let checkout = captured(configured(path, limits)?)?;
+    let selection =
+        serde_json::from_value(json!({"from":{"revision":"HEAD~1"},"to":{"revision":"HEAD"}}))?;
+    let pair = CommitPair::capture(path, selection, checkout, SystemTime::now())?;
+    let answer = pair.build(&|| false)?;
+    assert!(!answer.complete);
+    assert!(!answer.warnings.is_empty());
+    assert!(!answer.changes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn stored_answers_check_submodules_for_each_change_page() -> TestResult {
+    let (outer, child) = child_at("vendor/child")?;
+    let root = outer.directory.path();
+    fs::write(child.join("inner.py"), "def second(): pass\n")?;
+    commit_all(&child, "second");
+    fs::write(root.join("own.py"), "def another(): pass\n")?;
+    commit_all(root, "move child");
+    let selection: ChangeSelection =
+        serde_json::from_value(json!({"from":{"revision":"HEAD~1"},"to":{"revision":"HEAD"}}))?;
+    let pair = CommitPair::capture(
+        root,
+        selection.clone(),
+        captured(published(root)?)?,
+        SystemTime::now(),
+    )?;
+    let answer = pair.build(&|| false)?;
+    // A cached page only needs the captured gitlinks. The containing tree
+    // can disappear without changing what the live child makes visible.
+    let tree = rift_history::fixture::tree_id(root, "HEAD:vendor");
+    fs::remove_file(rift_history::fixture::loose_object(root, &tree))?;
+    let page = || -> Result<_, RiftError> {
+        let mut page = CommitPage::change(&selection)?;
+        page.select(&answer);
+        let links = std::mem::take(&mut page.submodules);
+        Ok(page.finish(pair.submodules(links, &|| false)?))
+    };
+    assert!(
+        page()?
+            .changes
+            .iter()
+            .any(|change| change.submodule.is_some())
+    );
+    git(&child, &["rm", "--cached", "-q", "inner.py", "other.py"]);
+    let after = page()?;
+    assert_eq!(after.changes, answer.changes);
+    Ok(())
+}
+
+#[test]
+fn stored_answers_pin_names_and_preserve_the_change_page() -> TestResult {
+    let directory = contribution_fixture()?;
+    let root = directory.path().canonicalize()?;
+    fs::write(
+        root.join("lib.rs"),
+        "pub fn lantern() {}\npub fn candle() {}\n",
+    )?;
+    commit_all(&root, "two functions");
+    let mut checkout = captured(published(&root)?)?;
+    let limits = checkout.reads.workspace_limits();
+    let selection: ChangeSelection = serde_json::from_value(json!({
+        "from":{"revision":"HEAD~1"}, "to":{"revision":"HEAD"}, "page":2, "max_results":1
+    }))?;
+    let capture =
+        |current| CommitPair::capture(&root, selection.clone(), current, SystemTime::now());
+    let pair = capture(checkout.clone())?;
+    assert_eq!(pair.key, capture(checkout.clone())?.key);
+    let answer = pair.build(&|| false)?;
+    let mut page = CommitPage::change(&selection)?;
+    page.select(&answer);
+    let links = std::mem::take(&mut page.submodules);
+    assert_eq!(
+        page.finish(pair.submodules(links, &|| false)?),
+        whole_change(&root, &selection, &checkout.reads, limits)?
+    );
+    checkout.configuration.source.respect_gitignore =
+        !checkout.configuration.source.respect_gitignore;
+    assert_ne!(pair.key, capture(checkout)?.key);
+    Ok(())
+}

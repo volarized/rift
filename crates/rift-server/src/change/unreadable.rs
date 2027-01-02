@@ -11,6 +11,7 @@ use rift_protocol::change::{ChangeKind, ContributionChange};
 use super::{ComparedRows, Comparison, SelectedSide, Side, Stamp};
 
 /// The live files and folders that a comparison cannot read, in order.
+#[derive(Default)]
 pub(super) struct Unreadable {
     /// The folders that hold a compared file.
     folders: BTreeSet<String>,

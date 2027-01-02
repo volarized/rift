@@ -572,3 +572,268 @@ fn contribution_path(identity: &Value) -> Value {
         _ => Value::Null,
     }
 }
+
+#[tokio::test]
+async fn stored_answers_use_the_index_beside_git_for_a_fresh_comparison() -> TestResult {
+    let (directory, client, task) = served_change_workspace().await?;
+    let root = directory.path();
+    let change = json!({"from":"revision=baseline","to":"revision=HEAD"});
+    let expected = call_retrying_acceptance(&client, tool_request("change", &change)).await?;
+    assert_eq!(expected["total"], 3);
+    client.cancel().await?;
+    task.await?;
+
+    // Keep the exact key for this pair but give the checkout a different answer.
+    let shared = root.join(".git/.rift/cache");
+    let checkout = root.join(".rift/cache");
+    fs::create_dir_all(root.join(".rift"))?;
+    if shared.try_exists()? {
+        fs::rename(&shared, &checkout)?;
+    }
+    let db = rusqlite::Connection::open(&checkout)?;
+    assert_eq!(db.execute("UPDATE answers SET total=0", [])?, 1);
+    drop(db);
+    let (client, task) = served_root(root).await?;
+    let actual = call_retrying_acceptance(&client, tool_request("change", &change)).await?;
+    client.cancel().await?;
+    task.await?;
+    assert_eq!(actual, expected);
+    assert!(shared.is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stored_answers_share_change_pages_across_restarts() -> TestResult {
+    let (directory, client, task) = served_change_workspace().await?;
+    let root = directory.path();
+    let cache = root.join(".git/.rift/cache");
+    let rows = || -> rusqlite::Result<(i64, i64)> {
+        rusqlite::Connection::open_with_flags(&cache, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            .query_row("SELECT count(*), max(id) FROM answers", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+    };
+    let change = json!({"from":"revision=baseline","to":"revision=HEAD","max_results":1});
+    let first = call_retrying_acceptance(&client, tool_request("change", &change)).await?;
+    assert_eq!(
+        first["changes"].as_array().map(Vec::len),
+        Some(1),
+        "{first}"
+    );
+    assert_eq!(rows()?, (1, 1));
+    client.cancel().await?;
+    task.await?;
+
+    let (client, task) = served_root(root).await?;
+    let next = json!({"from":"revision=HEAD~1","to":"revision=HEAD","page":2,"max_results":1});
+    let found = call_retrying_acceptance(&client, tool_request("change", &next)).await?;
+    assert_eq!(found["total"], 3);
+    assert_eq!(found["changes"][0]["kind"], "removed");
+    assert_eq!(rows()?, (1, 1), "the second page reused the comparison");
+    let reverse = json!({"from":"revision=HEAD","to":"revision=baseline"});
+    call_retrying_acceptance(&client, tool_request("change", &reverse)).await?;
+    assert_eq!(rows()?, (2, 2));
+    fs::write(&cache, "damaged")?;
+    call_retrying_acceptance(&client, tool_request("change", &change)).await?;
+    assert_eq!(rows()?, (1, 1));
+    client.cancel().await?;
+    task.await?;
+
+    let configuration = root.join("rift.toml");
+    let mut settings = fs::read_to_string(&configuration)?;
+    settings.push_str("\n[server.stored_answers]\nenabled = false\nsize = '1mb'\n");
+    fs::write(configuration, settings)?;
+    fs::write(&cache, "untouched")?;
+    let (client, task) = served_root(root).await?;
+    call_retrying_acceptance(&client, tool_request("change", &change)).await?;
+    client.cancel().await?;
+    task.await?;
+    assert_eq!(fs::read_to_string(cache)?, "untouched");
+    Ok(())
+}
+
+fn comparison_workspace([before, after]: [&str; 2]) -> TestResult<tempfile::TempDir> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    init(root);
+    let origin = tempfile::tempdir()?;
+    init(origin.path());
+    fs::write(origin.path().join("child.py"), "def first(): pass\n")?;
+    commit_all(origin.path(), "first");
+    git(
+        root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            origin.path().to_str().ok_or("origin")?,
+            "vendor/child",
+        ],
+    );
+    write_all(
+        root,
+        &[
+            ("rift.toml", hermetic_search::HERMETIC_TABLES),
+            (
+                "Cargo.toml",
+                "[package]\nname = 'kit'\nversion = '0.1.0'\n[dependencies]\nserde =\n",
+            ),
+            ("src/lib.rs", "// old\npub fn same() {}\n"),
+            ("image.bin", before),
+            ("old.txt", "moved\n"),
+            ("outside/note.txt", "before\n"),
+            ("ignored.txt", "before\n"),
+            ("closed.txt", "before\n"),
+        ],
+    )?;
+    commit_baseline(root)?;
+    let child = root.join("vendor/child");
+    fs::write(child.join("child.py"), "def second(): pass\n")?;
+    commit_all(&child, "second");
+    fs::rename(root.join("old.txt"), root.join("new.txt"))?;
+    write_all(
+        root,
+        &[
+            ("Cargo.toml", "[package]\nname = 'kit'\nversion = '0.1.0'\n"),
+            ("src/lib.rs", "// new\npub fn same() {}\npub mod added;\n"),
+            ("src/added.rs", "pub fn added() {}\n"),
+            ("image.bin", after),
+            ("outside/note.txt", "after\n"),
+            ("ignored.txt", "after\n"),
+            ("closed.txt", "after\n"),
+        ],
+    )?;
+    commit_all(root, "files and child");
+    // Only the live checkout lacks these files. Both commits still have them.
+    git(root, &["sparse-checkout", "set", "--cone", "src", "vendor"]);
+    assert!(!root.join("outside/note.txt").exists());
+    fs::write(root.join(".gitignore"), "ignored.txt\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(root.join("closed.txt"), fs::Permissions::from_mode(0o000))?;
+    }
+    Ok(directory)
+}
+
+#[tokio::test]
+async fn stored_answers_match_every_fresh_change_page_after_restart() -> TestResult {
+    check_change_pages(["old", "new"], Some(1)).await
+}
+
+#[tokio::test]
+async fn stored_answers_leave_incomplete_binary_comparisons_uncached() -> TestResult {
+    check_change_pages(["\0old", "\0new"], None).await
+}
+
+fn change_page(page: u64) -> rmcp::model::CallToolRequestParams {
+    tool_request(
+        "change",
+        &json!({
+            "from":"revision=baseline", "to":"revision=HEAD", "page":page, "max_results":1
+        }),
+    )
+}
+
+async fn fresh_change_pages(root: &std::path::Path) -> TestResult<Vec<Vec<u8>>> {
+    let config = root.join("rift.toml");
+    let settings = fs::read_to_string(&config)?;
+    fs::write(
+        &config,
+        format!("{settings}\n[server.stored_answers]\nenabled = false\n"),
+    )?;
+    let (client, task) = served_root(root).await?;
+    let mut fresh = Vec::new();
+    let mut files = std::collections::BTreeSet::new();
+    let mut symbol = false;
+    let mut child = false;
+    for page in 1_u64.. {
+        let reply = client.call_tool(change_page(page)).await?;
+        let body = reply
+            .structured_content
+            .as_ref()
+            .ok_or_else(|| format!("{reply:?}"))?;
+        assert_eq!(body["warnings"][0]["code"], "manifest_syntax", "{body}");
+        fresh.push(serde_json::to_vec(&reply)?);
+        if page > body["pages"].as_u64().ok_or("pages")? {
+            assert_eq!(body["changes"], json!([]));
+            break;
+        }
+        let row = &body["changes"][0];
+        child |= row["submodule"]["path"] == "vendor/child";
+        symbol |= row["symbol"].is_string();
+        for side in [&row["before"], &row["after"]] {
+            if let Some(path) = side["path"].as_str()
+                && side["line"].is_null()
+            {
+                files.insert(path.to_owned());
+            }
+        }
+    }
+    assert!(
+        symbol && child,
+        "symbol={symbol}, child={child}, files={files:?}"
+    );
+    for name in [
+        "image.bin",
+        "old.txt",
+        "new.txt",
+        "src/lib.rs",
+        "outside/note.txt",
+        "ignored.txt",
+        "closed.txt",
+    ] {
+        assert!(files.contains(name), "{name} missing from {files:?}");
+    }
+    client.cancel().await?;
+    task.await?;
+    assert!(!root.join(".git/.rift/cache").exists());
+    fs::write(&config, settings)?;
+    Ok(fresh)
+}
+
+async fn check_change_pages(contents: [&str; 2], expected_id: Option<i64>) -> TestResult {
+    let directory = comparison_workspace(contents)?;
+    let root = directory.path();
+    let fresh = fresh_change_pages(root).await?;
+    let cache = root.join(".git/.rift/cache");
+    let (client, task) = served_root(root).await?;
+    let first = client.call_tool(change_page(1)).await?;
+    assert_eq!(serde_json::to_vec(&first)?, fresh[0]);
+    client.cancel().await?;
+    task.await?;
+    let stored_id = || -> rusqlite::Result<Option<i64>> {
+        rusqlite::Connection::open_with_flags(&cache, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            .query_row("SELECT max(id) FROM answers", [], |row| row.get(0))
+    };
+    assert_eq!(stored_id()?, expected_id);
+    let (client, task) = served_root(root).await?;
+    for (page, expected) in (1_u64..).zip(fresh) {
+        let reply = client.call_tool(change_page(page)).await?;
+        assert_eq!(serde_json::to_vec(&reply)?, expected, "page {page}");
+    }
+    assert_eq!(
+        stored_id()?,
+        expected_id,
+        "reading more pages must not add another answer"
+    );
+    git(
+        &root.join("vendor/child"),
+        &["rm", "--cached", "-q", "child.py"],
+    );
+    let after = client.call_tool(change_page(1)).await?;
+    let total = |reply: &rmcp::model::CallToolResult| {
+        reply
+            .structured_content
+            .as_ref()
+            .and_then(|body| body["total"].as_u64())
+            .ok_or("total")
+    };
+    assert_eq!(total(&after)? + 1, total(&first)?);
+    assert_eq!(stored_id()?, expected_id);
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}

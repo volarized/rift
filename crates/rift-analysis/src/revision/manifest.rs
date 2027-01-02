@@ -26,7 +26,7 @@ const GRAMMAR_PREFIX: &str = "tree-sitter";
 ///
 /// Naming single files here was not enough. A grammar rule set in `rift-syntax` changes
 /// what a publication holds while `extract.rs` and `analyzer.rs` stay byte-identical.
-pub(super) const ANALYZED_SOURCES: [&str; 15] = [
+pub(super) const ANALYZED_SOURCES: [&str; 16] = [
     "crates/rift-core/src",
     "crates/rift-analysis/src",
     "crates/rift-dependency/src",
@@ -39,6 +39,7 @@ pub(super) const ANALYZED_SOURCES: [&str; 15] = [
     "crates/rift-protocol/src",
     "crates/rift-ranking/src",
     "crates/rift-server/src/change.rs",
+    "crates/rift-server/src/change",
     "crates/rift-server/src/history_fill.rs",
     "crates/rift-server/src/read.rs",
     "crates/rift-syntax/src",
@@ -368,6 +369,7 @@ mod tests {
             "crates/rift-mcp/src/validation/background.rs",
             "crates/rift-provider/src/normalization.rs",
             "crates/rift-server/src/change.rs",
+            "crates/rift-server/src/change/commits.rs",
             "crates/rift-server/src/history_fill.rs",
             "crates/rift-server/src/read.rs",
             "crates/rift-syntax/src/extract.rs",
@@ -486,6 +488,7 @@ checksum = \"def\"\n";
             "crates/rift-mcp/src/validation.rs",
             "crates/rift-mcp/src/validation/background.rs",
             "crates/rift-server/src/change.rs",
+            "crates/rift-server/src/change/commits.rs",
             "crates/rift-server/src/history_fill.rs",
             "crates/rift-server/src/read.rs",
         ];

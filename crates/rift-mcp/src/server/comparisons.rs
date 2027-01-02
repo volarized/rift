@@ -1,0 +1,314 @@
+//! Two comparisons may continue past their replies. Other callers wait
+//! inside the request, joining a running comparison when the key matches.
+
+use super::RiftMcp;
+use crate::stored_answers::Store;
+use notify::Watcher as _;
+use rift_error::{RiftError, errors};
+use rift_protocol::change::{ChangeResult, ChangeSelection};
+use rift_server::{CommitComparison, CommitPage, CommitPair, ComparedCheckout};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+const IDLE: Duration = Duration::from_secs(300);
+type Answer = Result<Arc<(CommitComparison, crate::memory::Reservation)>, RiftError>;
+type Key = Arc<[u8]>;
+
+struct Job {
+    key: Key,
+    last: watch::Sender<Instant>,
+    answer: watch::Sender<Option<Answer>>,
+    stop: CancellationToken,
+}
+
+#[derive(Default)]
+pub(crate) struct Comparisons {
+    // A cancelled job keeps its place until its worker exits. A retry of
+    // the same pair can take the other place.
+    jobs: Mutex<Vec<Job>>,
+    available: Notify,
+}
+
+impl Comparisons {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Job>> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn watch_other_settings(
+    pair: &Arc<CommitPair>,
+    root: &std::path::Path,
+    stop: &CancellationToken,
+) -> Option<notify::RecommendedWatcher> {
+    let mut folders = pair
+        .configurations
+        .iter()
+        .filter_map(|(file, _)| file.parent())
+        .filter(|folder| *folder != root)
+        .peekable();
+    folders.peek()?;
+    let selected = Arc::clone(pair);
+    let cancel = stop.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if event.as_ref().ok().is_none_or(|event| {
+            selected
+                .configurations
+                .iter()
+                .any(|(path, _)| event.paths.contains(path))
+        }) && !selected.current()
+        {
+            cancel.cancel();
+        }
+    })
+    .ok()?;
+    for folder in folders {
+        watcher
+            .watch(folder, notify::RecursiveMode::NonRecursive)
+            .ok()?;
+    }
+    Some(watcher)
+}
+
+impl RiftMcp {
+    pub(super) async fn commit_answer(
+        &self,
+        root: std::path::PathBuf,
+        selection: ChangeSelection,
+        current: ComparedCheckout,
+        awaited: &mut Option<rift_server::AwaitedCommit>,
+        asked: SystemTime,
+    ) -> Result<Option<ChangeResult>, RiftError> {
+        let mut page = CommitPage::change(&selection)?;
+        let settings = self
+            .validation
+            .server_settings()
+            .map_or(current.configuration.server.stored_answers, |server| {
+                server.current().stored_answers
+            });
+        if !settings.enabled {
+            return Ok(None);
+        }
+        let reads = Arc::clone(&current.reads);
+        let store_root = self.root.clone();
+        let Some((pair, mut page, hit, ticket)) = self
+            .lanes
+            .read
+            .run_while_awaited("comparison lookup", move |token| {
+                let pair = Arc::new(CommitPair::capture(&root, selection, current, asked)?);
+                if !pair.reusable {
+                    return Ok(None);
+                }
+                let ended = || token.is_cancelled();
+                let store = Store::open(&store_root, settings);
+                let hit = store
+                    .as_ref()
+                    .is_some_and(|store| store.read(&pair.key, &mut page, &ended));
+                if ended() || !pair.current() {
+                    return errors::server::read_cancelled().fail();
+                }
+                Ok(Some((pair, page, hit, store.map(|store| store.generation))))
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !hit {
+            let answer = Box::pin(self.build_comparison(
+                Arc::clone(&pair),
+                reads,
+                awaited.take(),
+                settings,
+                ticket,
+            ))
+            .await?;
+            page.select(&answer.0);
+        }
+        let children = if page.submodules.iter().any(|links| !links.is_empty()) {
+            let recorded = std::mem::take(&mut page.submodules);
+            let selected = Arc::clone(&pair);
+            self.lanes
+                .read
+                .run_while_awaited("comparison submodules", move |token| {
+                    selected.submodules(recorded, &|| token.is_cancelled())
+                })
+                .await?
+        } else {
+            Vec::new()
+        };
+        if !pair.current() || crate::blocking::request_cancelled() {
+            return errors::server::read_cancelled().fail();
+        }
+        Ok(Some(page.finish(children)))
+    }
+
+    async fn build_comparison(
+        &self,
+        selected: Arc<CommitPair>,
+        reads: Arc<rift_server::ReadService>,
+        awaited: Option<rift_server::AwaitedCommit>,
+        settings: rift_protocol::configuration::StoredAnswers,
+        ticket: Option<u64>,
+    ) -> Answer {
+        let lanes = self.lanes.clone();
+        let store_root = self.root.clone();
+        let changed = Arc::clone(&self.validation.changed);
+        self.comparison(Arc::clone(&selected.key), move |token| async move {
+            // The server already watches its own checkout. Other selected
+            // worktrees may have no server, so listen at their roots only.
+            let _watch = watch_other_settings(&selected, &store_root, &token);
+            let work = async {
+                let guard = if awaited.is_some() {
+                    tokio::select! {
+                        () = token.cancelled() => return errors::server::read_cancelled().fail(),
+                        guard = reads.comparing() => Some(guard),
+                    }
+                } else {
+                    None
+                };
+                let inputs = Arc::clone(&selected);
+                lanes
+                    .comparison_step(token.clone(), move |stop| {
+                        let _held = (guard, awaited);
+                        let ended = || stop.is_cancelled();
+                        let answer = inputs.build(&ended)?;
+                        if ended() || !inputs.current() {
+                            return errors::server::read_cancelled().fail();
+                        }
+                        if let Some(ticket) = ticket
+                            && answer.complete
+                            && let Some(store) = Store::open(&store_root, settings)
+                            && !ended()
+                        {
+                            store.write(ticket, &inputs.key, &answer, &ended);
+                        }
+                        Ok(answer)
+                    })
+                    .await
+            };
+            tokio::pin!(work);
+            loop {
+                let notified = changed.notified();
+                if !selected.current() {
+                    token.cancel();
+                }
+                tokio::select! {
+                    result = &mut work => return result,
+                    () = notified => {}
+                }
+            }
+        })
+        .await
+    }
+
+    pub(super) async fn comparison<F>(
+        &self,
+        key: Key,
+        start: impl FnOnce(CancellationToken) -> F + Send + 'static,
+    ) -> Answer
+    where
+        F: Future<Output = Result<CommitComparison, RiftError>> + Send + 'static,
+    {
+        let registry = &self.lanes.comparisons;
+        let mut answer = loop {
+            let available = registry.available.notified();
+            {
+                let mut jobs = registry.lock();
+                if self.validation.cancellation.is_cancelled()
+                    || crate::blocking::request_cancelled()
+                {
+                    return errors::server::read_cancelled().fail();
+                }
+                if let Some(job) = jobs
+                    .iter()
+                    .find(|job| job.key == key && !job.stop.is_cancelled())
+                {
+                    job.last.send_replace(Instant::now());
+                    break job.answer.subscribe();
+                }
+                if jobs.len() < 2 {
+                    let (send, answer) = watch::channel(None);
+                    let (last, mut asked) = watch::channel(Instant::now());
+                    let token = self.validation.cancellation.child_token();
+                    let registry = Arc::clone(registry);
+                    let lanes = self.lanes.clone();
+                    let mut settings = self
+                        .validation
+                        .server_settings()
+                        .map(crate::server_settings::ServerSettings::subscribe);
+                    let tracked = self.validation.comparisons.token();
+                    if token.is_cancelled() {
+                        return errors::server::read_cancelled().fail();
+                    }
+                    jobs.push(Job {
+                        key: Arc::clone(&key),
+                        last,
+                        answer: send.clone(),
+                        stop: token.clone(),
+                    });
+                    tokio::spawn(async move {
+                        let _tracked = tracked;
+                        let work = async {
+                            let memory = lanes.comparison_memory(&token).await?;
+                            let answer = start(token.clone()).await?;
+                            Ok((answer, memory))
+                        };
+                        tokio::pin!(work);
+                        let result = loop {
+                            let deadline = *asked.borrow_and_update() + IDLE;
+                            tokio::select! {
+                                biased;
+                                () = token.cancelled() => {},
+                                _ = asked.changed() => continue,
+                                () = tokio::time::sleep_until(deadline) => {},
+                                () = async {
+                                    if let Some(settings) = &mut settings {
+                                        let _ = settings.changed().await;
+                                    } else {
+                                        std::future::pending::<()>().await;
+                                    }
+                                } => {},
+                                result = &mut work => break result.map(Arc::new),
+                            }
+                            token.cancel();
+                            // A dispatched blocking step holds its permit until it exits.
+                            let _ = work.await;
+                            break errors::server::read_cancelled().fail();
+                        };
+                        let mut jobs = registry.lock();
+                        jobs.retain(|job| !job.answer.same_channel(&send));
+                        let _ = send.send(Some(result));
+                        registry.available.notify_waiters();
+                    });
+                    break answer;
+                }
+            }
+            tokio::select! {
+                () = available => {},
+                () = self.validation.cancellation.cancelled() => return errors::server::read_cancelled().fail(),
+                () = crate::blocking::request_ended() => return errors::server::read_cancelled().fail(),
+            }
+        };
+        tokio::select! {
+            biased;
+            () = crate::blocking::request_ended() => {},
+            result = answer.wait_for(Option::is_some) => return result.ok()
+                .and_then(|value| value.clone())
+                .unwrap_or_else(|| errors::server::read_cancelled().fail()),
+        }
+        // An explicit cancellation stops the last waiter's work. A reply
+        // deadline drops this future without cancelling the comparison.
+        let jobs = registry.lock();
+        if let Some(job) = jobs.iter().find(|job| {
+            job.answer.receiver_count() == 1 && answer.same_channel(&job.answer.subscribe())
+        }) {
+            job.stop.cancel();
+        }
+        drop(answer);
+        errors::server::read_cancelled().fail()
+    }
+}

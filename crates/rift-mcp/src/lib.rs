@@ -46,6 +46,7 @@ pub mod skill;
 mod skills;
 mod spawn;
 mod storage;
+mod stored_answers;
 pub mod telemetry;
 mod transport;
 mod validation;

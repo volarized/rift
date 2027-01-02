@@ -1153,7 +1153,7 @@ fn open_lock_held(busy_timeout_ms: u32) -> std::io::Error {
 /// The objects of a file, as `(type, name, tbl_name, sql)` in name order: every table,
 /// index, view, and trigger except `SQLite`'s own. The caller keeps its layout's objects
 /// and their attached indexes and triggers: other stores keep tables of their own.
-pub(crate) const LAYOUT_OBJECTS: &str = "SELECT type, name, tbl_name, sql FROM sqlite_schema \
+pub const LAYOUT_OBJECTS: &str = "SELECT type, name, tbl_name, sql FROM sqlite_schema \
     WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND sql IS NOT NULL ORDER BY name";
 
 /// Creates the layout of `name` in the file at `path`.
@@ -1213,7 +1213,7 @@ async fn prepare_layout(
 ///
 /// Virtual tables go first: dropping one drops its shadow tables, and a vocabulary table
 /// may name another. `IF EXISTS` skips indexes their table already took along.
-pub(crate) fn stale_layout_drops<S: AsRef<str>>(
+pub fn stale_layout_drops<S: AsRef<str>>(
     stored: &[(String, String, String, String)],
     layout: &[S],
 ) -> Option<Vec<String>> {
