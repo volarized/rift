@@ -31,7 +31,7 @@ enum Right<'source> {
     Literal(&'source str),
     Primitive(RustPrimitive),
     Unread,
-    Value(Operand<'source>),
+    Value(Operand<'source>, ByteRange),
 }
 
 impl Right<'_> {
@@ -42,7 +42,7 @@ impl Right<'_> {
             Self::Absent => Some(true),
             Self::Literal(_) | Self::Primitive(_) => Some(false),
             Self::Unread => None,
-            Self::Value(value) => {
+            Self::Value(value, _) => {
                 Some(same_declaration(value.owner, owner) && value.references == references)
             }
         }
@@ -110,6 +110,9 @@ impl<'source> Namespaces<'source> {
             (RustOperator::Deref, true) => RustOperator::DerefMut,
             _ => operator,
         };
+        if let Some(types) = literal_text(file, site.left).and_then(RustPrimitive::unsuffixed) {
+            return self.numeric_operator(file, site, operator, types, work);
+        }
         let mut left = self.operand(file, site.left, work)?;
         if matches!(operator, RustOperator::Deref | RustOperator::DerefMut)
             && !left.references.is_empty()
@@ -140,7 +143,7 @@ impl<'source> Namespaces<'source> {
             if fit.is_some_and(Fit::is_none) {
                 continue;
             }
-            match self.takes_right(implementation, &left, &right, work) {
+            match self.takes_right(file, implementation, &left, &right, work) {
                 Some(true) if fit.is_some() => fitting.push(method),
                 Some(true) => unread.push(method),
                 Some(false) => {}
@@ -163,7 +166,7 @@ impl<'source> Namespaces<'source> {
         {
             return None;
         }
-        if !open.is_empty() && (!fitting.is_empty() || matches!(right, Right::Value(_))) {
+        if !open.is_empty() && (!fitting.is_empty() || matches!(right, Right::Value(..))) {
             return None;
         }
         let chosen = if fitting.is_empty() { open } else { fitting };
@@ -173,6 +176,51 @@ impl<'source> Namespaces<'source> {
                 let receiver = ArgumentSite::Receiver(site.left);
                 self.method_for_arguments((file, site.left.start, receiver), methods, work)?
             }
+        };
+        self.operator_method(&left, operator, method, work)
+    }
+
+    /// Infer the left literal from the implementations that take this right operand.
+    /// Asking about absent types also reopens the call when a new implementation appears.
+    fn numeric_operator(
+        &self,
+        file: &File<'source>,
+        site: &StaticRustOperator,
+        operator: RustOperator,
+        types: &[RustPrimitive],
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let right = self.right_operand(file, site.right, site.argument, work);
+        let Right::Value(value, _) = &right else {
+            return None;
+        };
+        if !is_nominal(value.owner) {
+            return None;
+        }
+        let module = self.module(file, site.left.start, work)?;
+        let mut selected = None;
+        for ty in types {
+            work.charge();
+            let Some(owner) = self.structural_type(module.first()?, ty.as_str()) else {
+                continue;
+            };
+            let left = Operand {
+                owner,
+                references: Vec::new(),
+            };
+            for implementation in self.operator_implementations(&left, operator, work)? {
+                if self.takes_right(file, &implementation, &left, &right, work)? {
+                    if selected.is_some() {
+                        return None;
+                    }
+                    selected = Some((left.owner, implementation.method));
+                }
+            }
+        }
+        let (owner, method) = selected?;
+        let left = Operand {
+            owner,
+            references: Vec::new(),
         };
         self.operator_method(&left, operator, method, work)
     }
@@ -207,10 +255,7 @@ impl<'source> Namespaces<'source> {
         written: ByteRange,
         work: &mut Work,
     ) -> Option<Operand<'source>> {
-        let text = file.text(written)?;
-        if let Some(primitive) = RustPrimitive::literal(text)
-            && operation_at(file, written).is_none()
-        {
+        if let Some(primitive) = literal_text(file, written).and_then(RustPrimitive::literal) {
             let module = self.module(file, written.start, work)?;
             let owner = self.structural_type(module.first()?, primitive.as_str())?;
             return Some(Operand {
@@ -316,7 +361,10 @@ impl<'source> Namespaces<'source> {
             StaticRustOperand::Value { value } => self
                 .primitive_value(file, value, work, 0)
                 .map(Right::Primitive)
-                .or_else(|| self.operand(file, value, work).map(Right::Value))
+                .or_else(|| {
+                    self.operand(file, value, work)
+                        .map(|operand| Right::Value(operand, value))
+                })
                 .unwrap_or(Right::Unread),
         }
     }
@@ -373,6 +421,7 @@ impl<'source> Namespaces<'source> {
     /// known.
     fn takes_right(
         &self,
+        file: &File<'source>,
         implementation: &Implementation<'_, 'source>,
         left: &Operand<'source>,
         right: &Right<'source>,
@@ -412,9 +461,23 @@ impl<'source> Namespaces<'source> {
                 _ => Some(true),
             };
         }
-        let taken = self.type_behind((declaring, taken), work)?;
+        let expected = (declaring, taken);
+        let taken = self.type_behind(expected, work)?;
         match taken.named {
-            Some(named) if is_nominal(named) => right.has_type(named, &taken.references),
+            Some(named) if is_nominal(named) => {
+                let matches = right.has_type(named, &taken.references)?;
+                let Right::Value(_, value) = right else {
+                    return Some(matches);
+                };
+                if !matches
+                    || super::receivers::arguments_after(taken.written.0, taken.written.1, work)
+                        .is_none()
+                {
+                    return Some(matches);
+                }
+                let actual = self.operand_type(file, *value, work)?;
+                self.operand_arguments_fit(actual, expected, work)
+            }
             Some(_) => None,
             None => {
                 let (file, range) = taken.written;
@@ -429,7 +492,7 @@ impl<'source> Namespaces<'source> {
                 {
                     return literal_fits(text, expected);
                 }
-                let differs = matches!(right, Right::Value(_)) && undeclared.is_standard();
+                let differs = matches!(right, Right::Value(..)) && undeclared.is_standard();
                 differs.then_some(false)
             }
         }
@@ -462,18 +525,23 @@ fn is_derived(owner: Target<'_>, operator: RustOperator) -> bool {
         .any(|(names, _)| names.split(',').any(|name| trait_name(name) == derived))
 }
 
+/// Check the syntax before scanning for a suffix. In a long sum each
+/// successive left operand otherwise scans the entire preceding sum.
+fn literal_text<'source>(file: &File<'source>, range: ByteRange) -> Option<&'source str> {
+    if operation_at(file, range).is_some() {
+        return None;
+    }
+    let text = file.text(range)?;
+    #[cfg(test)]
+    LITERAL_BYTES.set(LITERAL_BYTES.get() + text.len());
+    Some(text)
+}
+
 pub(super) fn literal_fits(text: &str, expected: RustPrimitive) -> Option<bool> {
     if let Some(known) = RustPrimitive::literal(text) {
         return Some(known == expected);
     }
-    text.as_bytes().first()?.is_ascii_digit().then_some(())?;
-    let float = !text.starts_with("0x") && text.contains(['.', 'e', 'E']);
-    Some(
-        !matches!(
-            expected,
-            RustPrimitive::Bool | RustPrimitive::Str | RustPrimitive::Char
-        ) && float == matches!(expected, RustPrimitive::F32 | RustPrimitive::F64),
-    )
+    Some(RustPrimitive::unsuffixed(text)?.contains(&expected))
 }
 
 pub(super) fn operation_at<'source>(
@@ -547,5 +615,33 @@ impl<'source> Namespaces<'source> {
                     && ty.references.is_empty()
                     && ty.written.0.text(ty.written.1) == Some(RustPrimitive::Usize.as_str())
             })
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static LITERAL_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn a_sum_checks_only_its_leaves_for_literal_suffixes() {
+    for number in ["1", "1u32"] {
+        let sum = format!("{number} + ").repeat(64) + number;
+        super::call_admission_tests::with_crate(
+            &format!("const SUM: u32 = {sum};"),
+            |names, file| {
+                assert_eq!(file.facts.rust_operators().len(), 64);
+                let mut work = Work::new();
+                LITERAL_BYTES.set(0);
+                for site in file.facts.rust_operators() {
+                    let _ = names.operator_target(file, site, &mut work);
+                }
+                let bytes = LITERAL_BYTES.get();
+                assert!(
+                    bytes > 0 && bytes <= sum.len(),
+                    "checked {bytes} bytes in {sum}"
+                );
+            },
+        );
     }
 }

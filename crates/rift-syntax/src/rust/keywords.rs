@@ -573,6 +573,45 @@ terms! {
 }
 
 impl RustPrimitive {
+    /// The possible types of a numeric literal without a suffix.
+    #[must_use]
+    pub fn unsuffixed(text: &str) -> Option<&'static [Self]> {
+        if !text.as_bytes().first()?.is_ascii_digit() || Self::literal(text).is_some() {
+            return None;
+        }
+        let digits = |part: &str, radix| {
+            part.bytes().any(|byte| byte != b'_')
+                && part.chars().all(|c| c == '_' || c.is_digit(radix))
+        };
+        if let Some(hex) = text.strip_prefix("0x") {
+            digits(hex, 16).then_some(())?;
+        } else if let Some(binary) = text.strip_prefix("0b") {
+            digits(binary, 2).then_some(())?;
+        } else if let Some(octal) = text.strip_prefix("0o") {
+            digits(octal, 8).then_some(())?;
+        } else if text.contains(['.', 'e', 'E']) {
+            // A cast or a method call can also start with a digit.
+            text.replace('_', "").parse::<f64>().ok()?;
+            return Some(&[Self::F32, Self::F64]);
+        } else {
+            digits(text, 10).then_some(())?;
+        }
+        Some(&[
+            Self::U8,
+            Self::U16,
+            Self::U32,
+            Self::U64,
+            Self::U128,
+            Self::Usize,
+            Self::I8,
+            Self::I16,
+            Self::I32,
+            Self::I64,
+            Self::I128,
+            Self::Isize,
+        ])
+    }
+
     /// An explicitly typed literal. Unsuffixed numbers still need type inference.
     #[must_use]
     pub fn literal(text: &str) -> Option<Self> {
@@ -590,15 +629,16 @@ impl RustPrimitive {
         }
         text.as_bytes().first()?.is_ascii_digit().then_some(())?;
         let start = text.rfind(['u', 'i', 'f'])?;
-        if !text
-            .get(..start)?
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
-        {
-            return None;
-        }
         let primitive = Self::parse(text.get(start..)?)?;
-        if text.starts_with("0x") && matches!(primitive, Self::F32 | Self::F64) {
+        let digits = text.get(..start)?;
+        if matches!(primitive, Self::F32 | Self::F64) {
+            // A sign can occur inside the exponent. Hex digits such as 0xff32
+            // belong to an integer, even when they end in a float suffix.
+            digits.replace('_', "").parse::<f64>().ok()?;
+        } else if !digits
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
             return None;
         }
         Some(primitive)

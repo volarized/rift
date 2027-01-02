@@ -3718,7 +3718,10 @@ mod call_admission_tests {
         pub(super) static TYPE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    fn with_crate(source: &str, check: impl for<'a> Fn(&Namespaces<'a>, &super::File<'a>)) {
+    pub(super) fn with_crate(
+        source: &str,
+        check: impl for<'a> Fn(&Namespaces<'a>, &super::File<'a>),
+    ) {
         use crate::static_resolution::{resolve_by, tests::resolution_by};
 
         let manifest = ("Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\n");

@@ -211,3 +211,64 @@ fn an_operator_in_generic_code_takes_the_one_implementation_of_the_type() {
         Some("        impl<T> std::ops::Add for P<T>")
     );
 }
+
+#[test]
+fn an_unsuffixed_left_operand_uses_the_right_type_to_select_the_impl() {
+    let source = "pub struct V; pub struct W;
+impl core::ops::Mul<V> for u16 { type Output = V; fn mul(self, v: V) -> V { v } }
+impl core::ops::Mul<W> for i32 { type Output = W; fn mul(self, v: W) -> W { v } }
+impl core::ops::Mul<V> for f32 { type Output = V; fn mul(self, v: V) -> V { v } }";
+    for (lhs, rhs, header) in [
+        ("2", "v", "impl core::ops::Mul<V> for u16"),
+        ("0x2e", "v", "impl core::ops::Mul<V> for u16"),
+        ("2", "w", "impl core::ops::Mul<W> for i32"),
+        ("2.0", "v", "impl core::ops::Mul<V> for f32"),
+        ("2u16", "v", "impl core::ops::Mul<V> for u16"),
+    ] {
+        let run = format!("{source}\npub fn run(v: V, w: W) {{ let _ = {lhs} * {rhs}; }}");
+        assert_eq!(
+            header_taken(&run, "*").as_deref(),
+            Some(header),
+            "{lhs} * {rhs}"
+        );
+    }
+    let second =
+        "impl core::ops::Mul<V> for u64 { type Output = V; fn mul(self, v: V) -> V { v } }";
+    let ambiguous = format!("{source}\n{second}\npub fn run(v: V) {{ let _ = 2 * v; }}");
+    assert_eq!(header_taken(&ambiguous, "*"), None);
+}
+
+#[test]
+fn signed_exponents_keep_the_float_suffix_for_operator_lookup() {
+    let source = "pub struct K;
+impl core::ops::Add<f32> for K { type Output = K; fn add(self, _: f32) -> K { self } }
+impl core::ops::Add<u8> for K { type Output = K; fn add(self, _: u8) -> K { self } }";
+    for literal in ["1e-3f32", "1.5E+2_f32"] {
+        let body = format!("{source}\npub fn run(k: K) {{ let _ = k + {literal}; }}");
+        assert_eq!(
+            header_taken(&body, "+").as_deref(),
+            Some("impl core::ops::Add<f32> for K")
+        );
+    }
+}
+
+#[test]
+fn right_operand_arguments_select_the_numeric_implementation() {
+    let small = "pub struct V<T>(T);
+impl core::ops::Mul<V<u8>> for u16 { type Output = (); fn mul(self, _: V<u8>) {} }";
+    let both = format!(
+        "{small}\nimpl core::ops::Mul<V<u16>> for i32 {{ type Output = (); fn mul(self, _: V<u16>) {{}} }}"
+    );
+    for (types, lhs, expected) in [
+        (
+            both.as_str(),
+            "2",
+            Some("impl core::ops::Mul<V<u16>> for i32"),
+        ),
+        (small, "2", None),
+        (both.as_str(), "2u16", None),
+    ] {
+        let source = format!("{types}\npub fn run(v: V<u16>) {{ {lhs} * v; }}");
+        assert_eq!(header_taken(&source, "*").as_deref(), expected, "{source}");
+    }
+}

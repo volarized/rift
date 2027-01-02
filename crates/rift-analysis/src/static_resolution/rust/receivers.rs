@@ -245,6 +245,32 @@ impl<'source> Namespaces<'source> {
         .is_some_and(|fit| fit.by_path && !fit.is_unread)
     }
 
+    /// The operator has already matched the declaration and references. All
+    /// its type arguments must agree under one set of parameter bindings.
+    pub(super) fn operand_arguments_fit(
+        &self,
+        actual: Place<'_, 'source>,
+        expected: Place<'_, 'source>,
+        work: &mut Work,
+    ) -> Option<bool> {
+        let arguments = self.arguments_behind(actual, work)?;
+        let parameters = self.arguments_behind(expected, work)?;
+        if arguments.len() != parameters.len() {
+            return None;
+        }
+        let mut comparison = Comparison::default();
+        for (argument, parameter) in arguments.into_iter().zip(parameters) {
+            let fit = self.same_argument(argument, parameter, &mut comparison, work)?;
+            if fit.is_unread {
+                return None;
+            }
+            if !fit.by_path {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     fn pattern_argument_site<'index>(
         &'index self,
         (file, position, site): CallPlace<'index, 'source>,

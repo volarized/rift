@@ -624,6 +624,21 @@ impl<'source> Namespaces<'source> {
         Some((written, alias))
     }
 
+    /// The type of a value used as an operator argument, after each `?`.
+    pub(super) fn operand_type<'index>(
+        &'index self,
+        file: &'index File<'source>,
+        value: ByteRange,
+        work: &mut Work,
+    ) -> Option<Written<'index, 'source>> {
+        let (written, tries) = self.written_type(file, value, WrittenUse::Method, work)?;
+        let mut behind = BehindAliases::new(written);
+        for _ in 1..tries {
+            self.take_tried(&mut behind, work)?;
+        }
+        Some(behind.written)
+    }
+
     /// The type written for the value behind every `?` of `tried?`, and their number.
     fn written_type<'index>(
         &'index self,
