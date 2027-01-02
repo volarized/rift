@@ -7961,14 +7961,14 @@ mod tests {
         let holder = Arc::clone(&registry.lanes.read.operations)
             .acquire_many_owned(u32::try_from(permits)?)
             .await?;
-        tokio::time::pause();
+        // A paused clock can jump to the admission deadline while Rayon checks the root.
+        assert_eq!(registry.lanes.read.operations.available_permits(), 0);
         let ((), activity) = registry
             .workspace_for(&root, |_| ())
             .await
             .map_err(|error| format!("an open workspace needs no read place: {error:?}"))?;
         drop(activity);
         drop(holder);
-        tokio::time::resume();
         registry
             .shutdown(tokio::time::Instant::now() + STEP_MAX)
             .await?;
