@@ -57,6 +57,60 @@ impl GitSourceFile {
 }
 
 impl Repository {
+    fn staged_files(&self) -> Result<StagedFiles, RiftError> {
+        self.inner
+            .index_or_empty()
+            .map(StagedFiles::new)
+            .map_err(|error| storage("read source index", error))
+    }
+
+    /// Read just the components below the matching sparse directory. The stored
+    /// path includes the prefix so stopped gitlinks use the same depth as commits.
+    fn sparse_entry(
+        &self,
+        staged: &StagedFiles,
+        path: &str,
+        respell: bool,
+    ) -> Result<Option<StoredEntry>, RiftError> {
+        let full = self.workspace.path_of(path);
+        let Some((entry, start)) = crate::git_index::sparse_parent(&staged.index, &full) else {
+            return Ok(None);
+        };
+        let suffix = &full[start..];
+        let mut found = if suffix.is_ascii() || !respell {
+            let tree = self
+                .inner
+                .find_tree(entry.id)
+                .map_err(|e| storage("read sparse tree", e))?;
+            crate::repository::entry_named(&tree, suffix)
+                .map_err(|e| storage("read sparse entry", e))?
+        } else {
+            let entries = FolderNames::default()
+                .walk(
+                    &self.inner,
+                    entry.id,
+                    suffix.split('/').map(|name| (name, true)),
+                )
+                .map_err(|e| storage("read sparse entry", e))?;
+            let deepest = entries
+                .iter()
+                .map(|e| e.path.split('/').count())
+                .max()
+                .unwrap_or_default();
+            crate::spelling::served_one(
+                entries
+                    .into_iter()
+                    .filter(|e| e.path.split('/').count() == deepest)
+                    .collect(),
+                suffix,
+            )
+        };
+        if let Some(found) = &mut found {
+            found.path.insert_str(0, &full[..start]);
+        }
+        Ok(found)
+    }
+
     /// Selects one Git state through the parent's recorded submodule commits.
     ///
     /// Selection captures the index once. Each submodule uses its parent's gitlink;
@@ -64,23 +118,14 @@ impl Repository {
     /// bounded by the validated submodule path's component count.
     ///
     /// # Errors
-    /// Refuses invalid paths, sparse indexes, unmerged gitlinks and unavailable child repositories.
+    /// Refuses invalid paths, unreadable sparse trees, unmerged gitlinks and unavailable children.
     pub fn select_source(
         self,
         state: GitSourceState,
         submodule: Option<&str>,
     ) -> Result<GitSourceSelection, RiftError> {
         let state = match state {
-            GitSourceState::Index => {
-                let index = self
-                    .inner
-                    .index_or_empty()
-                    .map_err(|error| storage("read source index", error))?;
-                if index.is_sparse() {
-                    return Err(unavailable(&self.root().display().to_string()));
-                }
-                SelectedState::Index(StagedFiles::new(index))
-            }
+            GitSourceState::Index => SelectedState::Index(self.staged_files()?),
             GitSourceState::Commit(revision) => SelectedState::commit(revision),
         };
         let (repository, state) = self.source_repository(state, submodule)?;
@@ -104,11 +149,7 @@ impl Repository {
             return Ok((self, state));
         }
         let state = match state {
-            GitSourceState::Index => SelectedState::Index(StagedFiles::new(
-                self.inner
-                    .index_or_empty()
-                    .map_err(|error| storage("read source index", error))?,
-            )),
+            GitSourceState::Index => SelectedState::Index(self.staged_files()?),
             GitSourceState::Commit(revision) => SelectedState::commit(revision),
         };
         let (repository, state) = self.source_repository(state, submodule)?;
@@ -193,7 +234,16 @@ impl Repository {
         state: &SelectedState,
         path: &str,
     ) -> Result<(SourceEntry, Option<Box<str>>), RiftError> {
-        let (revision, names) = match state {
+        let entry = match state {
+            SelectedState::Index(staged)
+                if crate::git_index::sparse_parent(
+                    &staged.index,
+                    &self.workspace.path_of(path),
+                )
+                .is_some() =>
+            {
+                self.sparse_entry(staged, path, true)?
+            }
             SelectedState::Index(staged) => {
                 for (end, _) in path.match_indices('/') {
                     let found = staged_entry(staged, &self.workspace, &path[..end])?;
@@ -213,12 +263,12 @@ impl Repository {
                 }
                 return staged_entry(staged, &self.workspace, path);
             }
-            SelectedState::Commit(revision, names) => (revision, names),
+            SelectedState::Commit(revision, names) => {
+                let tree = self.commit_tree(revision)?;
+                self.walk_entry((&tree, names), path)
+                    .map_err(|error| storage("read source tree entry", error))?
+            }
         };
-        let tree = self.commit_tree(revision)?;
-        let entry = self
-            .walk_entry((&tree, names), path)
-            .map_err(|error| storage("read source tree entry", error))?;
         let Some(StoredEntry {
             path: stored,
             mode,
@@ -435,6 +485,11 @@ impl GitSourceSelection {
         let repository = &self.repository;
         match &self.state {
             SelectedState::Index(staged) => {
+                if let Some(entry) = repository.sparse_entry(staged, stored, false)? {
+                    return Ok(
+                        entry.mode.is_blob() && entry.path == repository.workspace.path_of(stored)
+                    );
+                }
                 let entry = index_entry(&staged.index, &repository.workspace.path_of(stored));
                 Ok(matches!(entry, Ok(SourceEntry::File { .. })))
             }
@@ -485,7 +540,23 @@ impl GitSourceSelection {
         }
         let repository = &self.repository;
         let names = match &self.state {
-            SelectedState::Index(staged) => staged_names(staged, &repository.workspace, folder),
+            SelectedState::Index(staged) => {
+                let prefix = format!("{}/", repository.workspace.path_of(folder));
+                let tree = match crate::git_index::sparse_parent(&staged.index, &prefix) {
+                    Some((entry, start)) if start == prefix.len() => Some(entry.id),
+                    Some(_) => repository.sparse_entry(staged, folder, true)?.map(|e| e.id),
+                    None => None,
+                };
+                if let Some(tree) = tree {
+                    FolderNames::default()
+                        .served(&repository.inner, tree)
+                        .map_err(|e| storage("list sparse folder", e))?
+                        .into_iter()
+                        .collect()
+                } else {
+                    staged_names(staged, &repository.workspace, folder)
+                }
+            }
             SelectedState::Commit(revision, names) => repository
                 .tree_names((&repository.commit_tree(revision)?, names), folder)
                 .map_err(|error| storage("list source tree folder", error))?,
@@ -505,7 +576,9 @@ impl GitSourceSelection {
     pub fn files(&self, includes: &dyn Fn(&str) -> bool) -> Result<Vec<TreeFile>, RiftError> {
         match &self.state {
             SelectedState::Commit(revision, _) => self.repository.tree_files(revision, includes),
-            SelectedState::Index(staged) => Ok(self.index_files(&staged.index, includes, false)),
+            SelectedState::Index(staged) => self
+                .index_files(&staged.index, includes, false, &|_| Ok(()))
+                .map(|(files, _)| files),
         }
     }
 
@@ -517,14 +590,26 @@ impl GitSourceSelection {
         &self,
         includes: &dyn Fn(&str) -> bool,
     ) -> Result<(Vec<TreeFile>, RecordedSubmodules), RiftError> {
+        self.inventory_with(includes, &|_| Ok(()))
+    }
+
+    /// Lists selected files, checking the comparison and reserving space for
+    /// sparse index entries as the walk reaches them. Zero bytes checks cancellation.
+    ///
+    /// # Errors
+    /// Returns tree read failures and refusals from the caller.
+    pub fn inventory_with(
+        &self,
+        includes: &dyn Fn(&str) -> bool,
+        charge: &dyn Fn(usize) -> Result<(), RiftError>,
+    ) -> Result<(Vec<TreeFile>, RecordedSubmodules), RiftError> {
         match &self.state {
             SelectedState::Commit(revision, _) => {
                 self.repository.tree_inventory(revision, includes)
             }
-            SelectedState::Index(staged) => Ok((
-                self.index_files(&staged.index, includes, false),
-                self.repository.index_submodules(&staged.index),
-            )),
+            SelectedState::Index(staged) => {
+                self.index_files(&staged.index, includes, false, charge)
+            }
         }
     }
 
@@ -537,7 +622,10 @@ impl GitSourceSelection {
             SelectedState::Commit(revision, _) => {
                 self.repository.tree_entries(revision, &|_| true, true)?
             }
-            SelectedState::Index(staged) => self.index_files(&staged.index, &|_| true, true),
+            SelectedState::Index(staged) => {
+                self.index_files(&staged.index, &|_| true, true, &|_| Ok(()))?
+                    .0
+            }
         };
         let mut kept = Vec::new();
         for file in listed {
@@ -573,27 +661,84 @@ impl GitSourceSelection {
         index: &gix::worktree::Index,
         includes: &dyn Fn(&str) -> bool,
         gitlinks: bool,
-    ) -> Vec<TreeFile> {
+        charge: &dyn Fn(usize) -> Result<(), RiftError>,
+    ) -> Result<(Vec<TreeFile>, RecordedSubmodules), RiftError> {
         let mut files = Vec::new();
-        for entry in index.entries().iter().filter(|entry| {
-            if gitlinks {
-                is_gitlink(entry)
-            } else {
-                is_listed(entry)
+        let mut recorded = RecordedSubmodules::new();
+        let mut visit = |raw: &[u8], id, link: bool, executable: bool| -> Result<(), RiftError> {
+            if link && let Some((path, commit)) = self.repository.recorded_submodule(raw, id) {
+                if index.is_sparse() {
+                    charge(256 + path.len())?;
+                }
+                recorded.insert(path, commit);
             }
-        }) {
-            let Some(path) = self.repository.selected_name(entry.path(index), includes) else {
-                continue;
-            };
-            files.push(TreeFile {
-                stored: self.repository.stored_name(&path, entry.path(index)),
-                path: path.into_owned(),
-                blob: entry.id,
-                executable: entry.mode == Mode::FILE_EXECUTABLE,
-            });
+            if link == gitlinks
+                && let Some(path) = self.repository.selected_name(raw, includes)
+            {
+                // Vector growth and sorting, plus the two maps of file and identity
+                // the comparison keeps, each holding an owned path.
+                if index.is_sparse() {
+                    charge(
+                        512usize
+                            .saturating_add(path.len().saturating_mul(4))
+                            .saturating_add(raw.len()),
+                    )?;
+                }
+                files.push(TreeFile {
+                    stored: self.repository.stored_name(&path, raw),
+                    path: path.into_owned(),
+                    blob: id,
+                    executable,
+                });
+            }
+            Ok(())
+        };
+        for entry in index.entries() {
+            charge(0)?;
+            let raw = entry.path(index);
+            if is_listed(entry) || is_gitlink(entry) {
+                visit(
+                    raw,
+                    entry.id,
+                    is_gitlink(entry),
+                    entry.mode == Mode::FILE_EXECUTABLE,
+                )?;
+            } else if entry.mode.is_sparse()
+                && entry.flags.stage() == Stage::Unconflicted
+                && !entry.flags.contains(Flags::INTENT_TO_ADD)
+            {
+                let mut pending = vec![(raw.to_vec(), entry.id)];
+                while let Some((prefix, tree)) = pending.pop() {
+                    charge(0)?;
+                    let tree = self
+                        .repository
+                        .inner
+                        .find_tree(tree)
+                        .map_err(|e| storage("read sparse tree", e))?;
+                    for child in tree.iter() {
+                        charge(0)?;
+                        let child = child.map_err(|e| storage("walk sparse tree", e))?;
+                        let mut path = prefix.clone();
+                        path.extend_from_slice(child.filename());
+                        let mode = child.mode();
+                        if mode.is_tree() {
+                            charge(128 + path.len())?;
+                            path.push(b'/');
+                            pending.push((path, child.object_id()));
+                        } else if mode.is_blob() || mode.is_commit() {
+                            visit(
+                                &path,
+                                child.object_id(),
+                                mode.is_commit(),
+                                mode.is_executable(),
+                            )?;
+                        }
+                    }
+                }
+            }
         }
         self.repository.keep_one_per_path(&mut files);
-        files
+        Ok((files, recorded))
     }
 }
 
@@ -635,13 +780,6 @@ impl Repository {
                 .filter_map(|entry| std::str::from_utf8(entry.path(&index)).ok())
                 .any(accepts),
         )
-    }
-
-    fn index_submodules(&self, index: &gix::index::State) -> RecordedSubmodules {
-        let entries = index.entries().iter().filter(|entry| is_gitlink(entry));
-        entries
-            .filter_map(|entry| self.recorded_submodule(entry.path(index), entry.id))
-            .collect()
     }
 }
 
@@ -1183,29 +1321,127 @@ mod tests {
     }
 
     #[test]
-    fn sparse_index_cannot_establish_absence_for_excluded_directories() -> TestResult {
+    fn sparse_index_establishes_staged_files_inside_and_outside_the_checkout() -> TestResult {
         let root = tempfile::tempdir()?;
         init(root.path());
         for path in ["included", "excluded"] {
             fs::create_dir(root.path().join(path))?;
             fs::write(root.path().join(path).join("file"), path)?;
         }
+        fs::write(root.path().join("excluded/unchanged"), "unchanged")?;
         commit_all(root.path(), "initial");
         git(
             root.path(),
             &["sparse-checkout", "init", "--cone", "--sparse-index"],
         );
         git(root.path(), &["sparse-checkout", "set", "included"]);
+        fs::write(root.path().join("included/file"), "staged inside")?;
+        fs::create_dir_all(root.path().join("excluded"))?;
+        fs::write(root.path().join("excluded/file"), "staged outside")?;
+        git(
+            root.path(),
+            &["add", "--sparse", "included/file", "excluded/file"],
+        );
+        git(
+            root.path(),
+            &["sparse-checkout", "reapply", "--sparse-index"],
+        );
         let repository = Repository::open(root.path())?;
         let revision = repository.resolve("HEAD")?;
-        assert!(
-            repository
-                .select_source(GitSourceState::Index, None)
-                .is_err()
+        let staged = repository.select_source(GitSourceState::Index, None)?;
+        let bytes = |path| -> TestResult<Vec<u8>> {
+            let file = staged.entry(path)?.ok_or("staged file")?;
+            Ok(staged.repository().blob_bytes(&file, 100)?)
+        };
+        assert!(staged.uncovered_paths().is_empty());
+        assert_eq!(staged.files(&|_| true)?.len(), 3);
+        assert!(staged.entry("excluded/missing")?.is_none());
+        assert_eq!(bytes("included/file")?, b"staged inside");
+        assert_eq!(bytes("excluded/file")?, b"staged outside");
+        assert_eq!(bytes("excluded/unchanged")?, b"unchanged");
+        fs::create_dir_all(root.path().join("excluded"))?;
+        let nested = Repository::open(&root.path().join("excluded"))?
+            .select_source(GitSourceState::Index, None)?;
+        assert_eq!(
+            nested.file("file")?.ok_or("nested file")?.read_bytes(100)?,
+            b"staged outside"
         );
         let committed =
             Repository::open(root.path())?.select_source(GitSourceState::Commit(revision), None)?;
         assert!(committed.entry("excluded/file")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_point_reads_skip_an_unrelated_unreadable_tree() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        init(root);
+        for folder in ["included", "selected", "unrelated"] {
+            fs::create_dir(root.join(folder))?;
+            fs::write(root.join(folder).join("file"), folder)?;
+        }
+        commit_all(root, "files");
+        let commit = "1111111111111111111111111111111111111111";
+        git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{commit},selected/child"),
+            ],
+        );
+        git(root, &["commit", "-qm", "gitlink"]);
+        git(
+            root,
+            &[
+                "sparse-checkout",
+                "set",
+                "--cone",
+                "--sparse-index",
+                "included",
+            ],
+        );
+        let snapshot = crate::GitIndexSource::open(root)
+            .ok_or("source")?
+            .snapshot()
+            .ok_or("snapshot")?;
+        let (tree, _) = crate::git_index::sparse_parent(&snapshot.index, "unrelated/file")
+            .ok_or("sparse tree")?;
+        let id = tree.id.to_string();
+        let loose = root.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        fs::rename(&loose, root.join("unreadable"))?;
+        let selection = Repository::open(root)?.select_source(GitSourceState::Index, None)?;
+        assert!(selection.holds("selected/file")?);
+        assert!(selection.entry("selected/file")?.is_some());
+        assert!(selection.entry("included/file")?.is_some());
+        assert_eq!(selection.folder_names("selected")?, ["child", "file"]);
+        let (link, _) = selection
+            .repository
+            .source_entry(&selection.state, "selected/child")?;
+        assert!(matches!(link, super::SourceEntry::Gitlink(id) if id == commit));
+        assert!(selection.files(&|_| true).is_err());
+        fs::rename(root.join("unreadable"), &loose)?;
+        let selection = Repository::open(root)?.select_source(GitSourceState::Index, None)?;
+        let charged = std::cell::Cell::new(0usize);
+        let (files, links) = selection.inventory_with(&|_| true, &|bytes| {
+            charged.set(charged.get() + bytes);
+            Ok(())
+        })?;
+        assert_eq!(files.len(), 3);
+        assert_eq!(links["selected/child"], commit);
+        assert!(charged.get() > 0);
+        let refused = selection.inventory_with(&|_| true, &|bytes| {
+            if bytes > 0 {
+                return errors::core::server_memory_limit().fail();
+            }
+            Ok(())
+        });
+        assert_eq!(
+            refused.expect_err("listing needs room").slug(),
+            errors::core::server_memory_limit::SLUG
+        );
         Ok(())
     }
 

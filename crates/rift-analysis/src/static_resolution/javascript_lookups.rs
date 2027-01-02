@@ -89,6 +89,21 @@ struct CircleReads {
     answers: BTreeMap<CircleRead, Option<KeptTarget>>,
 }
 
+impl Work {
+    /// An iterative type walk shares the read limit of a cyclic lookup. Stop
+    /// immediately when the resolver discards this attempt or awaits another site.
+    pub(super) fn javascript_walk_step(&mut self, start: usize) -> bool {
+        if self.javascript_reads.stopped.is_some()
+            || self.javascript_reads.circle.read >= READ_MAX
+            || self.used.saturating_sub(start) >= READ_MAX
+        {
+            return false;
+        }
+        self.charge();
+        true
+    }
+}
+
 impl<'source> Index<'source> {
     /// The declaration a name or a call has. Inside another question, none also stands for an
     /// answer that one has to wait for.
@@ -278,4 +293,21 @@ fn question(file: &File<'_>, site: Site) -> Question {
         Site::Call(call) => (call.range, None),
     };
     (file.document.path.as_str().as_ptr() as usize, range, role)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{READ_MAX, Stop, Work};
+
+    #[test]
+    fn alias_walk_obeys_the_question_limit_and_stops_with_its_lookup() {
+        let mut work = Work::new();
+        work.used = READ_MAX - 1;
+        assert!(work.javascript_walk_step(0));
+        assert!(!work.javascript_walk_step(0));
+        let next = work.used;
+        assert!(work.javascript_walk_step(next));
+        work.javascript_reads.stopped = Some(Stop::Circle);
+        assert!(!work.javascript_walk_step(next));
+    }
 }

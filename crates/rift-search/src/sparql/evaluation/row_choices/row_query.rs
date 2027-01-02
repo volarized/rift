@@ -3,8 +3,8 @@
 use std::collections::{BTreeSet, HashSet};
 
 use oxrdf::{Literal, NamedNode, Variable};
-use spargebra::Query;
 use spargebra::algebra::{Expression, OrderExpression, QueryExpression};
+use spargebra::query::{Query, SelectQuery};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::vocab::sparql;
 use sparopt::Optimizer;
@@ -57,9 +57,17 @@ impl RowQuery {
         if query.is_exact() || query.names_local_graph() {
             return None;
         }
-        let (Query::Select(mut select), offset, limit) = query.unsliced() else {
+        let (Query::Select(select), offset, limit) = query.unsliced() else {
             return None;
         };
+        Self::select(select, choosing, (offset, limit))
+    }
+
+    pub(super) fn select(
+        mut select: SelectQuery,
+        choosing: &HashSet<NamedNode>,
+        (offset, limit): (u64, Option<u64>),
+    ) -> Option<Self> {
         if select.dataset.is_some() {
             return None;
         }
@@ -272,7 +280,7 @@ fn unites(mut expression: &QueryExpression) -> bool {
 }
 
 /// Whether `expression` has one value for the same variables, however often it is computed.
-fn is_settled(expression: &Expression) -> bool {
+pub(super) fn is_settled(expression: &Expression) -> bool {
     let mut pending = vec![expression];
     while let Some(expression) = pending.pop() {
         match expression {

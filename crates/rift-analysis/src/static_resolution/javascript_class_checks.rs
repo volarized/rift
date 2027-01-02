@@ -108,8 +108,9 @@ impl<'source> Index<'source> {
         let mut names = Vec::new();
         // Each step descends within the admitted syntax depth.
         loop {
-            let name = file.text(member.member?)?;
+            let name = rift_syntax::ecmascript_property_name(file.text(member.member?)?)?;
             names.push(name);
+            let name = names.last()?.as_ref();
             let read = (!name.contains('.')).then_some(name);
             let mut receiver = member.receiver;
             while let Some(value) = file.javascript_values().get(&receiver).filter(|value| {
@@ -122,7 +123,10 @@ impl<'source> Index<'source> {
             }
             if let Some(class) = self.javascript_checked_class(file, receiver, read, work) {
                 // A quoted key with a dot is one member, which a joined name cannot state.
-                if names.len() > 1 && names.iter().any(|name| name.contains('.')) {
+                if names.len() == 1 {
+                    return self.javascript_instance_key(class, name, role, work);
+                }
+                if names.iter().any(|name| name.contains('.')) {
                     return None;
                 }
                 names.reverse();
@@ -198,7 +202,7 @@ impl<'source> Index<'source> {
     ) -> Option<Target<'source>> {
         work.javascript_lookup(|work| {
             if file.members.contains_key(&range) {
-                let held = self.javascript_held_class(file, range, Some(class), work)?;
+                let held = self.javascript_held_class(file, range, Some(class), None, work)?;
                 return is_same_type(held, class).then_some(class);
             }
             let name = file.text(range)?.trim();
@@ -644,14 +648,14 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Held<'source>> {
         let text = file.text(written)?;
-        let names = match type_operands(text) {
+        let names = match type_operands(text, false) {
             TypeOperands::Open => return Some(Held::Open),
             TypeOperands::Names(names) if !text.contains('&') => names,
             // A check adds to `Bus & { size: number }` and takes nothing from it.
             TypeOperands::Names(_) | TypeOperands::Unclear => return None,
         };
         let mut parts = Vec::new();
-        for name in names {
+        for (name, _) in names {
             work.charge();
             let name = range_in(written, &name)?;
             if self.javascript_type_parameter(file, name, work) {

@@ -98,6 +98,15 @@ impl ReadService {
         self.index.symbol_candidates(request)
     }
 
+    /// The closest served names in the module of a missing library symbol.
+    #[must_use]
+    pub fn closest_in_module<'a>(
+        symbol: &SymbolAddress,
+        names: impl Iterator<Item = &'a SymbolAddress>,
+    ) -> Vec<&'a SymbolAddress> {
+        closest_symbols(symbol, ClosestScope::Module, names)
+    }
+
     /// Reads independent symbol candidates from the selected immutable publication, in the
     /// local source context accepted by the owning router.
     ///
@@ -127,6 +136,19 @@ impl ReadService {
         &self,
         answers: &mut [rift_protocol::symbol_read::SymbolCandidatesResult],
     ) -> Result<(), RiftError> {
+        self.explain_missing_cancellable(answers, &|| false)
+    }
+
+    /// Like [`Self::explain_missing`], stopping at cancellation even in a batch
+    /// made up entirely of library addresses.
+    ///
+    /// # Errors
+    /// Returns the index read failure or a cancelled read.
+    pub fn explain_missing_cancellable(
+        &self,
+        answers: &mut [rift_protocol::symbol_read::SymbolCandidatesResult],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), RiftError> {
         let missing = answers.iter_mut();
         let missing = missing.filter(|answer| answer.pagination.total == 0);
         let missing = missing.map(|answer| Unexplained {
@@ -135,7 +157,7 @@ impl ReadService {
             unreadable: &mut answer.unreadable,
             closest: &mut answer.closest,
         });
-        self.explain(missing, &|| false)
+        self.explain(missing, cancelled)
     }
 
     /// Names, for each of `answers` without a candidate, its library, else the closest served
@@ -166,8 +188,19 @@ impl ReadService {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
         let mut unknown = Vec::new();
+        // An unwatched environment marker can change between requests. All the
+        // addresses of one library in this batch share the same observation.
+        let mut libraries = std::collections::BTreeMap::new();
         for answer in missing {
-            *answer.library = self.unread_library(answer.fqdn)?;
+            if cancelled() {
+                return rift_error::errors::server::read_cancelled().fail();
+            }
+            *answer.library = self.unread_library(answer.fqdn)?.map(|library| {
+                libraries
+                    .entry(library)
+                    .or_insert_with(|| self.library_details(library, cancelled))
+                    .clone()
+            });
             // An address the served tree holds was left out by the source or the binding of
             // the request, so it is no misspelling.
             if answer.library.is_some()
@@ -183,6 +216,9 @@ impl ReadService {
             if answer.unreadable.is_none() {
                 unknown.push(answer);
             }
+        }
+        if cancelled() {
+            return rift_error::errors::server::read_cancelled().fail();
         }
         if unknown.is_empty() {
             return Ok(());
@@ -359,7 +395,7 @@ impl ReadService {
     }
 
     /// The standard library `id` belongs to when the served tree declares nothing in the
-    /// first module of `id`, with the version the dependency context names.
+    /// first module of `id`.
     ///
     /// The static analyzer records a use of such a symbol as an edge to that library with
     /// no source, and the served tree holds no publication of the library, so a read finds
@@ -367,10 +403,10 @@ impl ReadService {
     ///
     /// # Errors
     /// Returns the index read failure.
-    pub(super) fn unread_library(
+    fn unread_library(
         &self,
         id: &SymbolAddress,
-    ) -> Result<Option<rift_protocol::symbol_read::SymbolLibrary>, RiftError> {
+    ) -> Result<Option<rift_dependency::StandardLibrary>, RiftError> {
         let Some(library) = rift_analysis::standard_library_of(id) else {
             return Ok(None);
         };
@@ -379,14 +415,37 @@ impl ReadService {
         }
         let context = self.dependency_context();
         crate::require_runtime_version(context, &library.symbol_namespace().address_namespace())?;
-        let version = context
-            .entries()
-            .iter()
-            .find(|entry| {
-                entry.manager == rift_dependency::STANDARD_LIBRARY_MANAGER
-                    && entry.name == library.name()
-            })
+        Ok(Some(library))
+    }
+
+    fn library_details(
+        &self,
+        library: rift_dependency::StandardLibrary,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> rift_protocol::symbol_read::SymbolLibrary {
+        let context = self.dependency_context();
+        let key = (rift_dependency::STANDARD_LIBRARY_MANAGER, library.name());
+        let entries = context.entries();
+        let first =
+            entries.partition_point(|entry| (entry.manager.as_str(), entry.name.as_str()) < key);
+        let version = entries
+            .get(first)
+            .filter(|entry| (entry.manager.as_str(), entry.name.as_str()) == key)
             .and_then(|entry| match context.declared_version(entry) {
+                Some(declared)
+                    if library == rift_dependency::StandardLibrary::Python
+                        && !declared.python_environment_current(
+                            self.index.root(),
+                            &mut crate::dependency::FilesystemInputs::cancellable(
+                                crate::dependency::ResolutionPolicy::from(
+                                    &self.dependency_configuration,
+                                ),
+                                cancelled,
+                            ),
+                        ) =>
+                {
+                    None
+                }
                 Some(declared)
                     if declared.kind == rift_dependency::LanguageVersionKind::Minimum =>
                 {
@@ -395,10 +454,10 @@ impl ReadService {
                 Some(declared) => Some(declared.value.clone()),
                 None => entry.version.clone(),
             });
-        Ok(Some(rift_protocol::symbol_read::SymbolLibrary {
+        rift_protocol::symbol_read::SymbolLibrary {
             name: library.name().to_owned(),
             version,
-        }))
+        }
     }
 
     /// Whether the served tree declares the first module of `id` or anything in it.
@@ -414,16 +473,7 @@ impl ReadService {
             vec![head.clone()],
             Vec::new(),
         ))?;
-        Ok(self
-            .index
-            .symbol_view()?
-            .established_identities()
-            .any(|candidate| {
-                candidate
-                    .as_str()
-                    .strip_prefix(module.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '#']))
-            }))
+        Ok(self.index.symbol_view()?.declares_module_tree(&module))
     }
 
     /// Establishes whether the served project tree holds `id`, at `revision` when named.

@@ -2776,3 +2776,98 @@ fn the_slice_publication_bytes_are_identical_across_runs() {
         "Rust standard library publication bytes differ"
     );
 }
+
+/// Only the second page names the installed function. Its caller comes from the engine.
+#[tokio::test]
+async fn an_installed_target_on_a_later_search_page_accepts_incoming_edges() -> TestResult {
+    let site = if cfg!(windows) {
+        ".venv/Lib/site-packages"
+    } else {
+        ".venv/lib/python3.12/site-packages"
+    };
+    let lock = python_lock("");
+    let (directory, client, task) = served_workspace(&[
+        ("pyproject.toml", "[project]\nname='app'\nversion='0.1.0'\ndependencies=['greeting>=1']\n"),
+        ("uv.lock", &lock),
+        (".venv/pyvenv.cfg", "home = /usr/bin\nversion_info = 3.12.4\n"),
+        (&format!("{site}/greeting/__init__.py"), ""),
+        (&format!("{site}/greeting/core.py"), "def greet(value):\n    return value\n"),
+        (&format!("{site}/greeting-1.0.0.dist-info/RECORD"), "greeting/__init__.py,,\ngreeting/core.py,,\ngreeting-1.0.0.dist-info/RECORD,,\n"),
+        ("app.py", "from greeting import core\n\ndef local(): pass\n\ndef hello():\n    local()\n    module = core\n    return module.greet('a')\n"),
+    ], Some("[source]\nexclude=['.venv/**']\n[languages.python.lsp]\nembedded='ty'\n[global]\nenabled=false\n".to_owned())).await?;
+    let hello = captured_seed(&client, "hello", "app.py").await?;
+    let mut params = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
+        query: format!("SELECT DISTINCT ?target {{ <{hello}> :calls ?target }} ORDER BY ?target"),
+        max_results: 1,
+        page: 1,
+        ..QueryParams::default()
+    };
+    let first = workspace_client::query_after_population(&client, &params).await?;
+    assert_eq!(first["total"], 2, "{first}");
+    let target = "rift://symbol/python/greeting/core#greet";
+    let incoming = json!({"symbol": target, "direction": "in"});
+    let hidden = first_edges(&client, &incoming).await?;
+    // A closest-name suggestion can name hello even when there are no callers.
+    let incoming_edges = &hidden["symbols"][0]["edges"]["in"];
+    assert_eq!(incoming_edges["total"], 0, "{hidden}");
+    assert_eq!(incoming_edges["items"], json!([]), "{hidden}");
+    params.page = 2;
+    let second = workspace_client::query_after_population(&client, &params).await?;
+    assert_eq!(
+        workspace_client::query::iri(&workspace_client::query::rows(&second)?[0], "target")?,
+        target
+    );
+    let shown = first_edges(&client, &incoming).await?;
+    let caller = &shown["symbols"][0]["edges"]["in"]["items"][0];
+    assert_eq!(caller["symbol"], hello, "{shown}");
+    assert_eq!(caller["path"], "app.py", "{shown}");
+    let wrong = first_edges(
+        &client,
+        &json!({"symbol": "rift://symbol/python/greeting/core#grete", "direction":"in"}),
+    )
+    .await?;
+    assert!(
+        wrong["symbols"][0]["closest"]
+            .as_array()
+            .is_some_and(|names| !names.is_empty()),
+        "{wrong}"
+    );
+    // With no outer order, the second evaluation can reuse the first row
+    // order. It must still refresh the evidence of the edited dependency.
+    params.query = format!("SELECT DISTINCT ?target {{ <{hello}> :calls ?target }}");
+    for edit in [false, true] {
+        if edit {
+            std::fs::write(
+                directory.path().join(site).join("greeting/core.py"),
+                "def greet(value):\n    return value.upper()\n",
+            )?;
+            let stale = first_edges(&client, &incoming).await?;
+            let incoming_edges = &stale["symbols"][0]["edges"]["in"];
+            assert_eq!(incoming_edges["total"], 0, "{stale}");
+            assert_eq!(incoming_edges["items"], json!([]), "{stale}");
+        }
+        let mut printed = false;
+        for page in [1, 2] {
+            params.page = page;
+            let response = workspace_client::query_after_population(&client, &params).await?;
+            assert_eq!(response["total"], 2, "{response}");
+            if workspace_client::query::iri(
+                &workspace_client::query::rows(&response)?[0],
+                "target",
+            )? == target
+            {
+                printed = true;
+                let incoming = first_edges(&client, &incoming).await?;
+                assert_eq!(
+                    incoming["symbols"][0]["edges"]["in"]["items"][0]["symbol"], hello,
+                    "{incoming}"
+                );
+            }
+        }
+        assert!(printed);
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}

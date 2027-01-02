@@ -2922,6 +2922,9 @@ fn declaration_anchors_in(
         anchors.insert(symbol.qualified_name.clone(), identity);
     }
     let mut anchors = super::retain_valid_declarations(input, file, anchors);
+    if input.namespace().is_local() && module.is_some() {
+        report_unaddressed_members(file, &anchors);
+    }
     if let Some(module) = module
         && let Ok(identity) = crate::PackageAnalyzer::symbol_address(
             &(input.namespace().clone()),
@@ -2932,6 +2935,26 @@ fn declaration_anchors_in(
         anchors.insert(".".to_owned(), identity);
     }
     anchors
+}
+
+fn report_unaddressed_members(file: &SelectedFile<'_>, anchors: &BTreeMap<String, SymbolAddress>) {
+    for symbol in file.syntax.symbols() {
+        use rift_syntax::EcmaScriptSymbolKind as Kind;
+        if matches!(
+            Kind::parse(symbol.kind),
+            Some(Kind::Property | Kind::Method | Kind::Field | Kind::EnumMember)
+        ) && !anchors.contains_key(&symbol.qualified_name)
+        {
+            rift_tracing::debug!(
+                component = "analysis",
+                operation = "analysis.typescript_member",
+                path = file.path.as_str(),
+                name = symbol.qualified_name.as_str(),
+                start = symbol.item_range.start,
+                "Member has no address"
+            );
+        }
+    }
 }
 
 /// The paths a module has before its declarations are read, by the qualified name that a
@@ -3058,10 +3081,10 @@ fn supplemental_parameter_scope(symbol: &SyntaxSymbol) -> Option<&str> {
 }
 
 fn defining_name(symbol: &SyntaxSymbol) -> String {
-    match &symbol.container {
-        Some(container) => format!("{container}.{}", symbol.name),
-        None => symbol.name.clone(),
-    }
+    rift_syntax::ecmascript_qualified_name(
+        symbol.container.as_deref().unwrap_or_default(),
+        &symbol.name,
+    )
 }
 
 /// The name of a top-level ambient module, `declare module "m"`, read from the string

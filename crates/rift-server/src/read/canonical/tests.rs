@@ -456,6 +456,39 @@ fn query_material_keeps_original_expiry_and_releases_at_the_provider_bound() {
     assert!(store.state.lock().expect("state").views.is_empty());
 }
 
+#[test]
+fn a_page_keeps_its_own_witnesses_through_replacement_and_eviction() {
+    let (_directory, reads, _) = fixture(true);
+    let store = BoundedViews::new(usize::MAX, [91; 32]);
+    let key = [7; 32];
+    let capture = |number: u64| {
+        let input = captured_input(&reads)
+            .with_query(key, b"same rows".to_vec(), None, &Pagination::new(1, 2, 2))
+            .with_query_witnesses(Arc::new(number), 8);
+        store
+            .capture_at(input, SystemTime::now())
+            .expect("capture")
+            .expect("fits")
+    };
+    let first = capture(1);
+    let (page, bytes, old) = store
+        .query_with_witnesses::<u64>(&key, 1)
+        .expect("first page");
+    assert_eq!(page, first);
+    assert!(!store.release_oldest());
+    let second = capture(2);
+    let (page, updated, new) = store
+        .query_with_witnesses::<u64>(&key, 1)
+        .expect("fresh page");
+    assert_eq!(page, second);
+    store.release(&first.id);
+    store.release(&second.id);
+    assert!(store.query_with_witnesses::<u64>(&key, 1).is_none());
+    assert_eq!(bytes, updated);
+    assert_eq!(old.as_deref(), Some(&1));
+    assert_eq!(new.as_deref(), Some(&2));
+}
+
 /// Two first pages of one query leave two answers. The later pages follow the last one, and
 /// stay with it while it is read.
 #[test]

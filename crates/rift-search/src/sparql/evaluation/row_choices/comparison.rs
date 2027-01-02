@@ -35,7 +35,7 @@ fn tally(table: &SolutionTable) -> BTreeMap<HeldRow<'_>, usize> {
 /// covers the query.
 ///
 /// # Errors
-/// Returns the failure to start the query thread.
+/// Returns query thread and evaluation failures, including the row plan's own limits.
 pub(in crate::sparql) fn matches_by_row(
     dataset: &GraphDataset,
     query: &GraphQuery,
@@ -65,7 +65,14 @@ pub(in crate::sparql) fn matches_by_row(
         Ok(Some(table)) => table,
         Ok(None) => return Ok(false),
         Err(Failure::Choices(addresses)) => panic!("too many choices at {addresses:?}"),
-        Err(Failure::Evaluation(error)) => panic!("the evaluation for each row: {error}"),
+        Err(Failure::Evaluation(error)) => {
+            return Err(super::super::evaluation_failure(
+                error,
+                &budget,
+                &expired,
+                dataset.limits(),
+            ));
+        }
     };
     assert_eq!(table.variables, expected.variables);
     assert_eq!(table.rows.len(), expected.rows.len());

@@ -66,6 +66,9 @@ const NODE_TYPES_PACKAGE: &str = "@types/node";
 const RUST_TOOLCHAIN_FILES: [&str; 2] = ["rust-toolchain.toml", "rust-toolchain"];
 /// The `pyvenv.cfg` keys naming the interpreter version: uv's, then `venv`'s.
 const PYVENV_VERSION_KEYS: [&str; 2] = ["version_info", "version"];
+static PYVENV_FILE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("{PROJECT_ENVIRONMENT_DIRECTORY}/{PROJECT_ENVIRONMENT_MARKER}")
+});
 /// The Python pin pyenv and uv read.
 const PYTHON_VERSION_FILE: &str = ".python-version";
 /// The project manifest naming `requires-python`.
@@ -81,12 +84,11 @@ const NODE_PIN_FILES: [&str; 5] = [
 /// Whether `path` is a pin some standard library version read takes at the workspace
 /// root, read or not.
 pub(crate) fn is_pin_file(path: &ProjectPath) -> bool {
-    let pyvenv_file = format!("{PROJECT_ENVIRONMENT_DIRECTORY}/{PROJECT_ENVIRONMENT_MARKER}");
     RUST_TOOLCHAIN_FILES
         .iter()
         .chain(NODE_PIN_FILES.iter())
         .chain(JVM_VERSION_FILES.iter())
-        .chain([PYTHON_VERSION_FILE, PYPROJECT_FILE, pyvenv_file.as_str()].iter())
+        .chain([PYTHON_VERSION_FILE, PYPROJECT_FILE, PYVENV_FILE.as_str()].iter())
         .any(|file| path.0 == *file)
 }
 
@@ -1075,19 +1077,16 @@ fn python_version(
     inputs: &mut dyn StaticInputs,
     read: &mut Vec<ProjectPath>,
 ) -> VersionOutcome {
-    let pyvenv_file = format!("{PROJECT_ENVIRONMENT_DIRECTORY}/{PROJECT_ENVIRONMENT_MARKER}");
     read.extend(
-        [pyvenv_file.as_str(), PYTHON_VERSION_FILE, PYPROJECT_FILE]
+        [PYVENV_FILE.as_str(), PYTHON_VERSION_FILE, PYPROJECT_FILE]
             .map(|file| ProjectPath(file.to_owned())),
     );
-    let declared = pin_text(inputs, &root.join(&pyvenv_file))
-        .and_then(|text| pyvenv_version(&text))
-        .map(|pin| (pin, pyvenv_file.as_str()))
-        .or_else(|| {
-            pin_text(inputs, &root.join(PYTHON_VERSION_FILE))
-                .and_then(|text| python_pin_line(&text))
-                .map(|pin| (pin, PYTHON_VERSION_FILE))
-        })
+    if let Some(marker) = python_environment_declaration(root, inputs) {
+        return marker;
+    }
+    let declared = pin_text(inputs, &root.join(PYTHON_VERSION_FILE))
+        .and_then(|text| python_pin_line(&text))
+        .map(|pin| (pin, PYTHON_VERSION_FILE))
         .or_else(|| {
             let maximum = inputs.collection().project_size.bytes();
             file_text(inputs, &root.join(PYPROJECT_FILE), maximum)
@@ -1098,6 +1097,35 @@ fn python_version(
         || VersionOutcome::read(any()),
         |(pin, file)| VersionOutcome::declared(pin, file),
     )
+}
+
+fn python_environment_declaration(
+    root: &Path,
+    inputs: &mut dyn StaticInputs,
+) -> Option<VersionOutcome> {
+    let file = PYVENV_FILE.as_str();
+    let text = pin_text(inputs, &root.join(file))?;
+    Some(VersionOutcome::declared(pyvenv_version(&text)?, file))
+}
+
+impl LanguageVersion {
+    /// Whether this Python declaration still agrees with its project environment marker.
+    /// Other version sources are tracked by the workspace. A version pin establishes
+    /// no interpreter ownership, so it needs no explicit implementation field.
+    #[must_use]
+    pub fn python_environment_current(&self, root: &Path, inputs: &mut dyn StaticInputs) -> bool {
+        if self
+            .file
+            .as_ref()
+            .is_none_or(|file| file.0 != PYVENV_FILE.as_str())
+        {
+            return true;
+        }
+        python_environment_declaration(root, inputs)
+            .and_then(|outcome| outcome.version)
+            .as_ref()
+            == Some(self)
+    }
 }
 
 /// The interpreter version `pyvenv.cfg` names: `version_info`, which uv writes, else

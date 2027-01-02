@@ -15,6 +15,7 @@ mod store;
 pub(in crate::server) use question::Checked;
 pub(crate) use question::EngineTargetReads;
 use question::Offered;
+pub(in crate::server::candidates::graph_query) use question::{QuerySources, QueryTargets};
 
 const RECORDS_MAX: usize = 200_000;
 // Keep at most one sixty-fourth of process memory and at most 64 MiB.
@@ -45,7 +46,7 @@ fn address_of(span: &SourceUnitSpan) -> Option<SourceAddress> {
 impl Record {
     fn of(target: &InstalledTarget) -> Option<Self> {
         let files = Arc::clone(target.records.as_ref()?);
-        if !files.physical() {
+        if !files.checkable() {
             return None;
         }
         Some(Self {
@@ -145,7 +146,7 @@ struct Entries {
 /// Project edits copy these two pointers. The declaration store survives; claims are
 /// eligible only under the publication that collected them. A configuration change
 /// constructs a fresh store. Old whole targets leave in insertion order at either bound.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(in crate::server) struct RetainedTargets {
     entries: Arc<Mutex<Entries>>,
     /// Counts up over the publications that share `entries`.
@@ -211,7 +212,7 @@ impl RetainedTargets {
                     entries.logged_capture = true;
                     rift_tracing::debug!(
                         component = "edges",
-                        "an installed capture has no physical stat records and is not retained"
+                        "an installed capture has no verifiable source and is not retained"
                     );
                 }
                 continue;
@@ -224,6 +225,40 @@ impl RetainedTargets {
                 limits.1,
             );
         }
+    }
+
+    /// The nearest printed names of the same library module. The caller checks their
+    /// sources after the lock is released, as for an exact match.
+    pub(in crate::server) fn nearby(
+        &self,
+        request: &SymbolCandidatesParams,
+    ) -> Vec<SymbolCandidatesParams> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if entries.by_address.contains_key(&request.fqdn) {
+            return Vec::new();
+        }
+        let Some((module, _)) = request.fqdn.as_str().split_once('#') else {
+            return Vec::new();
+        };
+        let prefix = format!("{module}#");
+        let Ok(start) = SymbolAddress::parse(module) else {
+            return Vec::new();
+        };
+        let names = entries
+            .by_address
+            .range((std::ops::Bound::Excluded(start), std::ops::Bound::Unbounded))
+            .map(|(address, _)| address)
+            .take_while(|address| address.as_str().starts_with(&prefix))
+            .cloned()
+            .collect::<Vec<_>>();
+        drop(entries);
+        rift_server::ReadService::closest_in_module(&request.fqdn, names.iter())
+            .into_iter()
+            .map(|name| SymbolCandidatesParams {
+                fqdn: name.clone(),
+                ..request.clone()
+            })
+            .collect()
     }
 
     /// Clone under the lock only. Callers validate returned source sets in a read worker.
@@ -242,6 +277,7 @@ impl RetainedTargets {
             }
         }
         Checked {
+            targets: self.clone(),
             selected: selected.into_values().collect(),
             publication: self.publication,
         }
@@ -297,6 +333,7 @@ impl RetainedTargets {
             .cloned()
             .collect();
         Checked {
+            targets: self.clone(),
             selected,
             publication: self.publication,
         }

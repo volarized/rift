@@ -25,6 +25,7 @@ mod exact;
 pub(in crate::server::candidates) mod installed;
 #[cfg(test)]
 mod inventory_tests;
+mod retained;
 pub(crate) mod retrieval;
 
 use super::super::{
@@ -539,7 +540,11 @@ impl RiftMcp {
         let deadline = self.request_deadline().await;
         let mut reread_until = Some(deadline);
         loop {
-            let attempt = self.planned_graph_attempt(params.clone(), context.as_ref(), deadline);
+            let attempt = self.under_one_deadline(self.planned_graph_attempt(
+                params.clone(),
+                context.as_ref(),
+                deadline,
+            ));
             let (answer, end) = noting_moved_tree(reread_until, Box::pin(attempt)).await;
             match end {
                 AttemptEnd::Answered => return answer,
@@ -699,6 +704,7 @@ impl RiftMcp {
                     revision.clone(),
                     configuration,
                     deadline,
+                    resolved.published.engine_inventory.targets.clone(),
                 )
                 .await?;
             if let Some(output) = kept {
@@ -753,6 +759,7 @@ impl RiftMcp {
         params: &QueryParams,
         key: QueryKey,
     ) -> Result<QueryOutput, ToolFailure> {
+        edges::retained::QuerySources::begin();
         let prepared = self.prepare_graphs(resolved, queries, limits, deadline, params);
         let graphs = match Box::pin(prepared).await? {
             Ok(graphs) => graphs,
@@ -761,8 +768,9 @@ impl RiftMcp {
         let paging = (params.page, params.max_results, params.include.clone());
         let views = Arc::clone(&self.local_views);
         let lists_few_hits = lists_few_hits(&graphs);
+        let targets = edges::retained::QuerySources::take();
         let evaluate = move |cancellation: &QueryCancellation| {
-            AcquiredGraph::evaluate(graphs, deadline, cancellation, &views, paging, key)
+            AcquiredGraph::evaluate(graphs, deadline, cancellation, &views, paging, key, targets)
         };
         let answer = async {
             if lists_few_hits {
@@ -814,15 +822,18 @@ impl RiftMcp {
         revision: rift_protocol::revision::Revision,
         configuration: QueryConfiguration,
         deadline: RequestDeadline,
+        active: edges::retained::RetainedTargets,
     ) -> Result<Option<Json<QueryOutput>>, ToolFailure> {
         let views = Arc::clone(&self.local_views);
         answered_by(
             deadline.at(),
             self.lanes.read.run("retained query page", move || {
-                let Some((view, bytes)) = views
-                    .get()
-                    .and_then(|views| views.query(&key.answer, paging.1))
-                else {
+                let Some((view, bytes, targets)) = views.get().and_then(|views| {
+                    views.query_with_witnesses::<edges::retained::QueryTargets>(
+                        &key.answer,
+                        paging.1,
+                    )
+                }) else {
                     return Ok(None);
                 };
                 let (epoch, answer, warnings, display): KeptAnswer =
@@ -844,6 +855,9 @@ impl RiftMcp {
                 )?;
                 if let QueryReadResult::Results(answer) = &mut output.result {
                     answer.revision = Some(revision);
+                }
+                if let Some(targets) = targets {
+                    retained::publish(&output, &targets, Some(&active));
                 }
                 Ok(Some(Json(output)))
             }),
@@ -1548,6 +1562,7 @@ impl AcquiredGraph {
         views: &std::sync::OnceLock<rift_server::LocalSymbolViews>,
         paging: (u64, u64, rift_protocol::query::QueryInclude),
         key: QueryKey,
+        sources: edges::retained::QuerySources,
     ) -> Result<QueryOutput, RiftError> {
         let (query, first) = &graphs[0];
         let query = query.clone();
@@ -1622,12 +1637,7 @@ impl AcquiredGraph {
             all_retrieved.extend(retrieved);
         }
         let dataset = dataset.build_cancellable(cancellation)?;
-        let answer = match rift_tracing::traced!(
-            component = "search",
-            operation = "search.graph.evaluate",
-            triples = dataset.triple_count(),
-            { evaluate_acquired_query(&dataset, &query, cancellation) }
-        )? {
+        let answer = match evaluate_local_graph(&dataset, &query, cancellation)? {
             Ok(answer) => answer,
             Err(reason) => return Ok(query_unavailable(reason).into()),
         };
@@ -1638,6 +1648,7 @@ impl AcquiredGraph {
             return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
         }
         let views = views.get().ok_or_else(retention_failure)?;
+        let targets = Arc::new(retained::select(sources, &answer, cancellation)?);
         let retention = QueryRetention {
             key,
             answer: &answer,
@@ -1646,8 +1657,11 @@ impl AcquiredGraph {
             warnings: all_warnings,
             acquired: &all_acquired,
             retrieved: &all_retrieved,
+            targets: Arc::clone(&targets),
         };
-        retention.store(views, input, cancellation)
+        let output = retention.store(views, input, cancellation)?;
+        retained::publish(&output, &targets, None);
+        Ok(output)
     }
 }
 
@@ -1706,6 +1720,7 @@ struct QueryRetention<'answer> {
     warnings: Vec<ReadWarning>,
     acquired: &'answer [AcquiredAdjacency],
     retrieved: &'answer [AcquiredRetrieval],
+    targets: Arc<edges::retained::QueryTargets>,
 }
 
 impl QueryRetention<'_> {
@@ -1739,12 +1754,17 @@ impl QueryRetention<'_> {
         };
         let pagination = Pagination::new(1, self.paging.1, u64::try_from(rows).unwrap_or(u64::MAX));
         let compares = pagination.pages > 1 && !self.key.ordered;
-        let current = || views.query(&self.key.answer, self.paging.1);
-        let mut held = compares.then(current).flatten();
+        let lookup = || {
+            views.query_with_witnesses::<edges::retained::QueryTargets>(
+                &self.key.answer,
+                self.paging.1,
+            )
+        };
+        let mut held = compares.then(lookup).flatten();
         let mut comparisons = 1;
         loop {
             let alike = match &held {
-                Some((view, bytes)) => {
+                Some((view, bytes, _)) => {
                     let kept: KeptAnswer =
                         serde_json::from_slice(bytes).map_err(encoding_failure)?;
                     (sorted_rows(&kept.1)? == sorted_rows(self.answer)?).then_some((view, kept))
@@ -1752,6 +1772,10 @@ impl QueryRetention<'_> {
                 None => None,
             };
             if let Some((view, (epoch, older, warnings, display))) = &alike
+                && self.targets.is_empty()
+                && held
+                    .as_ref()
+                    .is_some_and(|(_, _, targets)| targets.is_none())
                 && *epoch == self.key.epoch
                 && *warnings == self.warnings
                 && display.contexts == self.key.contexts
@@ -1767,9 +1791,9 @@ impl QueryRetention<'_> {
             let storing = STORING
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let now = current();
+            let now = lookup();
             let same = match (&held, &now) {
-                (Some((_, before)), Some((_, stored))) => Arc::ptr_eq(before, stored),
+                (Some((_, before, _)), Some((_, stored, _))) => Arc::ptr_eq(before, stored),
                 (_, stored) => stored.is_none(),
             };
             if same || !compares || comparisons == COMPARISONS_MAX {
@@ -1801,7 +1825,10 @@ impl QueryRetention<'_> {
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .min();
-        let input = input.with_query(self.key.answer.clone(), bytes, expires, pagination);
+        let mut input = input.with_query(self.key.answer.clone(), bytes, expires, pagination);
+        if !self.targets.is_empty() {
+            input = input.with_query_witnesses(Arc::clone(&self.targets), self.targets.bytes());
+        }
         let mut response = None;
         let limits = views.limits_for(self.configuration);
         views.capture_with(input, limits, |view| {
@@ -1884,6 +1911,19 @@ fn query_key(
         ordered: query.is_ordered(),
         contexts: super::super::request_plan::service_contexts(),
     })
+}
+
+fn evaluate_local_graph(
+    dataset: &GraphDataset,
+    query: &GraphQuery,
+    cancellation: &QueryCancellation,
+) -> Result<Result<QueryAnswer, SymbolUnavailableReason>, RiftError> {
+    rift_tracing::traced!(
+        component = "search",
+        operation = "search.graph.evaluate",
+        triples = dataset.triple_count(),
+        { evaluate_acquired_query(dataset, query, cancellation) }
+    )
 }
 
 fn evaluate_acquired_query(
@@ -2357,6 +2397,7 @@ mod tests {
             &server.local_views,
             (1, 10, rift_protocol::query::QueryInclude::default()),
             key,
+            edges::retained::QuerySources::default(),
         )?;
         assert!(
             matches!(&output.result, QueryReadResult::Results(result)
@@ -2570,6 +2611,7 @@ mod tests {
                     warnings: Vec::new(),
                     acquired: &[],
                     retrieved: &[],
+                    targets: Arc::default(),
                 };
                 let input = reads.local_search_view_input()?;
                 let output = retention.store(&views, input, &QueryCancellation::new())?;

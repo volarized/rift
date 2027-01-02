@@ -223,6 +223,21 @@ impl MemoryBudget {
         }))
     }
 
+    /// Extend one blocking comparison's reservation incrementally. The worker
+    /// already has its permit, so growing it must never wait for another worker.
+    pub(crate) fn listing(
+        self: &Arc<Self>,
+    ) -> impl Fn(usize) -> Result<(), RiftError> + Send + Sync + use<> {
+        let reservation = Reservation {
+            budget: Arc::clone(self),
+            id: self.reserve(0, false),
+            pressure: false,
+            shared: None,
+            exclusive: None,
+        };
+        move |bytes| reservation.grow(u64::try_from(bytes).unwrap_or(u64::MAX))
+    }
+
     fn release_objects(&self, bytes: u64) {
         if self.fits_with(bytes) {
             return;
@@ -356,6 +371,19 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
+    fn grow(&self, bytes: u64) -> Result<(), RiftError> {
+        let mut held = self.budget.reservations();
+        let used = (self.budget.used)();
+        let pending = held.observe(used);
+        if used.saturating_add(pending).saturating_add(bytes) > self.budget.limit {
+            return errors::core::server_memory_limit().fail();
+        }
+        if let Some((_, remaining)) = held.pending.iter_mut().find(|(id, _)| Some(*id) == self.id) {
+            *remaining = remaining.saturating_add(bytes);
+        }
+        Ok(())
+    }
+
     fn end_pressure(&mut self) {
         if self.pressure {
             self.pressure = false;
@@ -412,6 +440,19 @@ mod tests {
         drop(budget.syntax(100).expect("shared parsing resumes"));
         assert_eq!(reserved(), 0);
         assert!(budget.reservations().pending.is_empty());
+    }
+
+    #[test]
+    fn staged_listings_share_room_until_the_comparison_ends() -> Result<(), RiftError> {
+        let budget = Arc::new(MemoryBudget::new(100).with_usage(|| 10));
+        let first = budget.listing();
+        let second = budget.listing();
+        first(50)?;
+        second(40)?;
+        assert!(second(1).is_err());
+        drop(first);
+        second(50)?;
+        Ok(())
     }
 
     #[tokio::test]

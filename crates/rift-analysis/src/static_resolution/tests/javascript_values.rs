@@ -238,8 +238,11 @@ fn javascript_imports_follow_the_extension_mode_of_their_file() {
 fn a_type_written_for_a_field_comes_before_the_class_its_value_constructs() {
     const DECLARED: &str = "class Base { pulse() {} } class Bus extends Base { pulse() {} }
         class Other { pulse() {} } interface Shape { pulse(): void }
-        interface Holder { bus: Bus } type Both = Bus | Other;
+        interface Holder { bus: Bus; loose: any } type Both = Bus | Other;
         interface Special extends Bus {} export { Bus };
+        type Top = unknown; type K = 'loose'; type Key = 'bus';
+        type Loose = any; type Pulsing = { pulse(): void };
+        class Overriding extends Bus { pulse() {} }
         class Rail extends Base { pulse() {} } declare function mix<T>(base: T): T;
         interface ViaOmit extends Omit<Bus, 'extra'> {} class ViaCall extends mix(Bus) {}
         type BusLike = Bus & { size?: number }; interface ViaAlias extends BusLike {}
@@ -250,6 +253,17 @@ fn a_type_written_for_a_field_comes_before_the_class_its_value_constructs() {
         ("!: any", None),
         ("?: unknown", None),
         (": Bus | any", None),
+        (": Bus | Loose", None),
+        (": Holder['loose']", None),
+        (": Holder[K]", None),
+        (": Holder[Key]", Some("Bus")),
+        (": Bus & Top", Some("Bus")),
+        (": Bus | Top", None),
+        (": Bus & Loose", None),
+        (" /* note */ : any", None),
+        (": Pulsing | Other", Some("Pulsing")),
+        (": Overriding | Other", Some("Overriding")),
+        (": Rail | Other", Some("Rail")),
         (": { pulse(): void }", None),
         (": () => Bus | Other", None),
         (": string | Other", None),

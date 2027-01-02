@@ -2915,3 +2915,27 @@ fn a_relative_ambient_module_in_a_script_augments_nothing() {
         "{found:?}"
     );
 }
+
+#[test]
+fn local_object_arguments_and_returned_keys_keep_their_enclosing_address() {
+    let source = r"export const stream = new ReadableStream({ pull(controller) {} });
+        export function make() { return { held: true, 'x.y': 1 }; }
+        declare global { interface Window { held: string } }";
+    let (found, _) = ambient_prepared(
+        &rift_protocol::identity::SymbolNamespace::Local,
+        None,
+        source,
+    );
+    let anchors = &found.anchors["buffer.d.ts"];
+    for suffix in [
+        "#stream/pull",
+        "#make/held",
+        "#make/x.y",
+        "#global/Window/held",
+    ] {
+        assert!(
+            anchors.values().any(|id| id.as_str().ends_with(suffix)),
+            "{suffix}: {anchors:?}"
+        );
+    }
+}

@@ -281,13 +281,6 @@ impl GraphDataset {
         };
         let decided = !query.names_local_graph() || settled();
         let predicates = query.admission().predicates.as_ref().filter(|_| decided);
-        let read = |graph: &oxrdf::NamedNode| {
-            predicates.is_none_or(|read| {
-                self.triples()
-                    .quads_for_graph_name(graph)
-                    .any(|fact| read.contains(&fact.predicate))
-            })
-        };
         let most = self.limits().resolutions_max();
         let limits = self.limits();
         let expired = AtomicBool::new(false);
@@ -306,24 +299,65 @@ impl GraphDataset {
         let evaluator = budget.bound(evaluator, query.separators());
         let named_local = query.names_local_graph();
         let outcome = query_thread::run(watch, || {
-            let query = query.for_evaluation()?;
-            match Resolutions::settled(self.choices(), most, &query, |query, graphs| {
-                self.evaluate_here(&evaluator, query, graphs, &checkpoint, named_local)
-            }) {
+            let evaluated = query.for_evaluation()?;
+            match Resolutions::settled(
+                self.choices(),
+                most,
+                &evaluated,
+                &cancellation.0,
+                || checkpoint.observe(),
+                |query, graphs| {
+                    self.evaluate_here(&evaluator, query, graphs, &checkpoint, named_local)
+                },
+            ) {
                 Ok(Some(answer)) => return Ok(Ok(Ok(answer))),
                 Err(error) => return Ok(Err(error)),
                 Ok(None) => {}
             }
-            let shared = SharedCandidates::of(self.choices(), read);
-            let resolutions = Resolutions::of(&shared, most);
+            let read = |graph: &oxrdf::NamedNode| {
+                if !decided {
+                    return Ok(true);
+                }
+                for fact in self.triples().quads_for_graph_name(graph) {
+                    checkpoint.observe()?;
+                    if predicates.is_none_or(|read| read.contains(&fact.predicate))
+                        && (!query.is_exact() || query.reads_candidate(&fact))
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            let shared = match SharedCandidates::scan(self.choices(), read, || checkpoint.observe())
+            {
+                Ok(shared) => shared,
+                Err(error) => return Ok(Err(error)),
+            };
+            let resolutions = Resolutions::of(&shared, most, &cancellation.0);
+            if let Err(error) = checkpoint.observe() {
+                return Ok(Err(error));
+            }
+            let query = evaluated;
             Ok::<_, RiftError>(match resolutions {
                 Ok(resolutions) => resolutions.answer(&query, |query, graphs| {
                     self.evaluate_here(&evaluator, query, graphs, &checkpoint, named_local)
                 }),
                 Err(reason) => {
                     let token = &cancellation.0;
-                    row_choices::answer(self, &query, &shared, &evaluator, token, &checkpoint)
-                        .map(|table| table.map(GraphAnswer::Solutions).ok_or(reason))
+                    row_choices::exact_answer(self, &query, &shared, &evaluator, token, &checkpoint)
+                        .and_then(|answer| match answer {
+                            Some(answer) => Ok(Ok(answer)),
+                            None if query.is_exact() => Ok(Err(reason)),
+                            None => row_choices::answer(
+                                self,
+                                &query,
+                                &shared,
+                                &evaluator,
+                                token,
+                                &checkpoint,
+                            )
+                            .map(|table| table.map(GraphAnswer::Solutions).ok_or(reason)),
+                        })
                 }
             })
         })??;
@@ -399,12 +433,26 @@ struct Checkpoint<'a> {
 }
 
 impl Checkpoint<'_> {
+    fn scratch(&self, bytes: usize) -> Result<(), Failure> {
+        if !self.budget.scratch(bytes) {
+            return Err(Failure::Evaluation(QueryEvaluationError::Cancelled));
+        }
+        self.observe()
+    }
+
+    fn retain(&self, bytes: usize) -> Result<(), Failure> {
+        if !self.budget.retain(bytes) {
+            return Err(Failure::Evaluation(QueryEvaluationError::Cancelled));
+        }
+        self.observe()
+    }
+
     /// Fails as cancelled once the deadline passed or a string crossed its bound.
     fn observe(&self) -> Result<(), Failure> {
         if self.deadline.is_some_and(|end| Instant::now() >= end) {
             self.expired.store(true, Ordering::Relaxed);
         }
-        if self.expired.load(Ordering::Relaxed) || self.budget.crossing().is_some() {
+        if self.expired.load(Ordering::Relaxed) || self.budget.cancelled() {
             return Err(Failure::Evaluation(QueryEvaluationError::Cancelled));
         }
         Ok(())

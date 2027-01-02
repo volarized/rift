@@ -417,6 +417,7 @@ impl RiftMcp {
         let read = self
             .inventory_within_budget(resolved, &engines, &inventory, deadline)
             .await?;
+        super::retained::EngineTargetReads::offer(resolved, &read);
         acquired.admit_inventory(&read)?;
         // Physical usages come from the reference inventory. Stream captured facts as
         // well only when the query also selects their relations or original records.

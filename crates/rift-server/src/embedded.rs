@@ -433,7 +433,7 @@ fn captured_python_runtime(
 pub(crate) fn python_standard_library(
     root: &Path,
     path: &rift_core::ProjectPath,
-) -> Option<(rift_protocol::read::RuntimeIdentity, Arc<str>)> {
+) -> Option<(rift_protocol::read::RuntimeIdentity, Arc<str>, PathBuf)> {
     with_tree(root, |tree, _| {
         let Some((runtime, environment)) = tree.runtime.as_ref() else {
             return Ok(None);
@@ -471,7 +471,11 @@ pub(crate) fn python_standard_library(
         if u64::try_from(source.as_str().len()).map_or(true, |length| length > bound) {
             return Ok(None);
         }
-        Ok(Some((runtime.clone(), Arc::from(source.as_str()))))
+        Ok(Some((
+            runtime.clone(),
+            Arc::from(source.as_str()),
+            environment.as_std_path().to_path_buf(),
+        )))
     })
     .ok()
     .flatten()
@@ -2309,7 +2313,7 @@ mod tests {
         assert!(!planned, "a planned panic in {}", root.display());
     }
 
-    fn plan_panics(root: &Path, count: u64) {
+    pub(super) fn plan_panics(root: &Path, count: u64) {
         lock_recovered(&PLANNED_PANICS).insert(root.to_path_buf(), count);
     }
 
@@ -2718,15 +2722,51 @@ mod runtime_tests {
     fn captured_python_runtime_keeps_exact_version_and_original_stub() {
         let tree = environment("CPython", "3.12.3");
         let path = rift_core::ProjectPath::new("builtins.pyi").expect("stub path");
-        let (runtime, source) =
+        let (runtime, source, environment) =
             python_standard_library(tree.path(), &path).expect("observed runtime");
         assert_eq!(runtime.runtime, "cpython");
         assert_eq!(runtime.version, "3.12.3");
         assert!(source.contains("def len("));
         assert_eq!(
             python_standard_library(tree.path(), &path),
-            Some((runtime, source))
+            Some((runtime, source, environment))
         );
+    }
+
+    #[test]
+    fn retained_stub_checks_the_recorded_environment_without_an_engine_answer() {
+        use crate::callee::{CalleeFile, CalleeRoots, NamedCallee, callee_file};
+        let tree = environment("CPython", "3.12.3");
+        let root = tree.path().canonicalize().expect("root");
+        let uri = "vendored://stdlib/builtins.pyi".parse().expect("stub URI");
+        let call = NamedCallee {
+            provider: rift_protocol::read::EdgeProvider::Engine,
+            name: "len",
+            uri: &uri,
+            position: lsp_types::Position {
+                line: 0,
+                character: 0,
+            },
+            encoding: PositionEncoding::Utf8,
+        };
+        let caller = rift_protocol::read::SymbolAddress::parse("rift://symbol/python/app#hello")
+            .expect("caller");
+        let CalleeFile::Package(target) =
+            callee_file(&CalleeRoots::default(), &[&root], &caller, call).expect("callee")
+        else {
+            panic!("expected stub")
+        };
+        let marker = root.join(".venv/pyvenv.cfg");
+        let unchanged = std::fs::read_to_string(&marker).expect("runtime");
+        std::fs::write(&marker, &unchanged).expect("touch runtime");
+        tests::plan_panics(&root, 1);
+        assert!(target.captured_source_is_current(&root));
+        std::fs::write(&marker, unchanged.replace("3.12.3", "3.12.4")).expect("change runtime");
+        assert!(!target.captured_source_is_current(&root));
+        assert!(matches!(
+            with_tree(&root, |_, _| Ok(())),
+            Err(AnswerRefusal::Lost(_))
+        ));
     }
 
     #[test]

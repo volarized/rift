@@ -88,7 +88,7 @@ impl Entries {
         true
     }
 
-    fn remove(&mut self, key: &Key) {
+    pub(super) fn remove(&mut self, key: &Key) {
         if let Some(held) = self.records.remove(key) {
             self.count = self
                 .count

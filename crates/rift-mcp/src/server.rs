@@ -3135,10 +3135,12 @@ impl RiftMcp {
             checkouts,
             activities,
         } = others;
+        let listing = self.lanes.memory.listing();
         self.run_comparison("contribution comparison", params, move |params, awaited| {
             let _held = (comparing, activities);
             let ended = || awaited.is_cancelled();
-            let reads = rift_server::ComparedReads::beside(&current, &checkouts, deadline.asked());
+            let reads = rift_server::ComparedReads::beside(&current, &checkouts, deadline.asked())
+                .with_listing(&listing);
             rift_server::local_change(&root, params, reads, limits, &ended)
         })
         .await
@@ -3271,6 +3273,7 @@ impl RiftMcp {
             checkouts,
             activities,
         } = others;
+        let listing = self.lanes.memory.listing();
         let answer = self
             .run_comparison(
                 "revision comparison read",
@@ -3279,7 +3282,8 @@ impl RiftMcp {
                     let _held = (comparing, activities);
                     let (params, ended) = ((&params, rows), || awaited.is_cancelled());
                     let reads =
-                        rift_server::ComparedReads::beside(&current, &checkouts, deadline.asked());
+                        rift_server::ComparedReads::beside(&current, &checkouts, deadline.asked())
+                            .with_listing(&listing);
                     rift_server::search_change(&root, params, change, reads, limits, &ended)
                 },
             )
@@ -4660,6 +4664,7 @@ impl RiftMcp {
         let cache = self.lanes.content_cache();
         let publication = Arc::clone(&resolved.published.reads);
         let configuration = resolved.published.configuration.file_state.clone();
+        let memory = Arc::clone(&self.lanes.memory);
         let lane = self.lanes.read.clone();
         let stopping = self.validation.cancellation.clone();
         let policy = Arc::clone(&self.validation.commit_policy);
@@ -4702,6 +4707,7 @@ impl RiftMcp {
                         (&cancelled, &|| {
                             files.fetch_add(1, Ordering::Relaxed);
                         }),
+                        &memory.listing(),
                     )
                 };
                 let reads = match reads {

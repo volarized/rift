@@ -313,7 +313,7 @@ pub(crate) trait GrammarRules {
         parent: &str,
     ) -> Option<String> {
         self.container_name(syntax_element, text)
-            .map(|name| qualify(self.qualification_separator(), parent, &name))
+            .map(|name| self.qualified_name(parent, &name))
     }
 
     /// Byte offset where the visited syntax element's whole declaration starts,
@@ -372,6 +372,11 @@ pub(crate) trait GrammarRules {
 
     /// The separator qualified names join with, such as `::`.
     fn qualification_separator(&self) -> &'static str;
+
+    /// The internal name of one declaration under its containing scope.
+    fn qualified_name(&self, parent: &str, name: &str) -> String {
+        qualify(self.qualification_separator(), parent, name)
+    }
 
     /// What the rows of a top-level statement depend on outside it, for a walk that is kept;
     /// `None` when every walk covers the whole file.
@@ -780,11 +785,7 @@ fn qualified_symbol(
         .collect();
     Ok(SyntaxSymbol {
         declaration_ordinal: 0,
-        qualified_name: qualify(
-            rules.qualification_separator(),
-            qualification,
-            &declaration.name,
-        ),
+        qualified_name: rules.qualified_name(qualification, &declaration.name),
         container: (!qualification.is_empty()).then(|| qualification.to_owned()),
         name: declaration.name,
         kind: declaration.kind,

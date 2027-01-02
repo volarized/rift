@@ -82,3 +82,90 @@ async fn incoming_references(configuration: &str, provider: &str) -> TestResult 
     server_task.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn embedded_standard_library_edges_follow_the_selected_environment() -> TestResult {
+    const HELLO: &str = "rift://symbol/python/app#hello";
+    const DUMPS: &str = "rift://symbol/python/json#dumps";
+    let marker = |root: &std::path::Path, version: &str| {
+        std::fs::write(
+            root.join(".venv/pyvenv.cfg"),
+            format!(
+                "home = {}\nimplementation = CPython\nversion_info = {version}\n",
+                root.join("base/bin").display()
+            ),
+        )
+    };
+    let (directory, client, task) = workspace_client::served_prepared_workspace(
+        &[
+            (
+                "app.py",
+                "import json\n\ndef hello():\n    module = json\n    return module.dumps({})\n",
+            ),
+            (
+                "pyproject.toml",
+                "[project]\nname='app'\nversion='0.1.0'\n[tool.ty.environment]\npython='.venv'\n",
+            ),
+            ("base/bin/python3.12", ""),
+        ],
+        Some(format!(
+            "[source]\nexclude=['.venv/**','base/**']\n{CONFIGURATION}"
+        )),
+        |root| {
+            for path in [
+                "base/lib/python3.12",
+                "base/Lib",
+                "base/bin/Lib",
+                ".venv/lib/python3.12/site-packages",
+                ".venv/Lib/site-packages",
+            ] {
+                std::fs::create_dir_all(root.join(path)).expect("Python environment");
+            }
+            marker(root, "3.12.3").expect("runtime marker");
+        },
+    )
+    .await?;
+    let edges = |symbol: &str, direction: &str| {
+        tool_request("edges", &json!({"symbol":symbol, "direction":direction}))
+    };
+    let out = call_retrying_acceptance(&client, edges(HELLO, "out")).await?;
+    assert!(
+        out["symbols"][0]["edges"]["out"]["items"]
+            .as_array()
+            .is_some_and(|items| items
+                .iter()
+                .any(|item| item["symbol"] == DUMPS && item["kind"] == "calls")),
+        "{out}"
+    );
+    let incoming = call_retrying_acceptance(&client, edges(DUMPS, "in")).await?;
+    let caller = &incoming["symbols"][0]["edges"]["in"]["items"][0];
+    assert_eq!(caller["symbol"], HELLO, "{incoming}");
+    assert_eq!(caller["path"], "app.py", "{incoming}");
+    assert_eq!(caller["at"][0]["line"], 5, "{incoming}");
+    let wrong =
+        call_retrying_acceptance(&client, edges("rift://symbol/python/json#dumsp", "in")).await?;
+    assert!(
+        wrong["symbols"][0]["closest"]
+            .as_array()
+            .is_some_and(|names| !names.is_empty()),
+        "{wrong}"
+    );
+    marker(directory.path(), "3.12.3")?;
+    let unchanged = call_retrying_acceptance(&client, edges(DUMPS, "in")).await?;
+    assert_eq!(
+        unchanged["symbols"][0]["edges"]["in"]["items"][0]["symbol"], HELLO,
+        "{unchanged}"
+    );
+    marker(directory.path(), "3.12.4")?;
+    let changed = call_retrying_acceptance(&client, edges(DUMPS, "in")).await?;
+    assert!(
+        !changed["symbols"][0]["edges"]["in"]["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["symbol"] == HELLO)),
+        "{changed}"
+    );
+    assert!(!changed.to_string().contains("3.12.3"), "{changed}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}

@@ -16,6 +16,8 @@ use rift_protocol::read::{ReadWarning, ResultOrder, SearchHit, SourceAddress};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
+mod sparse;
+
 /// As [`super::local_change`], for a caller that waits for the whole answer.
 fn whole_change(
     root: &Path,
@@ -3128,7 +3130,7 @@ fn selected_side<'a>(
     current: &'a ReadService,
     limits: WorkspaceIndexLimits,
 ) -> Result<Side<'a>, RiftError> {
-    let selected = SelectedSide::resolve(root, selector, current.into(), limits)?;
+    let selected = SelectedSide::resolve(root, selector, current.into(), limits, &|| false)?;
     let paths = selected.identities.keys().cloned().collect();
     selected.read(current.into(), limits, &paths, false, &|| false)
 }

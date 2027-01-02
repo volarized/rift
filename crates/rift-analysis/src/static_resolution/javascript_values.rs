@@ -38,7 +38,7 @@ impl<'source> Index<'source> {
                 return self.javascript_call_result(file, range, work);
             }
             if file.members.contains_key(&range) {
-                return self.javascript_held_class(file, range, None, work);
+                return self.javascript_held_class(file, range, None, member, work);
             }
             let binding = file.javascript_binding_at(range).or_else(|| {
                 let name = file.text(range)?.trim();

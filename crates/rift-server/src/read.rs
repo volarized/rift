@@ -1450,6 +1450,7 @@ impl ReadService {
             history,
             (cache, rift_index::SnapshotDocumentation::Collected),
             (&|| false, &|| {}),
+            &|_| Ok(()),
         )
     }
 
@@ -1481,6 +1482,7 @@ impl ReadService {
         history: HistoryConfiguration,
         (cache, documentation): (WorkspaceContentCache, rift_index::SnapshotDocumentation),
         (cancelled, file_read): (&(dyn Fn() -> bool + Sync), &(dyn Fn() + Sync)),
+        listing: &dyn Fn(usize) -> Result<(), RiftError>,
     ) -> Result<Self, RiftError> {
         rift_index::validate_project_owner(&owner)?;
         let repository = Repository::open(root)?;
@@ -1502,6 +1504,7 @@ impl ReadService {
                     history,
                     (cache, documentation),
                     (cancelled, file_read),
+                    listing,
                 );
             }
             Some(rev) => {
@@ -1523,6 +1526,7 @@ impl ReadService {
             history,
             (cache, documentation),
             (cancelled, file_read),
+            listing,
         )
     }
 
@@ -1554,6 +1558,7 @@ impl ReadService {
         history: HistoryConfiguration,
         (cache, documentation): (WorkspaceContentCache, rift_index::SnapshotDocumentation),
         (cancelled, file_read): (&(dyn Fn() -> bool + Sync), &(dyn Fn() + Sync)),
+        listing: &dyn Fn(usize) -> Result<(), RiftError>,
     ) -> Result<Self, RiftError> {
         let index = WorkspaceIndex::at_revision_with_owner_and_cache(
             (repository, owner),
@@ -1569,6 +1574,7 @@ impl ReadService {
             },
             (cache, documentation),
             (cancelled, cancelled),
+            listing,
         )?;
         let tree_revision = index.tree_revision();
         Ok(Self {

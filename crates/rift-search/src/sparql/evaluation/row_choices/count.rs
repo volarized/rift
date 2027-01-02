@@ -107,7 +107,7 @@ fn without(choices: &BTreeSet<Choice>, places: &BTreeSet<usize>) -> BTreeSet<Cho
 
 /// Groups the solutions that a shared IRI ties together. One that every choice allows is a
 /// group of its own.
-fn tied(solutions: Vec<Counted>) -> Vec<Vec<Counted>> {
+pub(super) fn tied(solutions: Vec<Counted>) -> Vec<Vec<Counted>> {
     let is_free = |choices: &BTreeSet<Choice>| choices.contains(&Choice::new());
     let mut parents = BTreeMap::<usize, usize>::new();
     for (choices, _) in solutions.iter().filter(|(choices, _)| !is_free(choices)) {

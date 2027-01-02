@@ -1720,6 +1720,34 @@ impl<'source> Index<'source> {
         kind: ImportKind,
         work: &mut Work,
     ) -> Option<&File<'source>> {
+        let imported = self.javascript_specifier_target(file, module, kind, work)?;
+        // Apply the target format after every route, including paths and package maps.
+        // Type-only lookups do not execute the destination.
+        if matches!(kind, ImportKind::Dynamic | ImportKind::Require)
+            && imported.language == Some(ShippedLanguage::JavaScript)
+        {
+            let path = imported.document.path.as_str();
+            let mode = self.javascript.mode(path, work);
+            if kind == ImportKind::Require && mode != ModuleMode::CommonJs {
+                return None;
+            }
+            if mode == ModuleMode::CommonJs {
+                super::replay::record_module_form(path);
+                if imported.facts.has_javascript_module_syntax() {
+                    return None;
+                }
+            }
+        }
+        Some(imported)
+    }
+
+    fn javascript_specifier_target(
+        &self,
+        file: &File<'source>,
+        module: ByteRange,
+        kind: ImportKind,
+        work: &mut Work,
+    ) -> Option<&File<'source>> {
         let current = file.document.path.as_str();
         let specifier = file.text(module)?;
         if let Some(mapped) =

@@ -1163,7 +1163,7 @@ fn candidate_read(
         missing,
         MissingSymbols::Explained | MissingSymbols::WithLibraries
     ) {
-        reads.explain_missing(&mut symbols)?;
+        reads.explain_missing_cancellable(&mut symbols, &|| ended.is_cancelled())?;
     }
     reads.place_sources(&mut symbols);
     warnings.extend(reads.moving_sources());

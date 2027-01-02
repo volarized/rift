@@ -53,6 +53,7 @@ pub(super) struct ExpressionBudget {
     bytes_max: usize,
     computed_max: usize,
     computed: Arc<AtomicUsize>,
+    temporary: Arc<AtomicUsize>,
     crossing: Arc<AtomicU8>,
     token: CancellationToken,
 }
@@ -70,6 +71,7 @@ impl ExpressionBudget {
             bytes_max: limits.expression_bytes_max(),
             computed_max: limits.computed_bytes_max(),
             computed: Arc::new(AtomicUsize::new(0)),
+            temporary: Arc::new(AtomicUsize::new(0)),
             crossing: Arc::new(AtomicU8::new(UNCROSSED)),
             token,
         }
@@ -112,6 +114,36 @@ impl ExpressionBudget {
                     })
                 })
             })
+    }
+
+    // Only the query thread allocates scratch. Nested probes release their own
+    // allocations while leaving live outer rows and retained counters charged.
+    pub(super) fn scope(&self) -> impl Drop + '_ {
+        struct Scope<'a>(&'a ExpressionBudget, usize);
+        impl Drop for Scope<'_> {
+            fn drop(&mut self) {
+                let end = self.0.temporary.swap(self.1, Ordering::Relaxed);
+                self.0.computed.fetch_sub(end - self.1, Ordering::Relaxed);
+            }
+        }
+        Scope(self, self.temporary.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn scratch(&self, bytes: usize) -> bool {
+        if !self.retain(bytes) {
+            return false;
+        }
+        self.temporary.fetch_add(bytes, Ordering::Relaxed);
+        true
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.token.is_cancelled() || self.crossing().is_some()
+    }
+
+    /// Charges retained query state against the existing total computed-byte budget.
+    pub(super) fn retain(&self, bytes: usize) -> bool {
+        self.admits(0, bytes)
     }
 
     /// Calls the built-in `function` when its most bytes fit both bounds, charging them to the

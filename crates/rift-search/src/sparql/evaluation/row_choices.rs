@@ -21,9 +21,46 @@ use super::{Checkpoint, Failure, GraphTerm, SolutionTable};
 use crate::sparql::dataset::GraphDataset;
 use crate::sparql::query::GraphQuery;
 use crate::sparql::resolution::SharedCandidates;
+use aggregate::counter::{Counts, Support, increment, key_bytes};
 use count::most_together;
 use facts::{Choice, ChosenFacts, EveryCandidate, Matched};
 use row_query::{JoinCheck, RowQuery, branch_variable};
+
+mod aggregate;
+mod presence;
+
+/// VALUES has no spelling for a blank node. Refuse the plan when a result
+/// would lose its RDF identity on the way to the outer solution modifiers.
+fn ground_rows(
+    rows: Vec<Vec<Option<Term>>>,
+) -> Option<Vec<Vec<Option<spargebra::term::GroundTerm>>>> {
+    rows.into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|value| match value {
+                    None => Some(None),
+                    Some(Term::NamedNode(node)) => Some(Some(node.into())),
+                    Some(Term::Literal(literal)) => Some(Some(literal.into())),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+pub(super) fn exact_answer(
+    dataset: &GraphDataset,
+    query: &GraphQuery,
+    shared: &SharedCandidates<'_>,
+    evaluator: &QueryEvaluator,
+    token: &CancellationToken,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Option<super::GraphAnswer>, Failure> {
+    match aggregate::answer(dataset, query, shared, evaluator, token, checkpoint)? {
+        Some(answer) => Ok(Some(answer)),
+        None => presence::answer(dataset, query, shared, evaluator, token, checkpoint),
+    }
+}
 
 #[cfg(test)]
 mod comparison;
@@ -53,7 +90,10 @@ pub(super) fn answer(
     if RowQuery::of(query, &HashSet::new()).is_none() {
         return Ok(None);
     }
-    let facts = ChosenFacts::of(dataset, query, shared, token).map_err(Failure::Evaluation)?;
+    let facts = ChosenFacts::charged(dataset, query, shared, token, &|bytes| {
+        checkpoint.budget.retain(bytes)
+    })
+    .map_err(Failure::Evaluation)?;
     let Some(facts) = facts else {
         return Ok(None);
     };
@@ -154,14 +194,19 @@ fn allowed_rows(
             .iter()
             .map(|position| position.and_then(value).cloned())
             .collect::<Vec<_>>();
-        let place = *places.entry(row).or_insert_with_key(|row| {
-            rows.push(AllowedRow::new(row, facts));
-            rows.len() - 1
-        });
+        let place = match places.entry(row) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                checkpoint.retain(2048 + key_bytes(entry.key()))?;
+                rows.push(AllowedRow::new(entry.key(), facts));
+                *entry.insert(rows.len() - 1)
+            }
+        };
         if !query.distinct || rows[place].always.is_none() {
+            checkpoint.retain(std::mem::size_of::<usize>())?;
             order.push(place);
         }
-        rows[place].meet(choices, facts, query.distinct);
+        rows[place].meet(&choices, facts, query.distinct, checkpoint)?;
     }
     let mut terms = vec![Vec::new(); rows.len()];
     for (row, place) in places {
@@ -182,7 +227,7 @@ fn allowed_rows(
             }
         };
     }
-    Ok(Some(sliced(facts, query, &order, rows, &terms)))
+    sliced(facts, query, &order, rows, &terms, checkpoint).map(Some)
 }
 
 /// The rows in `order` within the outer slice, each with the candidates it holds under.
@@ -192,7 +237,8 @@ fn sliced(
     order: &[usize],
     mut rows: Vec<AllowedRow>,
     terms: &[Vec<Option<Term>>],
-) -> SolutionTable {
+    checkpoint: &Checkpoint<'_>,
+) -> Result<SolutionTable, Failure> {
     let size = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
     let mut table = SolutionTable {
         variables: query
@@ -218,9 +264,13 @@ fn sliced(
             skipped -= 1;
             continue;
         }
+        checkpoint.retain(key_bytes(&terms[*place]))?;
         let candidates = row.candidates(&terms[*place], facts);
         if !candidates.is_empty() {
-            table.candidates.insert(table.rows.len(), candidates);
+            checkpoint.retain(facts::candidate_bytes(candidates.iter().copied()))?;
+            table
+                .candidates
+                .insert(table.rows.len(), candidates.into_iter().cloned().collect());
         }
         let values = terms[*place].iter();
         table.rows.push(
@@ -229,7 +279,7 @@ fn sliced(
                 .collect(),
         );
     }
-    table
+    Ok(table)
 }
 
 /// One distinct row, and what the choices that allow it have in common.
@@ -237,7 +287,7 @@ struct AllowedRow {
     /// How often the row is still to be given.
     left: usize,
     /// How many solutions give the row, by the choices that allow each of them.
-    solutions: BTreeMap<BTreeSet<Choice>, usize>,
+    solutions: Counts,
     /// What every choice that allows the row keeps; `None` before the first one.
     always: Option<Choice>,
     /// The candidates the row holds under, at each shared IRI it names.
@@ -256,41 +306,56 @@ impl AllowedRow {
     }
 
     /// Adds one solution that gives this row under each of `choices`.
-    fn meet(&mut self, choices: BTreeSet<Choice>, facts: &ChosenFacts, distinct: bool) {
-        for choice in &choices {
+    fn meet(
+        &mut self,
+        choices: &Support,
+        facts: &ChosenFacts,
+        distinct: bool,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<(), Failure> {
+        for choice in choices {
             match &mut self.always {
                 Some(always) => always.retain(|place, kept| choice.get(place) == Some(kept)),
-                always => *always = Some(choice.clone()),
+                always => {
+                    checkpoint.retain(choice.len().saturating_mul(128))?;
+                    *always = Some(choice.clone());
+                }
             }
             for (place, held) in &mut self.named {
-                match choice.get(place) {
-                    Some(kept) => {
-                        held.insert(*kept);
+                if let Some(kept) = choice.get(place) {
+                    if held.insert(*kept) {
+                        checkpoint.retain(128)?;
                     }
-                    None => held.extend(0..facts.candidates[*place].len()),
+                } else {
+                    let count = facts.candidates[*place].len();
+                    if held.len() < count {
+                        checkpoint.retain((count - held.len()).saturating_mul(128))?;
+                        held.extend(0..count);
+                    }
                 }
             }
         }
         if !distinct {
-            *self.solutions.entry(choices).or_default() += 1;
+            increment(&mut self.solutions, choices, checkpoint)?;
         }
+        Ok(())
     }
 
     /// The candidates the row holds under: those it is met with at the shared IRIs it names, and
     /// those that every choice allowing it keeps.
-    fn candidates(
+    fn candidates<'facts>(
         &self,
         row: &[Option<Term>],
-        facts: &ChosenFacts,
-    ) -> BTreeSet<OccurrenceCandidate> {
+        facts: &'facts ChosenFacts,
+    ) -> BTreeSet<&'facts OccurrenceCandidate> {
         let named = self.named.iter();
         let named = named.flat_map(|(place, kept)| kept.iter().map(move |kept| (place, kept)));
         let mut found = named
             .chain(self.always.iter().flatten())
-            .map(|(place, kept)| facts.candidates[*place][*kept].clone())
+            .map(|(place, kept)| &facts.candidates[*place][*kept])
             .collect::<BTreeSet<_>>();
         let alike = named_iris(row).filter_map(|iri| facts.alike.get(iri));
-        found.extend(alike.flatten().cloned());
+        found.extend(alike.flatten());
         found
     }
 }

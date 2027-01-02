@@ -842,6 +842,83 @@ fn a_standard_library_address_answers_its_library_not_an_empty_result() -> TestR
     Ok(())
 }
 
+#[test]
+fn python_library_versions_recheck_both_project_marker_spellings() -> TestResult {
+    for version in ["version", "version_info"] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::write(root.join("main.py"), "def main(): pass\n")?;
+        std::fs::create_dir(root.join(".venv"))?;
+        let marker = root.join(".venv/pyvenv.cfg");
+        std::fs::write(&marker, format!("{version} = 3.11.4\n"))?;
+        let service = build(root)?;
+        let request = serde_json::from_value(serde_json::json!({
+            "fqdn": "rift://symbol/python/json#loads"
+        }))?;
+        let read = || -> TestResult<Option<String>> {
+            let answer = service.symbol_candidates(&request, &service.local_context()?)?;
+            Ok(answer.library.ok_or("Python library")?.version)
+        };
+        assert_eq!(read()?.as_deref(), Some("3.11.4"));
+        std::fs::write(&marker, format!("{version} = 3.12.1\n"))?;
+        assert_eq!(read()?, None);
+        std::fs::write(&marker, format!("{version} = 3.11.4\n"))?;
+        assert_eq!(read()?.as_deref(), Some("3.11.4"));
+    }
+    Ok(())
+}
+
+#[test]
+fn one_cancellable_marker_observation_per_missing_library_batch() -> TestResult {
+    use crate::dependency::FILE_OPENS;
+    use rift_protocol::configuration::ByteSize;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    std::fs::write(root.join("main.py"), "def main(): pass\n")?;
+    std::fs::create_dir(root.join(".venv"))?;
+    let marker = root.join(".venv/pyvenv.cfg");
+    let pin = "implementation = CPython\nversion = 3.11.4\n";
+    std::fs::write(&marker, pin)?;
+    let mut service = build(root)?;
+    service.dependency_configuration.collection.pin_size =
+        ByteSize::from_bytes(u64::try_from(pin.len())?);
+    let context = service.local_context()?;
+    let mut answers = Vec::new();
+    for name in ["loads", "dumps", "load", "dump"] {
+        let request = serde_json::from_value(serde_json::json!({
+            "fqdn": format!("rift://symbol/python/json#{name}")
+        }))?;
+        answers.push(service.held_symbol_candidates(&request, &context)?);
+    }
+    let before = FILE_OPENS.get();
+    service.explain_missing(&mut answers)?;
+    assert_eq!(FILE_OPENS.get() - before, 1);
+    assert!(answers.iter().all(|answer| {
+        answer
+            .library
+            .as_ref()
+            .and_then(|library| library.version.as_deref())
+            == Some("3.11.4")
+    }));
+
+    std::fs::write(&marker, format!("{pin}\n"))?;
+    service.explain_missing(&mut answers)?;
+    assert_eq!(FILE_OPENS.get() - before, 2);
+    assert!(answers.iter().all(|answer| {
+        answer
+            .library
+            .as_ref()
+            .is_some_and(|library| library.version.is_none())
+    }));
+    let ended = service
+        .explain_missing_cancellable(&mut answers, &|| true)
+        .expect_err("cancelled library read");
+    assert_eq!(ended.slug(), errors::server::read_cancelled::SLUG);
+    assert_eq!(FILE_OPENS.get() - before, 2);
+    Ok(())
+}
+
 // The edges of a library symbol are its uses in the project. Without a use the address names
 // its library, and a misspelled address of the project the closest symbols.
 #[test]
@@ -2148,6 +2225,7 @@ fn state_service(
             rift_index::SnapshotDocumentation::LeftOut,
         ),
         (&|| false, &|| {}),
+        &|_| Ok(()),
     )?)
 }
 

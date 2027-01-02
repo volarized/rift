@@ -1619,13 +1619,8 @@ impl Kinds {
     fn literal_subscript<'tree>(&self, element: Node<'tree>, source: &str) -> Option<Node<'tree>> {
         let key = element.child_by_field_id(self.index)?;
         if key.kind_id() == self.number_literal && !key.has_error() {
-            let value = text(key, source)?;
-            // A decimal integer up to `Number.MAX_SAFE_INTEGER` names the property it writes.
-            // Any other form, as `0x10` or `1e3`, names another text.
-            let canonical = value == "0" || !value.starts_with('0');
-            let exact = value.parse::<u64>().ok()? <= 9_007_199_254_740_991;
-            return (canonical && exact && value.bytes().all(|byte| byte.is_ascii_digit()))
-                .then_some(key);
+            crate::ecmascript::ecmascript_property_name(text(key, source)?)?;
+            return Some(key);
         }
         crate::ecmascript::literal_property_fragment(key, self.string_literal, source)
     }

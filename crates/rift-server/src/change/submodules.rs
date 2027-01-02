@@ -53,8 +53,15 @@ pub(super) fn compare(
     let mut changes = Vec::new();
     let mut closed = BTreeSet::new();
     let mut built = None;
+    let mut left_missing = super::sparse::MissingFolders::new(&before.root);
+    let mut right_missing = super::sparse::MissingFolders::new(&after.root);
     for path in paths {
         go_on(cancelled)?;
+        if before.outside_sparse_checkout(path, after, &mut left_missing)
+            || after.outside_sparse_checkout(path, before, &mut right_missing)
+        {
+            continue;
+        }
         let (left, right) = (Child::of(before, path), Child::of(after, path));
         let is_moved = left.commit != right.commit;
         if !is_moved && left.is_as_recorded() && right.is_as_recorded() {

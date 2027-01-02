@@ -2521,13 +2521,13 @@ const DYNAMIC_IMPORT_CONFIGS: [(Option<&str>, bool); 7] = [
     (Some(r#"{"compilerOptions":{"module":"node20"}}"#), true),
     (
         Some(r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#),
-        false,
+        true,
     ),
     (
         Some(r#"{"compilerOptions":{"moduleResolution":"node10"}}"#),
         false,
     ),
-    (None, false),
+    (None, true),
 ];
 
 #[test]
@@ -2620,7 +2620,7 @@ fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
 }
 
 #[test]
-fn javascript_dynamic_imports_from_commonjs_follow_configured_loader() {
+fn javascript_dynamic_imports_from_commonjs_use_the_esm_loader() {
     let source = concat!(
         "const loaded = import('./leaf.js'); import('./leaf'); import('./folder');\n",
         "function load() { return import(`./other.mjs`); }\n",
@@ -2633,7 +2633,7 @@ fn javascript_dynamic_imports_from_commonjs_follow_configured_loader() {
         ("folder/index.js", "export const value = 2;"),
         ("other.mjs", "export const value = 3;"),
     ];
-    for (config, dynamic_esm) in DYNAMIC_IMPORT_CONFIGS {
+    for (config, _) in DYNAMIC_IMPORT_CONFIGS {
         let metadata = config.map(|config| ("tsconfig.json", config));
         let result = resolution("javascript", &sources, metadata.as_slice());
         let imports = result
@@ -2659,16 +2659,14 @@ fn javascript_dynamic_imports_from_commonjs_follow_configured_loader() {
             "'./leaf.js'",
             "rift://symbol/javascript/leaf",
         )];
-        if dynamic_esm {
-            expected.extend([
-                ("main.cjs", "'./leaf.js'", "rift://symbol/javascript/leaf"),
-                (
-                    "main.cjs",
-                    "`./other.mjs`",
-                    "rift://symbol/javascript/other",
-                ),
-            ]);
-        }
+        expected.extend([
+            ("main.cjs", "'./leaf.js'", "rift://symbol/javascript/leaf"),
+            (
+                "main.cjs",
+                "`./other.mjs`",
+                "rift://symbol/javascript/other",
+            ),
+        ]);
         assert_eq!(found, expected, "{config:?}: {:?}", labelled(&result));
         for edge in imports {
             assert_eq!(
@@ -2699,14 +2697,14 @@ fn javascript_dynamic_imports_apply_static_package_and_workspace_importer_guards
         let sources = [
             (importer, source),
             ("control.mjs", "import('#leaf'); import('workspace-leaf');"),
-            ("leaf.js", "export const value = 1;"),
+            ("leaf.mjs", "export const value = 1;"),
             ("packages/leaf/index.mjs", "export const value = 2;"),
         ];
-        for (config, dynamic_esm) in DYNAMIC_IMPORT_CONFIGS {
+        for (config, reads_exports) in DYNAMIC_IMPORT_CONFIGS {
             let mut metadata = vec![
                 (
                     "package.json",
-                    r##"{"name":"fixture","version":"1.0.0","type":"commonjs","imports":{"#leaf":"./leaf.js"},"workspaces":["packages/*"],"dependencies":{"workspace-leaf":"workspace:*"}}"##,
+                    r##"{"name":"fixture","version":"1.0.0","type":"commonjs","imports":{"#leaf":"./leaf.mjs"},"workspaces":["packages/*"],"dependencies":{"workspace-leaf":"workspace:*"}}"##,
                 ),
                 (
                     "packages/leaf/package.json",
@@ -2740,10 +2738,9 @@ fn javascript_dynamic_imports_apply_static_package_and_workspace_importer_guards
                     "rift://symbol/javascript/packages/leaf/index",
                 ),
             ];
-            if dynamic_esm
-                || language == rift_syntax::ShippedLanguage::TypeScript
-                    && config != Some(r#"{"compilerOptions":{"moduleResolution":"node10"}}"#)
-            {
+            // Node10 uses folder lookup and reads neither private imports
+            // nor package exports.
+            if language == rift_syntax::ShippedLanguage::JavaScript || reads_exports {
                 expected.push((importer, "'#leaf'", "rift://symbol/javascript/leaf"));
                 expected.push((
                     importer,

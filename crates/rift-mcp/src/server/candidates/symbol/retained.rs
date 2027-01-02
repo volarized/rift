@@ -80,7 +80,7 @@ impl RiftMcp {
         answer: &mut rift_protocol::mcp_edges::EdgesResult,
     ) {
         let missing = answer.symbols.iter_mut();
-        let mut missing = missing
+        let missing = missing
             .filter(|symbol| symbol.pagination.total == 0)
             .collect::<Vec<_>>();
         if missing.is_empty() {
@@ -88,6 +88,10 @@ impl RiftMcp {
         }
         let requests = missing.iter().map(|symbol| params.candidate(&symbol.fqdn));
         let requests = requests.collect::<Vec<_>>();
+        let libraries = missing
+            .iter()
+            .map(|symbol| symbol.library.is_some())
+            .collect::<Vec<_>>();
         let capture = Arc::clone(&resolved.published.engine_inventory);
         let checked = EngineTargetReads::checks();
         let kept = self
@@ -95,14 +99,35 @@ impl RiftMcp {
             .read
             .run("kept edge declarations", move || {
                 let kept = capture.targets.select(&requests).current(&checked);
-                Ok(kept.records().cloned().collect::<Vec<_>>())
+                let mut closest = Vec::new();
+                for (request, library) in requests.iter().zip(libraries) {
+                    let mut names = Vec::new();
+                    if library {
+                        let nearby = capture.targets.nearby(request);
+                        let current = capture.targets.select(&nearby).current(&checked);
+                        for candidate in nearby {
+                            if current
+                                .records()
+                                .any(|record| record.address == candidate.fqdn)
+                            {
+                                names.push(candidate.fqdn);
+                            }
+                        }
+                    }
+                    closest.push(names);
+                }
+                Ok((kept.records().cloned().collect::<Vec<_>>(), closest))
             })
             .await;
-        let Ok(kept) = kept else {
+        let Ok((kept, closest)) = kept else {
             log_unread_records("declarations");
             return;
         };
-        for symbol in &mut missing {
+        for (symbol, names) in missing.into_iter().zip(closest) {
+            if !names.is_empty() {
+                symbol.library = None;
+                symbol.closest = names;
+            }
             let declared = kept.iter().filter(|record| record.address == symbol.fqdn);
             let sources = declared
                 .map(|record| record.source.clone())

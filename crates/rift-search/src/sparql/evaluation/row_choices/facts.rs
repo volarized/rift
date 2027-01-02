@@ -101,12 +101,34 @@ impl ChosenFacts {
     ///
     /// # Errors
     /// Returns `Cancelled` once `token` is cancelled.
+    #[cfg(test)]
     pub(super) fn of(
         dataset: &GraphDataset,
         query: &GraphQuery,
         shared: &SharedCandidates<'_>,
         token: &CancellationToken,
     ) -> Result<Option<Self>, QueryEvaluationError> {
+        Self::charged(dataset, query, shared, token, &|_| true)
+    }
+
+    pub(super) fn charged(
+        dataset: &GraphDataset,
+        query: &GraphQuery,
+        shared: &SharedCandidates<'_>,
+        token: &CancellationToken,
+        retain: &dyn Fn(usize) -> bool,
+    ) -> Result<Option<Self>, QueryEvaluationError> {
+        let bytes = candidate_bytes(
+            shared
+                .told_apart
+                .values()
+                .chain(shared.alike.values().filter(|_| !query.is_exact()))
+                .flatten()
+                .copied(),
+        );
+        if !retain(bytes) {
+            return Err(QueryEvaluationError::Cancelled);
+        }
         let owned = |candidates: &BTreeSet<&OccurrenceCandidate>| {
             candidates.iter().map(|held| (*held).clone()).collect()
         };
@@ -119,6 +141,7 @@ impl ChosenFacts {
             alike: shared
                 .alike
                 .iter()
+                .filter(|_| !query.is_exact())
                 .map(|(symbol, candidates)| (symbol.clone(), owned(candidates)))
                 .collect(),
             needs: HashMap::new(),
@@ -130,6 +153,9 @@ impl ChosenFacts {
         let triples = dataset.triples();
         let read = query.admission().predicates.as_ref();
         for (position, (set, graph)) in shared.read.iter().enumerate() {
+            if !retain(256 + graph.as_str().len()) {
+                return Err(QueryEvaluationError::Cancelled);
+            }
             facts.graphs.insert((*graph).clone(), position);
             let choice = facts.choice(set);
             for triple in triples.quads_for_graph_name(*graph).map(Triple::from) {
@@ -144,11 +170,28 @@ impl ChosenFacts {
                 if !is_found_again(triples, &triple) {
                     return Ok(None);
                 }
+                if !facts.needs.contains_key(&triple) {
+                    let bytes = 512
+                        + super::super::term_bytes(triple.subject.as_ref().into())
+                        + triple.predicate.as_str().len()
+                        + super::super::term_bytes(triple.object.as_ref());
+                    if !retain(bytes) {
+                        return Err(QueryEvaluationError::Cancelled);
+                    }
+                }
+                if !facts.predicates.contains(&triple.predicate)
+                    && !retain(256 + triple.predicate.as_str().len())
+                {
+                    return Err(QueryEvaluationError::Cancelled);
+                }
                 facts.predicates.insert(triple.predicate.clone());
                 let needs = facts.needs.entry(triple).or_default();
                 if let Some(choice) = &choice
                     && !needs.contains(choice)
                 {
+                    if !retain(256 + choice.len().saturating_mul(128)) {
+                        return Err(QueryEvaluationError::Cancelled);
+                    }
                     needs.push(choice.clone());
                 }
             }
@@ -234,6 +277,28 @@ impl ChosenFacts {
             .flatten()
             .any(|(place, kept)| !self.candidates[*place][*kept].binding.is_empty())
     }
+}
+
+pub(super) fn candidate_bytes<'a>(
+    candidates: impl IntoIterator<Item = &'a OccurrenceCandidate>,
+) -> usize {
+    candidates.into_iter().fold(0usize, |bytes, candidate| {
+        let bindings = candidate
+            .binding
+            .facts()
+            .iter()
+            .fold(0usize, |sum, (key, value)| {
+                sum.saturating_add(256)
+                    .saturating_add(key.len())
+                    .saturating_add(value.len())
+            });
+        bytes
+            .saturating_add(512)
+            .saturating_add(candidate.owner.as_str().len().saturating_mul(2))
+            .saturating_add(candidate.provider.len())
+            .saturating_add(candidate.member.len())
+            .saturating_add(bindings)
+    })
 }
 
 /// Whether the evaluator hands the object of `triple` to a function as it is written. It reads
