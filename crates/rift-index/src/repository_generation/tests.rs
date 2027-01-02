@@ -2095,10 +2095,31 @@ fn structural_scopes_share_seed_locks_and_keep_distinct_policies_independent() -
     let first = view(tmp.path(), &policy)?;
     let same = view(tmp.path(), &policy)?;
     let other = view(tmp.path(), "other selection")?;
-    assert_eq!(first.seed_scope()?, same.seed_scope()?);
-    assert_ne!(first.seed_scope()?, other.seed_scope()?);
+    let wait = super::BusyWait::new(&|| false);
+    assert_eq!(first.seed_scope(&wait)?, same.seed_scope(&wait)?);
+    assert_ne!(first.seed_scope(&wait)?, other.seed_scope(&wait)?);
     let _first = first.claim_commit_seed(&|| false)?;
     let _other = other.claim_commit_seed(&|| false)?;
+    Ok(())
+}
+
+#[test]
+fn commit_seed_stops_waiting_for_a_database_writer_when_cancelled() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = view(tmp.path(), "p")?;
+    let locker = Connection::open(&view.store.path)?;
+    locker.execute_batch("BEGIN IMMEDIATE")?;
+
+    let error = view
+        .claim_commit_seed(&|| true)
+        .expect_err("a cancelled wait ends the commit seed");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::index::workspace_cancelled::SLUG,
+        "{error:?}"
+    );
+    locker.execute_batch("COMMIT")?;
     Ok(())
 }
 
@@ -2821,6 +2842,74 @@ impl super::WorkCapacity for HeldCapacity {
         self.0.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
+}
+
+#[test]
+fn a_one_file_publication_waits_for_another_writer() -> TestResult {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = view(tmp.path(), "p")?;
+    let path = ProjectPath::new("edited")?;
+    let base = published(view.publish(None, None, "before", None, &[put(&path, "before")])?);
+    let locker = Connection::open(&view.store.path)?;
+    locker.execute_batch("BEGIN IMMEDIATE")?;
+
+    std::thread::scope(|scope| -> TestResult {
+        let (release, held) = mpsc::channel();
+        let other_writer = scope.spawn(move || {
+            held.recv().expect("the test signals release");
+            locker.execute_batch("COMMIT")
+        });
+        let (starting, ready) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let (view, path) = (&view, &path);
+        scope.spawn(move || {
+            let edit = || {
+                view.publish(
+                    Some(base.id),
+                    Some(base.id),
+                    "after",
+                    None,
+                    &[put(path, "after")],
+                )
+            };
+            starting.send(()).expect("the test waits for the edit");
+            finished
+                .send(edit())
+                .expect("the test waits for publication");
+        });
+        ready.recv()?;
+        let held_for = Duration::from_millis(200);
+        let started = Instant::now();
+        let early = result.recv_timeout(held_for);
+        // Keep holding for the full interval even if the publication returns early.
+        std::thread::sleep(held_for.saturating_sub(started.elapsed()));
+        release.send(())?;
+        other_writer.join().expect("the other writer exits")?;
+
+        match early {
+            Err(RecvTimeoutError::Timeout) => {
+                let edit = published(result.recv_timeout(Duration::from_secs(5))??);
+                assert_eq!(view.head()?.map(|head| head.id), Some(edit.id));
+                assert_eq!(
+                    view.file(edit.id, path)?.ok_or("edited file")?.source,
+                    "after"
+                );
+            }
+            Ok(Err(error)) => panic!(
+                "the edit ended while the write lock was held: {:?}",
+                std::error::Error::source(&error).map(ToString::to_string)
+            ),
+            Ok(Ok(outcome)) => {
+                panic!("the edit returned while the write lock was held: {outcome:?}")
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    })
 }
 
 /// A second connection holds the database's write lock when a batch begins and releases it

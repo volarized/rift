@@ -6238,12 +6238,12 @@ impl WorkspaceIndex {
 
         if let Some(peer) = view.matching_checkout(revision)?
             && matches!(
-                view.publish_with(
-                    None,
-                    Some(peer.id),
+                view.publish_with_wait(
+                    (None, Some(peer.id)),
                     revision,
                     commit,
                     &[],
+                    &crate::repository_generation::BusyWait::new(progress.1),
                     crate::repository_lexical::mark_ready
                 )?,
                 PublishResult::Published(_)
@@ -6332,12 +6332,12 @@ impl WorkspaceIndex {
             if whole && batches.len() == 1 {
                 return derived
                     .write_batch(batches.pop().expect("single transaction"), |changes| {
-                        view.publish_with(
-                            expected,
-                            parent,
+                        view.publish_with_wait(
+                            (expected, parent),
                             revision,
                             commit,
                             changes,
+                            &wait,
                             crate::repository_lexical::mark_ready,
                         )
                     })

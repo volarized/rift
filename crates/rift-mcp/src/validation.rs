@@ -18433,6 +18433,90 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_repository_edit_lands_after_another_writer_releases_the_lock() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        let first = candidate_declaring(root, 0, "before")?;
+        let index = Arc::new(search_index(&root.join(".git/search")).await?);
+        let cancellation = CancellationToken::new();
+        let _stop = cancellation.clone().drop_guard();
+        let product = super::lexical_double::PRODUCT_VERSION;
+        let collection = WorkerLanes::isolated(1).collection;
+        let lane = LexicalLane::spawn(index, collection.clone(), cancellation, Arc::from(product));
+        lane.request(LexicalWrite::Whole, Arc::clone(&first));
+        tokio::time::timeout(
+            LANE_WAIT_MAX,
+            lane.write_finished(first.reads.tree_revision(), "search"),
+        )
+        .await??;
+
+        let edited = candidate_declaring(root, 1, "edited")?;
+        let policy = super::derivation_revision(product, &edited.configuration);
+        assert!(first.reads.repository_generation(&policy)?.is_some());
+        let database = rift_index::WorkspaceContentCache::repository_database_path(root)?
+            .ok_or("repository database")?;
+        let locker = rusqlite::Connection::open(database)?;
+        locker.execute_batch("BEGIN IMMEDIATE")?;
+
+        let revision = edited.reads.tree_revision();
+        lane.request(
+            LexicalWrite::Paths([ProjectPath::new("lib.rs")?].into_iter().collect()),
+            Arc::clone(&edited),
+        );
+        tokio::time::timeout(LANE_WAIT_MAX, async {
+            loop {
+                let report = lane.commit_report(revision);
+                if report.write == Some("running")
+                    || matches!(report.state, LexicalCommitState::Owed { .. })
+                {
+                    break;
+                }
+                wait_for_lane_poll().await;
+            }
+        })
+        .await?;
+        let ordered = lane.write_finished(revision, "search");
+        tokio::pin!(ordered);
+        let early = tokio::time::timeout(Duration::from_millis(250), ordered.as_mut()).await;
+        let while_locked = lane.commit_state(revision);
+        let missing_while_locked = edited.reads.repository_generation(&policy)?.is_none();
+        let worker = tokio::time::timeout(LANE_WAIT_MAX, collection.operations.acquire()).await??;
+        let memory_symbols = edited.reads.workspace_index().symbols("edited")?;
+        drop(worker);
+        locker.execute_batch("COMMIT")?;
+
+        let reader = match early {
+            Ok(answer) => answer,
+            Err(_elapsed) => tokio::time::timeout(LANE_WAIT_MAX, ordered).await?,
+        };
+        if let Err(error) = reader {
+            // Give the idle lane a turn after unlock, with no second write handed to it.
+            wait_for_lane_poll().await;
+            let after_unlock = lane.commit_state(revision);
+            let missing = edited.reads.repository_generation(&policy)?.is_none();
+            panic!(
+                "ordered reader got {error}; locked state {while_locked:?}; after unlock {after_unlock:?}, edited generation missing: {missing}"
+            );
+        }
+        assert_eq!(while_locked, LexicalCommitState::Committing);
+        assert!(missing_while_locked);
+        assert_eq!(memory_symbols.len(), 1);
+        assert_eq!(lane.commit_state(revision), LexicalCommitState::Settled);
+        let generation = edited
+            .reads
+            .repository_generation(&policy)?
+            .ok_or("edited generation")?;
+        let hits = generation.search_lexical(
+            &rift_ranking::ParsedQuery::parse("edited")?,
+            rift_ranking::QueryPhase::Precise,
+            None,
+        )?;
+        assert!(!hits.matches().is_empty());
+        Ok(())
+    }
+
     /// Hands `write` to `lane` for `published`, and waits under a bound until the store
     /// is stamped with that publication's tree revision.
     async fn committed_through(

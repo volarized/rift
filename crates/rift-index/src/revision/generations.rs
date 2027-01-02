@@ -10,7 +10,7 @@ use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
 
 use super::{RevisionPaths, directory_depth};
 use crate::repository_generation::{
-    GenerationChange, GenerationFile, GenerationHead, RepositoryView, StoredFile,
+    BusyWait, GenerationChange, GenerationFile, GenerationHead, RepositoryView, StoredFile,
 };
 use crate::workspace::{CommittedFile, WorkspaceIndex};
 
@@ -44,6 +44,7 @@ impl WorkspaceIndex {
     ) -> Result<Option<GenerationHead>, RiftError> {
         let view = &view.selecting(visibility);
         let _seed = view.claim_commit_seed(cancelled)?;
+        let wait = BusyWait::new(cancelled);
         let repository = Repository::open(self.root())?;
         let Some(head) = repository.default_branch_head()? else {
             return Ok(None);
@@ -130,12 +131,12 @@ impl WorkspaceIndex {
                 .collect::<Vec<_>>();
             check_cancelled(cancelled)?;
             let position = newest.saturating_sub(i64::try_from(index).unwrap_or(i64::MAX));
-            let next = view.publish_commit_at(&oid, parent, position, &delta)?;
+            let next = view.publish_commit_at_with_wait(&oid, parent, position, &delta, &wait)?;
             prior = Some((revision.clone(), next));
             counted = Some(admitted);
         }
         check_cancelled(cancelled)?;
-        view.retain_commits(&retained)?;
+        view.retain_commits_with_wait(&retained, &wait)?;
         Ok(prior.map(|(_, generation)| generation))
     }
 
@@ -201,7 +202,8 @@ impl WorkspaceIndex {
                     .history_rows(view, generation, &paths, (unit_bytes_max, pool), cancelled)
                     .and_then(|rows| {
                         check_cancelled(cancelled)?;
-                        view.fill_history(generation, &rows)
+                        let wait = BusyWait::new(cancelled);
+                        view.fill_history_with_wait(generation, &rows, &wait)
                     });
                 match written {
                     Ok(count) => filled += count,

@@ -17,8 +17,8 @@ use rusqlite::{OptionalExtension as _, Transaction, params};
 use super::write::Delta;
 use super::{GenerationChange, GenerationHead, LOCK_WAIT_MAX, POLL, PublishResult, RepositoryView};
 
-/// The time each transaction of a staged write may wait for writes of other processes. A
-/// pause holds neither the write turn nor worker capacity.
+/// The time a transaction may spend waiting for another process to release the write lock.
+/// A pause holds neither the write turn nor any worker capacity lent to the view.
 pub(crate) struct BusyWait<'a> {
     cancelled: &'a dyn Fn() -> bool,
     #[cfg(test)]
@@ -46,8 +46,7 @@ impl<'a> BusyWait<'a> {
         Ok(())
     }
 
-    /// Gives the next transaction the whole time again, once one went through. A failed
-    /// wait loses every transaction before it, so only a writer that never yields ends one.
+    /// Gives the next transaction the whole time again once this attempt finishes.
     pub(super) fn passed(&self) {
         self.left.set(LOCK_WAIT_MAX);
     }
@@ -69,7 +68,7 @@ impl<'a> BusyWait<'a> {
             rift_tracing::debug!(
                 component = "index",
                 operation = "index.repository_commit",
-                "a staged write waits for another process that writes the repository index"
+                "a write waits for another process that writes the repository index"
             );
         }
         std::thread::sleep(POLL.min(left));
@@ -177,7 +176,7 @@ impl RepositoryView {
         files: usize,
         wait: &BusyWait<'_>,
     ) -> Result<Option<StagedGeneration>, RiftError> {
-        let started = self.staged_transaction("stage checkout generation", wait, |tx| {
+        let started = self.transaction("stage checkout generation", wait, |tx| {
             if self.current(tx)?.map(|head| head.id) != expected {
                 return Ok(None);
             }
@@ -226,7 +225,7 @@ impl RepositoryView {
             if (wait.cancelled)() {
                 return rift_error::errors::index::workspace_cancelled().fail();
             }
-            let released = self.staged_transaction("release staged lexical rows", wait, |tx| {
+            let released = self.transaction("release staged lexical rows", wait, |tx| {
                 crate::repository_lexical::release_projections(tx, PROJECTIONS_PER_TRANSACTION)
             })?;
             if released < PROJECTIONS_PER_TRANSACTION {
@@ -263,7 +262,7 @@ impl StagedGeneration {
     /// Only after every part of an edit has committed can a search use it.
     pub(crate) fn expose_edit(&self, wait: &BusyWait<'_>) -> Result<bool, RiftError> {
         self.view
-            .staged_transaction("publish edited search rows", wait, |tx| {
+            .transaction("publish edited search rows", wait, |tx| {
                 Ok(tx.execute(
                     "UPDATE repo_stages SET edited=?2 WHERE generation=?1",
                     params![self.id, self.revision],
@@ -302,8 +301,7 @@ impl StagedGeneration {
             )?;
             Ok(true)
         };
-        self.view
-            .staged_transaction("stage generation rows", wait, write)
+        self.view.transaction("stage generation rows", wait, write)
     }
 
     /// Makes the staged generation this checkout's head, with `apply` in the same
@@ -354,7 +352,7 @@ impl StagedGeneration {
         };
         let result = self
             .view
-            .staged_transaction("publish staged generation", wait, publish)?;
+            .transaction("publish staged generation", wait, publish)?;
         if due {
             crate::compaction::Folds::schedule(&self.view.store);
         }
