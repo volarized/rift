@@ -30,6 +30,18 @@ const FILL_WAIT_MAX: Duration = Duration::from_secs(30);
 /// The poll interval a test re-reads the store at while it waits.
 const FILL_POLL: Duration = Duration::from_millis(50);
 
+fn local_workspace(
+    root: &Path,
+) -> TestResult<(
+    Arc<crate::storage::WorkspaceIdentity>,
+    &'static rift_protocol::identity::SymbolNamespace,
+)> {
+    Ok((
+        Arc::new(crate::storage::WorkspaceIdentity::open(root)?),
+        &rift_protocol::identity::SymbolNamespace::Local,
+    ))
+}
+
 /// A committed workspace: `beacon` introduced, then grown, under `rift_toml`.
 fn committed_workspace(rift_toml: &str) -> TestResult<tempfile::TempDir> {
     let directory = tempfile::tempdir()?;
@@ -90,13 +102,10 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
     // The store's tables are created off the runtime first, so the open below only reads
     // them and records on this thread, where the test's recorder captures it.
     lane_store(root, ANALYZER_A)?;
-    let opened = OpenedStore::open_with_owner(
-        (root, &rift_protocol::identity::SymbolNamespace::Local),
-        &configuration,
-        &history,
-        ANALYZER_A,
-    )()
-    .ok_or("a committed workspace opens its history store")?;
+    let opened =
+        OpenedStore::open_with_owner(local_workspace(root)?, &configuration, &history, ANALYZER_A)(
+        )
+        .ok_or("a committed workspace opens its history store")?;
     Ok(HistoryTask {
         first_index: None,
         writer: Arc::new(super::StoreWriter::unserved().0),
@@ -151,12 +160,9 @@ fn opened_under_capture(root: &Path) -> TestResult<(Option<OpenedStore>, LogDrai
     let configuration = ConfigurationState::accept(root);
     let history = configuration.history_configuration();
     let (recorder, drain) = rift_tracing::ScopedRecorder::builder().install()?;
-    let opened = OpenedStore::open_with_owner(
-        (root, &rift_protocol::identity::SymbolNamespace::Local),
-        &configuration,
-        &history,
-        ANALYZER_A,
-    )();
+    let opened =
+        OpenedStore::open_with_owner(local_workspace(root)?, &configuration, &history, ANALYZER_A)(
+        );
     drop(recorder);
     Ok((opened, drain))
 }
@@ -251,7 +257,7 @@ async fn a_served_sync_pass_holds_every_selected_revision_across_worktrees() -> 
 
     let configuration = ConfigurationState::accept(root);
     let opened = OpenedStore::open_with_owner(
-        (root, &rift_protocol::identity::SymbolNamespace::Local),
+        local_workspace(root)?,
         &configuration,
         &configuration.history_configuration(),
         ANALYZER_A,
@@ -288,7 +294,7 @@ async fn a_pass_beside_another_filler_counts_the_held_revisions_within_its_bound
     let task = history_task(root, None)?;
     let configuration = ConfigurationState::accept(root);
     let opened = OpenedStore::open_with_owner(
-        (root, &rift_protocol::identity::SymbolNamespace::Local),
+        local_workspace(root)?,
         &configuration,
         &configuration.history_configuration(),
         ANALYZER_A,
@@ -1494,7 +1500,7 @@ fn a_workspace_removed_before_its_store_opens_leaves_the_lane_off_and_warns() ->
     let configuration = ConfigurationState::accept(&root);
     let history = configuration.history_configuration();
     let opening = OpenedStore::open_with_owner(
-        (&root, &rift_protocol::identity::SymbolNamespace::Local),
+        local_workspace(&root)?,
         &configuration,
         &history,
         ANALYZER_A,
@@ -2094,7 +2100,7 @@ fn a_served_pass_goes_on_past_a_commit_it_cannot_analyze() -> TestResult {
     let task = history_task(root, None)?;
     let configuration = ConfigurationState::accept(root);
     let opened = OpenedStore::open_with_owner(
-        (root, &rift_protocol::identity::SymbolNamespace::Local),
+        local_workspace(root)?,
         &configuration,
         &configuration.history_configuration(),
         ANALYZER_A,
@@ -2233,5 +2239,66 @@ async fn a_prune_uses_the_writer_returned_by_the_fill() -> TestResult {
     assert_eq!(answered.await??.revisions, 1);
     assert!(held.is_some());
     assert!(off_the_runtime(|| store.filler())?.is_none());
+    Ok(())
+}
+
+/// A Git replacement after dispatch must not receive the old checkout's history rows.
+#[test]
+fn removal_round_two_history_cannot_open_a_replacement_index() -> TestResult {
+    let main = committed_workspace("")?;
+    git(
+        main.path(),
+        &["worktree", "add", "-q", "--detach", "agent-a"],
+    );
+    let root = main.path().join("agent-a");
+    let configuration = ConfigurationState::accept(&root);
+    let opening = OpenedStore::open_with_owner(
+        local_workspace(&root)?,
+        &configuration,
+        &configuration.history_configuration(),
+        ANALYZER_A,
+    );
+    let replacement = committed_workspace("")?;
+    fs::remove_file(root.join(".git"))?;
+    fs::rename(replacement.path().join(".git"), root.join(".git"))?;
+    assert!(
+        opening().is_none(),
+        "deferred history opened the replacement's index"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_round_two_served_compaction_cannot_follow_a_replacement() -> TestResult {
+    let main = committed_workspace("")?;
+    git(
+        main.path(),
+        &["worktree", "add", "-q", "--detach", "agent-a"],
+    );
+    let root = main.path().join("agent-a");
+    let server =
+        crate::RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let replacement = committed_workspace("")?;
+    let path = replacement.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        rift_index::WorkspaceContentCache::default()
+            .for_workspace(&path)
+            .map(drop)
+    })
+    .await??;
+    let result = server
+        .compact_served(&|step| {
+            if step == rift_protocol::lock::IndexCompactStep::Repository {
+                fs::remove_file(root.join(".git")).expect("unlink the admitted checkout");
+                fs::rename(replacement.path().join(".git"), root.join(".git"))
+                    .expect("install another repository");
+            }
+        })
+        .await;
+    drop(server);
+    assert!(
+        result.is_err(),
+        "compaction followed the replacement repository: {result:?}"
+    );
     Ok(())
 }

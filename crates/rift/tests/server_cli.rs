@@ -927,7 +927,7 @@ fn a_detached_start_keeps_info_records_off_its_terminal_and_in_the_server_log() 
         !terminal.contains("detached server spawned") && !terminal.contains(" INFO "),
         "the command's terminal carries no info record: {terminal:?}"
     );
-    let server_log = fs::read_to_string(stderr_file_path(root))?;
+    let server_log = fs::read_to_string(stderr_file_path(root)?)?;
     assert!(
         server_log.contains("MCP server ready"),
         "the detached server's stderr keeps its info startup line: {server_log:?}"
@@ -974,7 +974,7 @@ fn start_serves_stop_shuts_down_and_both_repeat_idempotently() -> TestResult {
 
     // The detached server's stderr lands in the workspace file the start
     // truncated for it, where its own startup lines are the first content.
-    let stderr = fs::read_to_string(stderr_file_path(root))?;
+    let stderr = fs::read_to_string(stderr_file_path(root)?)?;
     assert!(
         stderr.contains("MCP server ready"),
         "the detached server's stderr file carries its startup line: {stderr:?}"
@@ -3375,7 +3375,7 @@ fn a_one_workspace_window_merges_proxy_stderr_and_falls_back_on_a_store_refusal(
         .write(b"2026-10-05 10:00:00.200Z INFO proxy line\n");
     let refusal = "rift: the log store refused a batch of 3; the log drain keeps it and \
                    retries every 250 ms: database is locked\n";
-    let stderr_file = rift_mcp::stderr_file_path(root);
+    let stderr_file = rift_mcp::stderr_file_path(root)?;
     fs::create_dir_all(
         stderr_file
             .parent()
@@ -3650,7 +3650,7 @@ fn start_reports_a_server_that_exits_before_publishing() -> TestResult {
         !document_path(root).exists(),
         "the failed server published nothing"
     );
-    let recorded = fs::read_to_string(stderr_file_path(root))?;
+    let recorded = fs::read_to_string(stderr_file_path(root)?)?;
     assert!(
         recorded.contains("failed to start"),
         "the stderr file carries the server's refusal: {recorded:?}"
@@ -3769,7 +3769,7 @@ fn a_start_lost_to_a_lingering_shared_lock_spawns_again() -> TestResult {
         RECORD_READ_ATTEMPT_COUNT,
         "the lost election's stderr refusal",
         || {
-            fs::read_to_string(stderr_file_path(root))
+            fs::read_to_string(stderr_file_path(root).ok()?)
                 .ok()
                 .filter(|printed| printed.contains("server_already_serving"))
         },

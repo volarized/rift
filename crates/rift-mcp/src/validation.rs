@@ -1337,6 +1337,8 @@ pub(crate) struct IndexValidation {
     /// read and starts no dependency context read, whose probes nothing would wait for.
     pub(crate) serves_reads: bool,
     initial_preparation: SyncMutex<Option<WorkspaceIndexPreparation>>,
+    /// Configuration edits and queued maintenance retain the admitted stores.
+    pub(crate) workspace: OnceLock<Arc<crate::storage::WorkspaceIdentity>>,
 
     /// The current publication as event classification sees it: the inclusion policy
     /// the index was built under, and the index itself for what it holds. Absent before
@@ -1866,6 +1868,7 @@ impl IndexValidation {
                 paths_max,
                 serves_reads,
                 initial_preparation: SyncMutex::new(None),
+                workspace: OnceLock::new(),
                 published: SyncRwLock::new(None),
                 cancellation: CancellationToken::new(),
                 task: AsyncMutex::new(None),
@@ -3211,6 +3214,7 @@ impl PendingWatcher {
                 )
                 .await?,
         );
+        let root = start.root.clone();
         let mut pending = start;
         let failure = loop {
             let lane = lanes.collection.clone();
@@ -3237,6 +3241,10 @@ impl PendingWatcher {
             };
             match started {
                 Ok(Ok(Ok(running))) => return Some(running),
+                Ok(Ok(Err(_))) if watcher::missing_metadata(&root) => {
+                    validation.cancellation.cancel();
+                    return None;
+                }
                 Ok(Ok(Err(error))) => break error.to_string(),
                 Ok(Err(retry)) => pending = retry,
                 Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
@@ -3386,6 +3394,23 @@ pub(crate) fn report_watch_outcome(
     validation: &IndexValidation,
     outcome: notify::Result<Event>,
 ) {
+    // A worktree can leave before the repository releases its supervisor.
+    // Only the watch of the removed root ends. Its parent still needs the event.
+    let root = roots.canonical();
+    let removed = match &outcome {
+        Ok(event) => {
+            matches!(event.kind, EventKind::Remove(_))
+                && event
+                    .paths
+                    .iter()
+                    .any(|path| path == root || path == &roots.watched)
+        }
+        Err(error) => watcher::path_missing(root, error),
+    };
+    if removed && watcher::missing_metadata(root) {
+        validation.cancellation.cancel();
+        return;
+    }
     let event = match outcome {
         Ok(event) => event,
         Err(error) => {
@@ -3875,7 +3900,7 @@ pub(crate) fn empty_workspace_preparation(
     content_cache: &rift_index::WorkspaceContentCache,
 ) -> Result<(Arc<PublishedWorkspace>, WorkspaceIndexPreparation), RiftError> {
     empty_workspace_preparation_with_owner(
-        (root, &rift_protocol::identity::SymbolNamespace::Local),
+        (root, &rift_protocol::identity::SymbolNamespace::Local, None),
         limits,
         configuration,
         epoch,
@@ -3885,7 +3910,11 @@ pub(crate) fn empty_workspace_preparation(
 
 /// Creates an empty publication under one fixed local owner.
 pub(crate) fn empty_workspace_preparation_with_owner(
-    (root, owner): (&Path, &rift_protocol::identity::SymbolNamespace),
+    (root, owner, state): (
+        &Path,
+        &rift_protocol::identity::SymbolNamespace,
+        Option<PathBuf>,
+    ),
     limits: WorkspaceIndexLimits,
     configuration: ConfigurationState,
     epoch: u64,
@@ -3894,12 +3923,13 @@ pub(crate) fn empty_workspace_preparation_with_owner(
     rift_index::validate_project_owner(owner)?;
     let limits = configuration.index_limits(limits)?;
     let content_cache = scoped_repository_replay(content_cache, owner, &configuration);
-    let preparation = WorkspaceIndexPreparation::new_with_owner(
+    let preparation = WorkspaceIndexPreparation::new_in(
         root,
         owner.clone(),
         limits,
         &configuration.text_inclusion(),
         &configuration.language_file_selections(),
+        state,
     )?
     .with_content_cache(content_cache);
     let index = preparation.empty_snapshot()?;
@@ -6797,6 +6827,11 @@ async fn starting_preparation(
     let current = Arc::clone(&read_published(&context.published).await.current);
     let root = context.root.clone();
     let limits = context.limits;
+    let state = context
+        .validation
+        .workspace
+        .get()
+        .map(|workspace| workspace.state.clone());
     let content_cache = context.lanes.content_cache();
     context
         .lanes
@@ -6812,7 +6847,7 @@ async fn starting_preparation(
                 }
                 let configuration = ConfigurationState::accept(&root);
                 let (_, preparation) = empty_workspace_preparation_with_owner(
-                    (&root, current.reads.workspace_index().namespace()),
+                    (&root, current.reads.workspace_index().namespace(), state),
                     limits,
                     configuration.clone(),
                     current.epoch,
@@ -11698,6 +11733,58 @@ pub(crate) mod tests {
                 "the oversized file stays owed to the next rebuild"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removal_while_the_watcher_waits_ends_only_that_watch() -> TestResult {
+        let parent = tempfile::tempdir()?;
+        let linked = parent.path().join("agent-a");
+        fs::create_dir(&linked)?;
+        let (validation, _events) = IndexValidation::new(100);
+        let pending = super::PendingWatcher::start(&linked, &validation, super::workspace_watcher);
+        fs::remove_dir(&linked)?;
+        let running = pending.settle(&WorkerLanes::isolated(1), &validation).await;
+        assert!(running.is_none());
+        super::accept_rebuild(&validation)?;
+        assert!(validation.cancellation.is_cancelled());
+        Ok(())
+    }
+
+    #[test]
+    fn removal_reported_as_a_missing_watch_path_ends_the_watch() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("agent-a");
+        fs::create_dir(&root)?;
+        let roots = super::WatchRoots::resolve(&root)?;
+        let (validation, _events) = IndexValidation::new(100);
+        fs::remove_dir(&root)?;
+        let error = notify::Error::io_watch(fs::metadata(&root).expect_err("removed root"))
+            .add_path(roots.canonical().to_path_buf());
+        super::report_watch_outcome(&roots, &validation, Err(error));
+        super::accept_rebuild(&validation)?;
+        assert!(validation.cancellation.is_cancelled());
+        Ok(())
+    }
+
+    #[test]
+    fn removal_of_a_watched_root_stops_its_own_supervisor() -> TestResult {
+        let parent = tempfile::tempdir()?;
+        let linked = parent.path().join("agent-a");
+        fs::create_dir(&linked)?;
+        let roots = super::WatchRoots::resolve(&linked)?;
+        let main = super::WatchRoots::resolve(parent.path())?;
+        let (linked_watch, _events) = IndexValidation::new(100);
+        let (main_watch, _main_events) = IndexValidation::new(100);
+        fs::remove_dir(&linked)?;
+        let removed = Event::new(EventKind::Remove(RemoveKind::Folder))
+            .add_path(roots.canonical().to_path_buf());
+        super::report_watch_outcome(&main, &main_watch, Ok(removed.clone()));
+        super::report_watch_outcome(&roots, &linked_watch, Ok(removed));
+        assert!(linked_watch.cancellation.is_cancelled());
+        assert!(!main_watch.cancellation.is_cancelled());
+        super::accept_rebuild(&main_watch)?;
+        super::accept_rebuild(&linked_watch)?;
         Ok(())
     }
 
@@ -17801,6 +17888,59 @@ pub(crate) mod tests {
             cancellation.cancel();
             ended_within_bound(&lane).await?;
         }
+        Ok(())
+    }
+
+    /// Resume the counts writer after Git has emptied a pre-existing .rift
+    /// directory. A live election still permits the write at that point.
+    #[tokio::test]
+    async fn removal_with_git_unlinked_keeps_a_late_publication_outside_the_checkout() -> TestResult
+    {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}")?;
+        rift_history::fixture::commit_all(root, "add source");
+        let parent = tempfile::tempdir()?;
+        let linked = parent.path().join("agent-a");
+        rift_history::fixture::git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().ok_or("worktree path")?,
+                "HEAD",
+            ],
+        );
+        let local = linked.join(".rift");
+        fs::create_dir(&local)?;
+        let election = Arc::new(crate::claim(&linked)?);
+        let target = super::IndexCountsTarget {
+            directory: crate::workspace_state_directory(
+                &linked,
+                &rift_protocol::identity::SymbolNamespace::Local,
+            )?,
+            election: Some(Arc::downgrade(&election)),
+            held: None,
+        };
+        let file = target.directory.join("index-counts.json");
+        let counts = crate::index_management::IndexCounts {
+            revision: "fixture".into(),
+            symbols: 1,
+            edges: 0,
+        };
+        let counted = tokio::spawn(async move { (target, counts) });
+        fs::remove_file(linked.join(".git"))?;
+        for entry in fs::read_dir(&local)? {
+            fs::remove_file(entry?.path())?;
+        }
+        super::write_published_counts(counted).await;
+        fs::remove_dir(&local)
+            .expect("Git must be able to remove the listed state folder after publication");
+        let written: crate::index_management::IndexCounts =
+            serde_json::from_slice(&fs::read(file)?)?;
+        assert_eq!(written.symbols, 1);
         Ok(())
     }
 

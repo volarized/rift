@@ -169,6 +169,7 @@ tree-sitter-rst = "=0.2.0"
 validator = { version = "0.21", features = ["derive"] }
 waitpid-any = "=0.3.1"
 which = "=8.0.6"
+winapi-util = "0.1.11"
 windows-spawn = "=0.1.0"
 windows-sys = { version = "0.59.0", features = ["Win32_Foundation"] }
 tree-sitter = "=0.27.0"

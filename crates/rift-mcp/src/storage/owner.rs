@@ -1,7 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_error::{RiftError, errors};
 use rift_protocol::file_identity::FileStat;
 use rift_protocol::identity::SymbolNamespace;
@@ -10,8 +9,8 @@ use std::sync::Mutex;
 
 /// Selects storage for one existing project root and its fixed local owner.
 ///
-/// The primary project keeps `.rift`. A named project uses a separate directory
-/// keyed by its canonical root and accepted owner.
+/// Linked worktrees keep their state in the common Git directory. A named project
+/// uses a separate directory keyed by its canonical root and accepted owner.
 ///
 /// # Errors
 /// Returns an election storage error when the owner, root, or owner registry cannot
@@ -20,12 +19,19 @@ pub fn workspace_state_directory(
     root: &Path,
     owner: &SymbolNamespace,
 ) -> Result<PathBuf, RiftError> {
-    let canonical = validated_root(root, owner)?;
-    let state = canonical.join(RIFT_STATE_DIRECTORY);
-    if matches!(owner, SymbolNamespace::Local) {
-        return Ok(state);
+    Ok(workspace_location(&validated_root(root, owner)?, owner)?.state)
+}
+
+pub(crate) fn workspace_location(
+    canonical: &Path,
+    owner: &SymbolNamespace,
+) -> Result<super::WorkspaceIdentity, RiftError> {
+    let mut location = super::WorkspaceIdentity::open(canonical)?;
+    if !matches!(owner, SymbolNamespace::Local) {
+        let _lease = location.lease()?;
+        location.state = owner_directory(canonical, owner, &location.state)?;
     }
-    owner_directory(&canonical, owner, &state)
+    Ok(location)
 }
 
 /// The full root and owner identity used by independently stored history.

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use rift_core::constants::{METRICS_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY, VCS_IGNORE_FILE};
-use rift_index::{DatabaseName, DatabasePool, WorkspaceContentCache, WorkspaceDatabase};
+use rift_index::{DatabaseName, DatabasePool, WorkspaceDatabase};
 use rift_tracing::{LogReader, LogStore};
 use tokio::io::AsyncWriteExt as _;
 
@@ -142,6 +142,7 @@ impl RepositoryDatabases {
 /// One serving process's storage handles for a workspace.
 #[derive(Clone, Debug)]
 pub struct WorkspaceStorage {
+    pub(crate) identity: Arc<WorkspaceIdentity>,
     owner: rift_protocol::identity::SymbolNamespace,
     database: Arc<WorkspaceDatabase>,
     logs: Arc<LogStore>,
@@ -164,7 +165,25 @@ impl WorkspaceStorage {
     /// Cancellation may leave the state directory or database file created. A later open
     /// prepares the layout again and never removes the existing file.
     pub async fn open(root: &Path) -> Result<Self, rift_error::RiftError> {
-        Self::open_with_owner(root, None).await
+        let path = root.to_path_buf();
+        let identity = tokio::task::spawn_blocking(move || WorkspaceIdentity::open(&path))
+            .await
+            .map_err(|error| database_failure(DatabaseName::Index.label(), root, error))??;
+        Self::open_admitted(root, Arc::new(identity)).await
+    }
+
+    pub(crate) async fn open_admitted(
+        root: &Path,
+        identity: Arc<WorkspaceIdentity>,
+    ) -> Result<Self, rift_error::RiftError> {
+        Self::open_at(
+            root,
+            identity,
+            None,
+            rift_protocol::identity::SymbolNamespace::Local,
+            None,
+        )
+        .await
     }
 
     /// Opens storage only while this process holds the workspace election.
@@ -181,8 +200,12 @@ impl WorkspaceStorage {
         root: &Path,
         guard: Arc<crate::ElectionGuard>,
     ) -> Result<Self, rift_error::RiftError> {
-        guard.validate_workspace(root)?;
-        Self::open_with_owner(root, Some(guard)).await
+        Self::open_elected_for_owner(
+            root,
+            &rift_protocol::identity::SymbolNamespace::Local,
+            guard,
+        )
+        .await
     }
 
     /// Opens independent storage under the election for a fixed local owner.
@@ -196,25 +219,8 @@ impl WorkspaceStorage {
         owner: &rift_protocol::identity::SymbolNamespace,
         guard: Arc<crate::ElectionGuard>,
     ) -> Result<Self, rift_error::RiftError> {
-        guard.validate_workspace_owner(root, owner)?;
-        let directory = workspace_state_directory(root, owner)?;
-        Self::open_at(root, directory, Some(guard), owner.clone(), None).await
-    }
-
-    /// Opens workspace storage with an owner held by each database thread until it ends.
-    ///
-    pub(crate) async fn open_with_owner(
-        root: &Path,
-        election: Option<Arc<crate::ElectionGuard>>,
-    ) -> Result<Self, rift_error::RiftError> {
-        Self::open_at(
-            root,
-            state_directory(root).await?,
-            election,
-            rift_protocol::identity::SymbolNamespace::Local,
-            None,
-        )
-        .await
+        let identity = guard.validate_workspace_owner(root, owner)?;
+        Self::open_at(root, identity, Some(guard), owner.clone(), None).await
     }
 
     /// Opens workspace metrics and shares the repository's index pool.
@@ -223,9 +229,10 @@ impl WorkspaceStorage {
         election: Arc<crate::ElectionGuard>,
         databases: &RepositoryDatabases,
     ) -> Result<Self, rift_error::RiftError> {
+        let identity = election.validate_workspace(root)?;
         Self::open_at(
             root,
-            state_directory(root).await?,
+            identity,
             Some(election),
             rift_protocol::identity::SymbolNamespace::Local,
             Some(databases),
@@ -235,7 +242,7 @@ impl WorkspaceStorage {
 
     async fn open_at(
         root: &Path,
-        directory: std::path::PathBuf,
+        identity: Arc<WorkspaceIdentity>,
         election: Option<Arc<crate::ElectionGuard>>,
         owner_identity: rift_protocol::identity::SymbolNamespace,
         databases: Option<&RepositoryDatabases>,
@@ -244,22 +251,19 @@ impl WorkspaceStorage {
             let owner: Arc<dyn Send + Sync> = Arc::<crate::ElectionGuard>::clone(guard);
             owner
         });
-        // Before any database exists, so that no `git add` meets one.
-        if let Err(error) = keep_state_out_of_git(&root.join(RIFT_STATE_DIRECTORY)).await {
+        let lease = identity.lease()?;
+        let path = identity.prepare(root).await?;
+        let local = root.join(RIFT_STATE_DIRECTORY);
+        if identity.state.starts_with(&local)
+            && let Err(error) = keep_state_out_of_git(&local).await
+        {
             rift_tracing::warn!(
                 component = "storage",
                 %error,
                 "the state folder has no .gitignore; Git lists its files"
             );
         }
-        let paths = database_paths(root, directory).await?;
-        let path = paths.index;
-        let log_owner: Option<Arc<dyn Send + Sync>> = match &paths.lease {
-            Some(lease) => Some(Arc::new((owner.clone(), Arc::clone(lease)))),
-            None => owner.clone(),
-        };
-        // A failed metrics open answers once its writer released the owner.
-        let logs = open_log_store(&paths.metrics, log_owner, paths.lease).await?;
+        let logs = open_log_store(&identity.state, owner.clone(), lease).await?;
         let opened = async {
             match databases.zip(election.as_ref()) {
                 Some((databases, election)) => databases
@@ -292,6 +296,7 @@ impl WorkspaceStorage {
             }
         };
         Ok(Self {
+            identity,
             owner: owner_identity,
             database,
             logs,
@@ -317,6 +322,8 @@ impl WorkspaceStorage {
         }
         if let Some(election) = &self.election {
             election.validate_workspace_owner(root, owner)?;
+        } else {
+            self.identity.check(root)?;
         }
         Ok(())
     }
@@ -355,31 +362,136 @@ impl WorkspaceStorage {
     /// and no valid `rift.toml`.
     #[must_use]
     pub fn open_logs(root: &Path) -> Option<LogReader> {
-        let local = root.join(RIFT_STATE_DIRECTORY);
-        let (directory, lease) = if cfg!(windows) {
-            let repository = repository_at(root).ok()?;
-            linked_logs::locate(repository.as_ref(), root, &local, false).ok()?
-        } else {
-            (local, None)
-        };
+        let directory = WorkspaceIdentity::open(root).ok()?.state;
+        let lease =
+            rift_index::repository_generation::lease_linked_store(&directory, false).ok()?;
         let path = directory.join(METRICS_DATABASE_FILE_NAME);
         path.exists()
             .then(|| LogReader::new(&path).with_lease(lease))
     }
 }
 
-/// The shared index and the log store are located from the same Git discovery.
-struct DatabasePaths {
-    index: PathBuf,
-    metrics: PathBuf,
-    lease: Option<Arc<std::fs::File>>,
+/// The checkout and both of its storage paths, selected together before any wait.
+#[derive(Debug)]
+pub(crate) struct WorkspaceIdentity {
+    pub(crate) checking: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    pub(crate) path: PathBuf,
+    root: same_file::Handle,
+    git: Option<(PathBuf, same_file::Handle)>,
+    pub(crate) repository: Option<Arc<rift_index::repository_generation::Location>>,
+    pub(crate) state: PathBuf,
 }
 
-fn repository_at(root: &Path) -> Result<Option<rift_history::Repository>, rift_error::RiftError> {
-    match rift_history::Repository::open(root) {
-        Ok(repository) => Ok(Some(repository)),
-        Err(error) if error.slug() == rift_error::errors::history::unversioned::SLUG => Ok(None),
-        Err(error) => Err(error),
+impl WorkspaceIdentity {
+    pub(crate) fn open(root: &Path) -> Result<Self, rift_error::RiftError> {
+        let failure = |error| database_failure(DatabaseName::Index.label(), root, error);
+        let held = same_file::Handle::from_path(root).map_err(failure)?;
+        let path = root.canonicalize().map_err(failure)?;
+        let git = path
+            .ancestors()
+            .map(|dir| dir.join(".git"))
+            .find(|path| path.exists())
+            .map(|path| same_file::Handle::from_path(&path).map(|handle| (path, handle)))
+            .transpose()
+            .map_err(failure)?;
+        let mut state = root.join(RIFT_STATE_DIRECTORY);
+        let repository = if let Some(repo) = rift_history::Repository::discover_for_storage(root)? {
+            // While Git is emptying a nested worktree, discovery can step past
+            // its missing .git file into the enclosing checkout.
+            if repo.root() != repo.worktree_root()
+                && repo.worktree_roots()?.iter().any(|other| {
+                    other != repo.worktree_root()
+                        && other.starts_with(repo.worktree_root())
+                        && repo.root().starts_with(other)
+                })
+            {
+                return Err(failure(std::io::Error::other(
+                    "linked worktree lost its Git entry",
+                )));
+            }
+            let location = rift_index::repository_generation::Location::new(&repo)?;
+            if let Some(linked) = location.linked_state(repo.root()) {
+                state = linked;
+            }
+            Some(Arc::new(location))
+        } else {
+            None
+        };
+        let identity = Self {
+            checking: std::sync::Mutex::default(),
+            path,
+            root: held,
+            git,
+            repository,
+            state,
+        };
+        identity.check(root)?;
+        Ok(identity)
+    }
+
+    pub(crate) fn lease(&self) -> Result<Option<Arc<std::fs::File>>, rift_error::RiftError> {
+        self.check(&self.path)?;
+        rift_index::repository_generation::lease_linked_store(&self.state, true)
+            .map_err(|error| database_failure(DatabaseName::Index.label(), &self.state, error))
+    }
+
+    pub(crate) fn worktree_root(&self) -> Option<&Path> {
+        self.git.as_ref().and_then(|(entry, _)| entry.parent())
+    }
+
+    pub(crate) fn matches(&self, root: &Path) -> bool {
+        same_file::Handle::from_path(root).is_ok_and(|current| current == self.root)
+            && self.git.as_ref().is_none_or(|(entry, held)| {
+                same_file::Handle::from_path(entry).is_ok_and(|current| current == *held)
+            })
+            && self.repository.as_ref().is_none_or(|repo| repo.current())
+    }
+
+    pub(crate) fn check(&self, root: &Path) -> Result<(), rift_error::RiftError> {
+        if self.matches(root) {
+            Ok(())
+        } else {
+            Err(database_failure(
+                DatabaseName::Index.label(),
+                root,
+                std::io::Error::other("workspace changed during admission"),
+            ))
+        }
+    }
+
+    pub(crate) fn compact(
+        &self,
+        progress: &dyn Fn(rift_protocol::lock::IndexCompactStep),
+    ) -> Result<bool, rift_error::RiftError> {
+        self.check(&self.path)?;
+        match &self.repository {
+            Some(repo) => {
+                rift_index::WorkspaceContentCache::compact_in(repo.common_directory(), progress)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn prepare(&self, root: &Path) -> Result<PathBuf, rift_error::RiftError> {
+        self.check(root)?;
+        let index = self.repository.as_ref().map_or_else(
+            || DatabaseName::Index.path(&self.state),
+            |repo| repo.index_path(),
+        );
+        let failure = |error| database_failure(DatabaseName::Index.label(), &index, error);
+        if self.state == root.join(RIFT_STATE_DIRECTORY) {
+            state_directory(root)?;
+        } else {
+            tokio::fs::create_dir_all(&self.state)
+                .await
+                .map_err(failure)?;
+        }
+        if let Some(repo) = &self.repository {
+            tokio::fs::create_dir_all(repo.common_directory().join(RIFT_STATE_DIRECTORY))
+                .await
+                .map_err(failure)?;
+        }
+        Ok(index)
     }
 }
 
@@ -395,11 +507,11 @@ pub(crate) fn configured_pool(root: &Path) -> DatabasePool {
 }
 
 /// The workspace state directory, created when absent.
-async fn state_directory(root: &Path) -> Result<std::path::PathBuf, rift_error::RiftError> {
+fn state_directory(root: &Path) -> Result<(), rift_error::RiftError> {
     let directory = root.join(RIFT_STATE_DIRECTORY);
-    match tokio::fs::create_dir(&directory).await {
-        Ok(()) => Ok(directory),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(directory),
+    match std::fs::create_dir(&directory) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(database_failure(
             DatabaseName::Index.label(),
             &DatabaseName::Index.path(&directory),
@@ -441,13 +553,20 @@ fn database_failure(
 
 /// Writes command diagnostics to the same metrics store a server would use,
 /// without opening its index or taking the workspace election.
-pub(crate) async fn command_logs(root: &Path) -> Result<Arc<LogStore>, rift_error::RiftError> {
-    let directory = state_directory(root).await?;
-    keep_state_out_of_git(&directory)
-        .await
-        .map_err(|error| database_failure(METRICS_DATABASE_FILE_NAME, &directory, error))?;
-    let paths = database_paths(root, directory).await?;
-    open_log_store(&paths.metrics, None, paths.lease).await
+pub(crate) async fn command_logs(
+    identity: &WorkspaceIdentity,
+) -> Result<Arc<LogStore>, rift_error::RiftError> {
+    let root = &identity.path;
+    let lease = identity.lease()?;
+    identity.prepare(root).await?;
+    if identity.state == root.join(RIFT_STATE_DIRECTORY) {
+        keep_state_out_of_git(&identity.state)
+            .await
+            .map_err(|error| {
+                database_failure(METRICS_DATABASE_FILE_NAME, &identity.state, error)
+            })?;
+    }
+    open_log_store(&identity.state, None, lease).await
 }
 
 /// Opens the metrics database, setting aside a corrupt file before creating a new one.
@@ -457,43 +576,14 @@ async fn open_log_store(
     lease: Option<Arc<std::fs::File>>,
 ) -> Result<Arc<LogStore>, rift_error::RiftError> {
     let path = state_directory.join(METRICS_DATABASE_FILE_NAME);
-    LogStore::open(&path, owner)
+    let writer: Option<Arc<dyn Send + Sync>> = match &lease {
+        Some(file) => Some(Arc::new((owner, Arc::clone(file)))),
+        None => owner,
+    };
+    LogStore::open(&path, writer)
         .await
         .map(|store| Arc::new(store.with_lease(lease)))
         .map_err(|error| database_failure(METRICS_DATABASE_FILE_NAME, &path, error))
-}
-
-/// Discover Git once on a blocking thread and prepare the parent folders.
-async fn database_paths(
-    root: &Path,
-    state: PathBuf,
-) -> Result<DatabasePaths, rift_error::RiftError> {
-    let local = DatabaseName::Index.path(&state);
-    let root = root.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let repository = repository_at(&root)
-            .map_err(|error| database_failure(DatabaseName::Index.label(), &state, error))?;
-        let index = repository.as_ref().map_or_else(
-            || DatabaseName::Index.path(&state),
-            WorkspaceContentCache::index_path_in,
-        );
-        let (metrics, lease) = if cfg!(windows) {
-            linked_logs::locate(repository.as_ref(), &root, &state, true)?
-        } else {
-            (state, None)
-        };
-        if let Some(parent) = index.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| database_failure(DatabaseName::Index.label(), &index, error))?;
-        }
-        Ok(DatabasePaths {
-            index,
-            metrics,
-            lease,
-        })
-    })
-    .await
-    .map_err(|error| database_failure(DatabaseName::Index.label(), &local, error))?
 }
 
 #[cfg(test)]
@@ -506,6 +596,36 @@ mod tests {
     };
 
     use super::{RepositoryDatabases, WorkspaceStorage};
+
+    #[test]
+    fn linked_sha256_worktrees_admit_storage_and_live_symbols()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_history::fixture::{commit_all, git};
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        git(root, &["init", "-q", "--object-format=sha256"]);
+        std::fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        commit_all(root, "source");
+        git(
+            root,
+            &["worktree", "add", "-q", "--detach", "linked", "HEAD"],
+        );
+        let linked = root.join("linked").canonicalize()?;
+        assert!(rift_history::Repository::is_linked_worktree(&linked));
+        let identity = super::WorkspaceIdentity::open(&linked)?;
+        assert!(identity.repository.is_none());
+        let index = rift_index::WorkspaceIndex::build(
+            &linked,
+            rift_index::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        assert_eq!(index.symbols("beacon")?.len(), 1);
+        let error = rift_history::Repository::open(&linked).expect_err("history needs SHA-1");
+        assert_eq!(error.slug(), errors::history::object_format::SLUG);
+        Ok(())
+    }
 
     /// Three workspace stores keep one index pool open until the last release, while each
     /// stopped workspace releases its election and each metrics store closes independently.
@@ -534,15 +654,12 @@ mod tests {
             );
             roots.push(std::fs::canonicalize(root)?);
         }
-        let shared = roots[0].join(".git/.rift/linked-logs");
+        let shared = roots[0].join(".git/.rift/linked");
         let mut paths = std::collections::BTreeSet::new();
         for root in &roots[1..] {
             for project in [root.clone(), root.join("docs")] {
                 std::fs::create_dir_all(&project)?;
-                let state = project.join(RIFT_STATE_DIRECTORY);
-                let repository = rift_history::Repository::open(&project)?;
-                let (metrics, _lease) =
-                    super::linked_logs::locate(Some(&repository), &project, &state, true)?;
+                let metrics = super::WorkspaceIdentity::open(&project)?.state;
                 assert!(metrics.starts_with(&shared), "{metrics:?}");
                 assert!(paths.insert(metrics));
             }

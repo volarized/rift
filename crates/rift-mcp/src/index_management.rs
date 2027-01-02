@@ -361,26 +361,31 @@ pub async fn sync_in(
     accept_revisions(max_revisions)?;
     let launch_root = root.to_path_buf();
     let (sync_lock, guard, configuration) = tokio::task::spawn_blocking(move || {
-        let directory = state::state_directory(&launch_root)?;
+        let identity = Arc::new(crate::storage::WorkspaceIdentity::open(&launch_root)?);
+        state::ensure_directory(&identity.state)?;
         let configuration = crate::validation::ConfigurationState::accept(&launch_root);
         if let Err(error) = &configuration.accepted {
             return Err((**error).clone());
         }
-        let sync_lock = Arc::new(state::SyncLock::claim(&directory)?);
-        let guard = Arc::new(crate::election::claim_past_probes(&launch_root)?);
+        identity.check(&launch_root)?;
+        let sync_lock = Arc::new(state::SyncLock::claim(&identity.state)?);
+        let guard = Arc::new(crate::election::claim_location(
+            identity,
+            crate::election::lock_past_probes,
+        )?);
         Ok::<_, RiftError>((sync_lock, guard, configuration))
     })
     .await
     .map_err(|error| unavailable("prepare index sync", error))??;
     let storage = WorkspaceStorage::open_elected(root, guard).await?;
-    let history_root = root.to_path_buf();
+    let workspace = Arc::clone(&storage.identity);
     let history_lock = Arc::clone(&sync_lock);
     let cancellation = CancellationToken::new();
     let _cancel = cancellation.clone().drop_guard();
     let history = tokio::task::spawn_blocking(move || {
         let _lock = history_lock;
         history::sync(
-            &history_root,
+            &workspace,
             &configuration,
             (mode, max_revisions),
             &cancellation,
@@ -452,8 +457,8 @@ pub fn spawn_sync(
 ///
 /// # Errors
 /// Reports another sync holding the lock or an unreadable state directory.
-pub(crate) fn claim_sync(root: &Path) -> Result<state::SyncLock, RiftError> {
-    state::SyncLock::claim(&state::state_directory(root)?)
+pub(crate) fn claim_sync(directory: &Path) -> Result<state::SyncLock, RiftError> {
+    state::SyncLock::claim(directory)
 }
 
 /// What a prune removed, and the size of the repository index before and after.
@@ -482,8 +487,15 @@ pub async fn log_prune_skips(
     root: &Path,
     skipped: &std::collections::BTreeMap<PathBuf, String>,
 ) -> Result<(), RiftError> {
-    state::state_directory(root)?;
-    let store = crate::storage::command_logs(root).await?;
+    let identity = crate::storage::WorkspaceIdentity::open(root)?;
+    if identity.repository.is_none() {
+        return Err(unavailable(
+            "log skipped worktrees",
+            "the checkout is no longer available",
+        ));
+    }
+    state::ensure_directory(&identity.state)?;
+    let store = crate::storage::command_logs(&identity).await?;
     let retention = crate::logs_configuration(root).retention_records;
     let now = i64::try_from(unix_millis(std::time::SystemTime::now())).unwrap_or(i64::MAX);
     let records = skipped
@@ -516,7 +528,7 @@ pub(crate) fn prune_stopped() -> RiftError {
 
 pub(crate) async fn prune_served(
     lane: &crate::blocking::ReadLane,
-    root: PathBuf,
+    workspace: Arc<crate::storage::WorkspaceIdentity>,
     stop: CancellationToken,
     mut job: crate::index_prune::PruneJob,
 ) -> Result<(Pruned, crate::index_prune::PruneJob), RiftError> {
@@ -532,7 +544,8 @@ pub(crate) async fn prune_served(
             let report = |action: &str, counts| {
                 crate::served_jobs::locked(&status).progress = Some((action.to_owned(), counts));
             };
-            let target = job.target(&root)?;
+            workspace.check(&workspace.path)?;
+            let target = job.target(&workspace.path)?;
             let pruned = job.run.prune_with(
                 &target,
                 &|visited, total| report("checking worktree history", Some((visited, total))),
@@ -599,16 +612,15 @@ pub async fn compact(
     progress(IndexCompactStep::Repository);
     let (steps, mut received) = tokio::sync::mpsc::unbounded_channel();
     let work = tokio::task::spawn_blocking(move || {
-        let directory = state::state_directory(&root)?;
         let guard = Arc::new(crate::election::claim_past_probes(&root)?);
-        let shared =
-            rift_index::WorkspaceContentCache::compact_repository_with_progress(&root, &|step| {
-                let _ = steps.send(step);
-            })?;
+        let identity = guard.validate_workspace(&root)?;
+        let shared = identity.compact(&|step| {
+            let _ = steps.send(step);
+        })?;
         let path = if shared {
             None
         } else {
-            let path = rift_index::DatabaseName::Index.path(&directory);
+            let path = rift_index::DatabaseName::Index.path(&identity.state);
             state::regular_file(&path)?.then_some(path)
         };
         if path.is_none() && !shared {

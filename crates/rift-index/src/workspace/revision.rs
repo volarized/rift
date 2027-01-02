@@ -85,6 +85,7 @@ impl std::fmt::Display for WorkspaceRevision {
 pub(crate) struct RevisionLineage {
     origin: u64,
     serials: Mutex<Serials>,
+    _lease: Option<Arc<std::fs::File>>,
 }
 
 /// Where one lineage is in its serials.
@@ -107,8 +108,12 @@ static RECORD: Mutex<()> = Mutex::new(());
 impl RevisionLineage {
     /// The lineage of the store under `root`: the origin `.rift/tree-origin` records, or a
     /// new random origin, recorded there when the state directory exists.
+    #[cfg(test)]
     pub(crate) fn open(root: &Path) -> Arc<Self> {
-        let directory = root.join(RIFT_STATE_DIRECTORY);
+        Self::open_in(root.join(RIFT_STATE_DIRECTORY), None)
+    }
+
+    fn open_in(directory: PathBuf, lease: Option<Arc<std::fs::File>>) -> Arc<Self> {
         let path = directory.join(ORIGIN_FILE);
         let origin = fs::read_to_string(&path)
             .ok()
@@ -124,6 +129,7 @@ impl RevisionLineage {
         let start = now.max(recorded_serial(&directory, now));
         Arc::new(Self {
             origin,
+            _lease: lease,
             serials: Mutex::new(Serials {
                 last: start,
                 // The first serial reaches this limit, so the first publication reserves
@@ -139,6 +145,7 @@ impl RevisionLineage {
         let start = now_micros();
         Arc::new(Self {
             origin: random_u64(),
+            _lease: None,
             serials: Mutex::new(Serials {
                 last: start,
                 limit: start,
@@ -319,22 +326,48 @@ impl ReadProof {
 /// repository whose Git index names the files it reads.
 #[derive(Clone, Debug)]
 pub(crate) struct IndexLineage {
+    external_state: Option<Arc<Path>>,
     revisions: Arc<RevisionLineage>,
     git: Option<Arc<GitIndexSource>>,
 }
 
 impl IndexLineage {
-    /// The lineage of the store under `root`, with the repository that versions it.
-    pub(crate) fn open(root: &Path) -> Self {
-        Self {
-            revisions: RevisionLineage::open(root),
+    /// Standalone builds have no server election to supply the checkout's state.
+    pub(crate) fn state(root: &Path) -> Result<PathBuf, RiftError> {
+        let local = root.join(RIFT_STATE_DIRECTORY);
+        let Some(repo) = rift_history::Repository::discover_for_storage(root)? else {
+            return Ok(local);
+        };
+        Ok(crate::repository_generation::Location::new(&repo)?
+            .linked_state(repo.root())
+            .unwrap_or(local))
+    }
+
+    /// The revision records can live outside the checkout Git removes.
+    pub(crate) fn open_in(root: &Path, state: Option<PathBuf>) -> Result<Self, RiftError> {
+        let state = match state {
+            Some(elected) => elected,
+            None => Self::state(root)?,
+        };
+        let lease = crate::repository_generation::lease_linked_store(&state, state.is_dir())
+            .map_err(|error| {
+                errors::index::workspace_filesystem()
+                    .path(&state)
+                    .source(error)
+                    .error()
+            })?;
+        Ok(Self {
+            external_state: (state != root.join(RIFT_STATE_DIRECTORY))
+                .then(|| Arc::from(state.as_path())),
+            revisions: RevisionLineage::open_in(state, lease),
             git: GitIndexSource::open(root).map(Arc::new),
-        }
+        })
     }
 
     /// A lineage no store records and no repository backs.
     pub(crate) fn detached() -> Self {
         Self {
+            external_state: None,
             revisions: RevisionLineage::detached(),
             git: None,
         }
@@ -350,7 +383,15 @@ impl IndexLineage {
 
     /// The context for one build's reads below `root`.
     pub(crate) fn read(&self, root: &Path) -> BuildRead {
-        BuildRead::at(root, self.git.as_deref())
+        BuildRead::at(
+            root,
+            self.git.as_deref(),
+            self.boundary(root, StatusChangeTime::of(root)),
+        )
+    }
+
+    pub(crate) fn boundary(&self, root: &Path, time: StatusChangeTime) -> Option<CaptureBoundary> {
+        CaptureBoundary::in_state(root, time, self.external_state.as_deref())
     }
 }
 
@@ -440,10 +481,10 @@ struct BaseRead {
 impl BuildRead {
     /// The context for one build of `root`: a fresh boundary, and the Git index `git`
     /// last wrote.
-    pub(crate) fn at(root: &Path, git: Option<&GitIndexSource>) -> Self {
+    fn at(root: &Path, git: Option<&GitIndexSource>, boundary: Option<CaptureBoundary>) -> Self {
         Self {
             proof: ReadProof {
-                boundary: CaptureBoundary::create(root, StatusChangeTime::of(root)),
+                boundary,
                 root_identity: root_identity(root),
                 discovery: None,
             },
@@ -715,6 +756,7 @@ mod tests {
         let slug = rift_error::errors::index::workspace_revision_exhausted::SLUG;
         let at_the_end = RevisionLineage {
             origin: 1,
+            _lease: None,
             serials: Mutex::new(Serials {
                 last: u64::MAX,
                 limit: u64::MAX,
@@ -728,6 +770,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("workspace");
         let near_the_end = RevisionLineage {
             origin: 1,
+            _lease: None,
             serials: Mutex::new(Serials {
                 last: u64::MAX - 8,
                 limit: 0,
@@ -751,6 +794,7 @@ mod tests {
         let missing = directory.path().join("absent");
         let lineage = RevisionLineage {
             origin: 1,
+            _lease: None,
             serials: Mutex::new(Serials {
                 last: 7,
                 limit: 7,

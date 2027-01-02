@@ -15,11 +15,12 @@ use super::{SyncMode, state, unavailable};
 use crate::validation::{ConfigurationFileState, ConfigurationState, configuration_file_state};
 
 pub(super) fn sync(
-    root: &Path,
+    workspace: &crate::storage::WorkspaceIdentity,
     configuration: &ConfigurationState,
     (mode, max_revisions): (SyncMode, Option<u64>),
     cancellation: &CancellationToken,
 ) -> Result<usize, RiftError> {
+    let root = &workspace.path;
     let history = configuration.history_configuration();
     if !history.enabled {
         return Ok(0);
@@ -33,7 +34,11 @@ pub(super) fn sync(
         Err(error) => return Err(error),
     };
     let revision = scoped_revision(root, configuration)?;
-    let location = StoreLocation::repository(&analysis.common_directory(), &revision);
+    workspace.check(root)?;
+    let Some(repo) = &workspace.repository else {
+        return Ok(0);
+    };
+    let location = StoreLocation::repository(repo.common_directory(), &revision);
     state::ensure_directory(location.folder())?;
     let store = HistoryStore::open(&location)?;
     let mut writer = filler(&store, "sync index history")?;
@@ -246,20 +251,7 @@ impl PruneRun {
         if !visited && readable {
             repository.checkouts()?;
         }
-        if stop.is_cancelled() {
-            return Err(super::prune_stopped());
-        }
-        let first = !self.cleaned.contains(repository.common_directory());
-        if first {
-            super::prune_removed_worktrees(root)?;
-            if stop.is_cancelled() {
-                return Err(super::prune_stopped());
-            }
-            crate::stored_answers::prune(root);
-            rift_index::WorkspaceContentCache::prune_checkouts(&repository, action)?;
-            self.cleaned
-                .insert(repository.common_directory().to_path_buf());
-        }
+        let first = self.clean_repository(&repository, action, stop)?;
         if !first && revisions == 0 {
             return Ok(super::Pruned::default());
         }
@@ -271,6 +263,35 @@ impl PruneRun {
             free_bytes: rift_tracing::PageCounts::read(&path)
                 .map_or(0, rift_tracing::PageCounts::free_bytes),
         })
+    }
+
+    /// The records, linked stores and index views are shared by all profiles.
+    fn clean_repository(
+        &mut self,
+        repository: &Repository,
+        action: &dyn Fn(&'static str, Option<(usize, usize)>),
+        stop: &CancellationToken,
+    ) -> Result<bool, RiftError> {
+        if stop.is_cancelled() {
+            return Err(super::prune_stopped());
+        }
+        let common = repository.common_directory();
+        if self.cleaned.contains(common) {
+            return Ok(false);
+        }
+        super::prune_removed_worktrees(repository.root())?;
+        if stop.is_cancelled() {
+            return Err(super::prune_stopped());
+        }
+        crate::storage::linked_logs::prune(common, &|step| action(step, None))
+            .map_err(|error| state::disk(common, error))?;
+        if stop.is_cancelled() {
+            return Err(super::prune_stopped());
+        }
+        crate::stored_answers::prune(repository.root());
+        rift_index::WorkspaceContentCache::prune_checkouts(repository, action)?;
+        self.cleaned.insert(common.to_path_buf());
+        Ok(true)
     }
 
     fn linked(
@@ -384,19 +405,22 @@ fn workspace_prefix(repository: &Repository) -> &Path {
         .expect("repository root is inside its worktree")
 }
 
-pub(super) fn workspace_roots(repository: &Repository) -> Result<Vec<PathBuf>, RiftError> {
+pub(super) fn workspace_roots(
+    repository: &Repository,
+) -> Result<Vec<(PathBuf, PathBuf)>, RiftError> {
     let relative = workspace_prefix(repository);
     Ok(repository
         .worktree_roots()?
         .into_iter()
         .map(|worktree| {
-            if relative.as_os_str().is_empty() {
-                worktree
+            let path = if relative.as_os_str().is_empty() {
+                worktree.clone()
             } else {
                 worktree.join(relative)
-            }
+            };
+            (worktree, path)
         })
-        .filter(|workspace| workspace.is_dir())
+        .filter(|(_, workspace)| workspace.is_dir())
         .collect())
 }
 

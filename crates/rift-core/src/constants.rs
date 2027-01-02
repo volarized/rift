@@ -41,8 +41,7 @@ pub const VCS_IGNORE_FILE: &str = ".gitignore";
 /// database at `.rift/index` holds the lexical and documentation rows Rift
 /// persists for the workspace.
 pub const INDEX_DATABASE_FILE_NAME: &str = "index";
-/// Metrics database file, below [`RIFT_STATE_DIRECTORY`]: the `SQLite`
-/// database at `.rift/metrics` holds the server's own log records.
+/// The `SQLite` file holding server logs in the workspace state directory.
 pub const METRICS_DATABASE_FILE_NAME: &str = "metrics";
 /// The suffix `SQLite` gives a WAL database's write-ahead log, appended to the
 /// database file's whole name: `.rift/index` writes `.rift/index-wal`.

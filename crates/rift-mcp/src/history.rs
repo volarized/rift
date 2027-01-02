@@ -726,7 +726,10 @@ impl HistoryLane {
         (activity, cancellation, gate): (Arc<IdleTracker>, CancellationToken, Option<AnalysisGate>),
     ) -> Option<Self> {
         let (lane, fill) = Self::open_with_owner(
-            (root, &rift_protocol::identity::SymbolNamespace::Local),
+            (
+                Arc::new(crate::storage::WorkspaceIdentity::open(root).ok()?),
+                &rift_protocol::identity::SymbolNamespace::Local,
+            ),
             configuration,
             analyzer_revision,
             (
@@ -744,7 +747,10 @@ impl HistoryLane {
     /// analyzes its commits held apart: the fill starts when [`HistoryFill::start`] runs.
     /// The fill gives way to the requests and the rebuilds the first pair counts.
     pub(crate) async fn open_with_owner(
-        (root, owner): (&Path, &rift_protocol::identity::SymbolNamespace),
+        (workspace, owner): (
+            Arc<crate::storage::WorkspaceIdentity>,
+            &rift_protocol::identity::SymbolNamespace,
+        ),
         configuration: &ConfigurationState,
         analyzer_revision: &str,
         ((activity, builds), cancellation, gate): (
@@ -757,8 +763,12 @@ impl HistoryLane {
         if !history.enabled || !configuration.is_accepted() {
             return None;
         }
-        let opening =
-            OpenedStore::open_with_owner((root, owner), configuration, &history, analyzer_revision);
+        let opening = OpenedStore::open_with_owner(
+            (workspace, owner),
+            configuration,
+            &history,
+            analyzer_revision,
+        );
         let opened = blocking(opening).await??;
         let wake = Arc::new(Notify::new());
         let signal = Arc::clone(&wake);
@@ -850,12 +860,15 @@ impl OpenedStore {
     /// the store files no live server holds, and a first plan against what the
     /// store holds, so the first read already knows how far the fill has got.
     fn open_with_owner(
-        (root, owner): (&Path, &rift_protocol::identity::SymbolNamespace),
+        (workspace, owner): (
+            Arc<crate::storage::WorkspaceIdentity>,
+            &rift_protocol::identity::SymbolNamespace,
+        ),
         configuration: &ConfigurationState,
         history: &HistoryConfiguration,
         analyzer_revision: &str,
     ) -> impl FnOnce() -> Option<Self> + Send + 'static {
-        let root = root.to_path_buf();
+        let root = workspace.path.clone();
         let history = history.clone();
         let revision = owner_store_revision(&root, owner, analyzer_revision, configuration);
         let policy = (
@@ -875,7 +888,16 @@ impl OpenedStore {
                 HistoryAnalysis::open(&root, &history, (&policy.0, &policy.1, &policy.2), limits)
                     .map_err(|error| open_failed("history.open", &error))
                     .ok()?;
+            workspace
+                .check(&root)
+                .map_err(|error| open_failed("history.open", &error))
+                .ok()?;
+            let location = StoreLocation::repository(
+                workspace.repository.as_ref()?.common_directory(),
+                &revision,
+            );
             let open: AnalysisFactory = Arc::new(move |revisions| {
+                workspace.check(&root)?;
                 let policy = (&policy.0, &policy.1, &policy.2);
                 let analysis = HistoryAnalysis::open(&root, &history, policy, limits)?;
                 Ok(match revisions {
@@ -883,7 +905,6 @@ impl OpenedStore {
                     None => analysis,
                 })
             });
-            let location = StoreLocation::repository(&analysis.common_directory(), &revision);
             let store = HistoryStore::open(&location)
                 .map_err(|error| {
                     rift_tracing::warn!(

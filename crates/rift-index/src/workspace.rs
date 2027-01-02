@@ -2467,6 +2467,21 @@ impl WorkspaceIndexPreparation {
         text_inclusion: &TextFileInclusion,
         languages: &LanguageFileSelections,
     ) -> Result<Self, RiftError> {
+        Self::new_in(root, owner, limits, text_inclusion, languages, None)
+    }
+
+    /// Uses the workspace's elected state directory for revision records.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid owner, root, configuration, or composition.
+    pub fn new_in(
+        root: &Path,
+        owner: SymbolNamespace,
+        limits: WorkspaceIndexLimits,
+        text_inclusion: &TextFileInclusion,
+        languages: &LanguageFileSelections,
+        state: Option<PathBuf>,
+    ) -> Result<Self, RiftError> {
         validate_project_owner(&owner)?;
         let root = canonical_root(root)?;
         let composition = composition()?;
@@ -2475,7 +2490,7 @@ impl WorkspaceIndexPreparation {
             languages,
             text_inclusion,
         )?);
-        let lineage = IndexLineage::open(&root);
+        let lineage = IndexLineage::open_in(&root, state)?;
         Ok(Self {
             root,
             owner,
@@ -2803,7 +2818,9 @@ impl WorkspaceIndexPreparation {
                 selection: CaptureSelection::paths(&self.root, source, other),
                 published,
                 last,
-                boundary: last.boundary_at(&self.root),
+                boundary: self
+                    .lineage
+                    .boundary(&self.root, last.status_change_time_at(&self.root)),
                 root_identity: root_identity(&self.root),
                 cancelled,
             },
@@ -4448,7 +4465,10 @@ impl WorkspaceIndex {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         check_cancelled(cancelled)?;
-        let lineage = previous.map_or_else(|| IndexLineage::open(&root), Self::shared_lineage);
+        let lineage = match previous {
+            Some(index) => index.shared_lineage(),
+            None => IndexLineage::open_in(&root, None)?,
+        };
         let read = lineage.read(&root);
         let reusable = previous.map(Self::reuse_basis);
         let classified = scan_paths(
@@ -11349,7 +11369,9 @@ impl LastCapture {
             );
             return Ok(None);
         }
-        let boundary = self.boundary_at(&root);
+        let boundary = published
+            .lineage
+            .boundary(&root, self.status_change_time_at(&root));
         let moved = selection
             .inputs
             .as_ref()
@@ -11438,7 +11460,9 @@ pub fn capture_selected_paths_cancellable(
         .iter()
         .map(|path| root.join(path.as_str()))
         .collect::<Vec<_>>();
-    let boundary = last.boundary_at(&root);
+    let boundary = published
+        .lineage
+        .boundary(&root, last.status_change_time_at(&root));
     let root_identity = root_identity(&root);
     capture_path_lists_with_boundary(
         &root,
@@ -11463,7 +11487,9 @@ fn recorded_capture_attempt(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RecordedCapture, RiftError> {
     let root = canonical_root(root)?;
-    let boundary = last.boundary_at(&root);
+    let boundary = published
+        .lineage
+        .boundary(&root, last.status_change_time_at(&root));
     let root_identity = root_identity(&root);
     let rules = published.content_cache.path_rules.load(
         &root,
@@ -24437,7 +24463,7 @@ mod tests {
     fn test_a_prepared_overlay_keeps_its_complete_capture_selection() {
         let (first, _parent, second) = main_and_linked_checkouts();
         // A server creates its state directory before the first capture.
-        fs::create_dir_all(second.join(rift_core::constants::RIFT_STATE_DIRECTORY))
+        fs::create_dir_all(super::IndexLineage::state(&second).expect("linked workspace state"))
             .expect("server state directory");
         let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
         // A page that sorts after the sources moves ahead of them when pages are read first.

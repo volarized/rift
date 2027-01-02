@@ -200,7 +200,7 @@ error_namespace! {
 
     server_logs_unavailable {
         message = "the workspace's recorded server logs could not be read",
-        action = "ensure no other process holds `.rift/metrics` exclusively and retry",
+        action = "ensure no other process holds the workspace metrics database exclusively and retry",
         fields = {
             detail: optional(string),
             operation: optional(string),
@@ -219,7 +219,7 @@ error_namespace! {
 
     server_start_exited {
         message = "the spawned rift server exited before publishing its lock document: process {pid}",
-        action = "read `.rift/server.stderr`, or run `rift server logs --level error`, for what the server reported before it exited",
+        action = "run `rift server logs --level error` or `rift server start --foreground` to see the startup error. Outside a linked worktree, also check `.rift/server.stderr`",
         fields = {
             pid: required(pid),
         },

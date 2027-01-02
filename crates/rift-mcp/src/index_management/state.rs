@@ -5,9 +5,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::storage::WorkspaceIdentity;
 use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_error::{RiftError, errors};
-use rift_history::Repository;
 use rift_index::DatabaseName;
 use rift_protocol::identity::SymbolNamespace;
 
@@ -146,25 +146,25 @@ fn workspace(
     read: &[WorkspaceIndexInfo],
 ) -> Result<WorkspaceIndexInfo, RiftError> {
     let root = root.canonicalize().map_err(|error| disk(root, error))?;
-    let repository = match Repository::open(&root) {
-        Ok(repository) => Some(repository),
-        Err(error) if rift_history::is_live_only(&error) => None,
-        Err(error) => return Err(error),
-    };
-    let shared_ready = shared_index_ready(repository.as_ref())?;
-    let shared_index = shared_index(repository.as_ref(), read)?;
-    workspace_row(root, (shared_index, shared_ready), name)
+    let identity = WorkspaceIdentity::open(&root)?;
+    let common = identity
+        .repository
+        .as_ref()
+        .map(|repo| repo.common_directory());
+    let shared_ready = shared_index_ready(common)?;
+    let shared_index = shared_index(common, read)?;
+    workspace_row(root, &identity.state, (shared_index, shared_ready), name)
 }
 
-/// The shared index of `repository`, measured once for all the rows already `read`.
+/// The shared index under `common`, measured once for all the rows already `read`.
 fn shared_index(
-    repository: Option<&Repository>,
+    common: Option<&Path>,
     read: &[WorkspaceIndexInfo],
 ) -> Result<Option<SharedIndex>, RiftError> {
-    let Some(repository) = repository else {
+    let Some(common) = common else {
         return Ok(None);
     };
-    let directory = repository.common_directory().join(RIFT_STATE_DIRECTORY);
+    let directory = common.join(RIFT_STATE_DIRECTORY);
     let known = read
         .iter()
         .filter_map(|workspace| workspace.shared_index.as_ref())
@@ -176,15 +176,10 @@ fn shared_index(
     Ok(Some(SharedIndex { directory, bytes }))
 }
 
-/// Whether the shared repository index of `repository` holds an index database.
-fn shared_index_ready(repository: Option<&Repository>) -> Result<bool, RiftError> {
-    repository
-        .map(|repository| {
-            regular_file(
-                &DatabaseName::Index
-                    .path(&repository.common_directory().join(RIFT_STATE_DIRECTORY)),
-            )
-        })
+/// Whether the shared repository index under `common` holds an index database.
+fn shared_index_ready(common: Option<&Path>) -> Result<bool, RiftError> {
+    common
+        .map(|common| regular_file(&DatabaseName::Index.path(&common.join(RIFT_STATE_DIRECTORY))))
         .transpose()
         .map(|ready| ready.unwrap_or(false))
 }
@@ -192,20 +187,25 @@ fn shared_index_ready(repository: Option<&Repository>) -> Result<bool, RiftError
 /// One project folder's row, reading counts when an index database is ready.
 fn workspace_row(
     root: PathBuf,
+    directory: &Path,
     (shared_index, shared_ready): (Option<SharedIndex>, bool),
     name: Option<String>,
 ) -> Result<WorkspaceIndexInfo, RiftError> {
-    let directory = state_directory(&root)?;
-    let local_ready = !shared_ready && regular_file(&DatabaseName::Index.path(&directory))?;
+    ensure_directory(directory)?;
+    let _lease = rift_index::repository_generation::lease_linked_store(directory, false)
+        .map_err(|error| disk(directory, error))?;
+    let counts = if shared_ready || regular_file(&DatabaseName::Index.path(directory))? {
+        read_counts(directory)?
+    } else {
+        None
+    };
+    let bytes = state_bytes(directory)?;
+    let syncing = sync_running(directory)?;
     Ok(WorkspaceIndexInfo {
-        bytes: state_bytes(&directory)?,
+        bytes,
         shared_index,
-        counts: if shared_ready || local_ready {
-            read_counts(&directory)?
-        } else {
-            None
-        },
-        syncing: sync_running(&directory)?,
+        counts,
+        syncing,
         root,
         namespace: name
             .as_deref()
@@ -218,27 +218,68 @@ fn workspace_row(
 /// Appends the rows of the project at `root` and its linked worktrees.
 fn project(root: &Path, output: &mut IndexInfo) -> Result<(), RiftError> {
     let root = root.canonicalize().map_err(|error| disk(root, error))?;
-    let repository = match Repository::open(&root) {
-        Ok(repository) => Some(repository),
-        Err(error) if rift_history::is_live_only(&error) => None,
-        Err(error) => return Err(error),
-    };
-    let roots = match repository.as_ref() {
+    project_rows(&root, output, |_| {})
+}
+
+fn project_rows(
+    root: &Path,
+    output: &mut IndexInfo,
+    after_listing: impl Fn(&Path),
+) -> Result<(), RiftError> {
+    let repository = rift_history::Repository::discover_for_storage(root)?;
+    let common = repository
+        .as_ref()
+        .map(rift_history::Repository::common_directory);
+    let roots = match &repository {
         Some(repo) => history::workspace_roots(repo)?,
-        _ => vec![root],
+        None => vec![(root.to_path_buf(), root.to_path_buf())],
     };
-    let shared_ready = shared_index_ready(repository.as_ref())?;
-    let shared_index = shared_index(repository.as_ref(), &output.workspaces)?;
-    for root in roots {
+    let shared_ready = shared_index_ready(common)?;
+    let shared_index = shared_index(common, &output.workspaces)?;
+    // Hold the root, Git entry and registration only while reading this row.
+    for (checkout, path) in roots {
         if output
             .workspaces
             .iter()
-            .any(|workspace| workspace.root == root)
+            .any(|workspace| workspace.root == path)
         {
             continue;
         }
-        let row = workspace_row(root, (shared_index.clone(), shared_ready), None)?;
-        output.workspaces.push(row);
+        let identity = match WorkspaceIdentity::open(&path) {
+            Ok(identity) => identity,
+            Err(_)
+                if path.try_exists().is_ok_and(|exists| !exists)
+                    || (common.is_some()
+                        && checkout
+                            .join(".git")
+                            .try_exists()
+                            .is_ok_and(|exists| !exists)) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if identity
+            .repository
+            .as_ref()
+            .map(|repo| repo.common_directory())
+            != common
+            || (common.is_some() && identity.worktree_root() != Some(&checkout))
+        {
+            continue;
+        }
+        after_listing(&path);
+        let row = workspace_row(
+            path.clone(),
+            &identity.state,
+            (shared_index.clone(), shared_ready),
+            None,
+        );
+        // A disappearing checkout can make the read fail, or leave a perfectly
+        // readable store for a checkout that is no longer the one listed.
+        if identity.matches(&path) {
+            output.workspaces.push(row?);
+        }
     }
     Ok(())
 }
@@ -269,7 +310,9 @@ fn state_bytes(directory: &Path) -> Result<u64, RiftError> {
                 continue;
             };
             if data.is_dir() {
-                if !(current == directory && entry.file_name() == WORKTREES_FOLDER) {
+                if !(current == directory
+                    && (entry.file_name() == WORKTREES_FOLDER || entry.file_name() == "linked"))
+                {
                     pending.push(path);
                 }
             } else if data.is_file() {
@@ -376,12 +419,15 @@ pub(super) fn replace_file(file: tempfile::NamedTempFile, path: &Path) -> Result
 
 pub(crate) struct SyncLock {
     _file: File,
+    _lease: Option<std::sync::Arc<File>>,
 }
 
 impl SyncLock {
     /// Claims the sync lock in `directory`, past the readers of [`sync_running`]. It blocks
     /// the calling thread while such a reader holds the file.
     pub(super) fn claim(directory: &Path) -> Result<Self, RiftError> {
+        let lease = rift_index::repository_generation::lease_linked_store(directory, true)
+            .map_err(|error| disk(directory, error))?;
         std::fs::create_dir_all(directory).map_err(|error| disk(directory, error))?;
         let path = directory.join(SYNC_LOCK);
         regular_file(&path)?;
@@ -393,7 +439,10 @@ impl SyncLock {
             .open(&path)
             .map_err(|error| disk(&path, error))?;
         match crate::election::lock_past_probes(&file) {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self {
+                _file: file,
+                _lease: lease,
+            }),
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err(unavailable("sync index", "another index sync is running"))
             }
@@ -421,6 +470,8 @@ pub(super) fn spawn(
     sync: (&'static str, Option<u64>, &[String]),
 ) -> Result<u32, RiftError> {
     std::fs::create_dir_all(directory).map_err(|error| disk(directory, error))?;
+    let lease = rift_index::repository_generation::lease_linked_store(directory, true)
+        .map_err(|error| disk(directory, error))?;
     let path = directory.join(SYNC_LOG);
     regular_file(&path)?;
     let log = OpenOptions::new()
@@ -428,6 +479,7 @@ pub(super) fn spawn(
         .create(true)
         .open(&path)
         .map_err(|error| disk(&path, error))?;
+    crate::spawn::hold_output(&log, lease.as_deref()).map_err(|error| disk(&path, error))?;
     crate::spawn::spawn_detached_index(root, sync, log).map_err(|error| disk(&path, error))
 }
 
@@ -436,4 +488,71 @@ pub(super) fn disk(path: &Path, error: io::Error) -> RiftError {
         .path(path)
         .source(error)
         .error()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rift_history::fixture::{commit_all, git, init};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn info_does_not_hold_other_linked_worktrees_open() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        init(&root);
+        std::fs::write(root.join("lib.rs"), "pub fn example() {}")?;
+        commit_all(&root, "add source");
+        for name in ["one", "two", "three"] {
+            git(&root, &["worktree", "add", "-q", "--detach", name, "HEAD"]);
+        }
+        let mut output = IndexInfo {
+            workspaces: Vec::new(),
+        };
+        project_rows(&root, &mut output, |path| {
+            let entries = std::fs::read_dir("/proc/self/fd").expect("process descriptors");
+            for entry in entries.flatten() {
+                if let Ok(held) = std::fs::read_link(entry.path())
+                    && held.starts_with(&root)
+                    && held.ends_with(".git")
+                    && held != root.join(".git")
+                {
+                    assert_eq!(held, path.join(".git"));
+                }
+            }
+        })?;
+        assert_eq!(output.workspaces.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn removal_round_two_info_keeps_other_rows_when_a_listing_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        init(root);
+        std::fs::write(root.join("lib.rs"), "pub fn example() {}")?;
+        commit_all(root, "add source");
+        for name in ["agent-a", "codex-1"] {
+            git(root, &["worktree", "add", "-q", "--detach", name, "HEAD"]);
+        }
+        let mut output = IndexInfo {
+            workspaces: Vec::new(),
+        };
+        project_rows(&root.canonicalize()?, &mut output, |path| {
+            if !path.ends_with("agent-a") {
+                return;
+            }
+            git(root, &["worktree", "remove", "--force", "agent-a"]);
+            git(
+                root,
+                &["worktree", "add", "-q", "--detach", "agent-a", "HEAD"],
+            );
+            git(root, &["worktree", "remove", "--force", "codex-1"]);
+        })?;
+        let rows: Vec<_> = output.workspaces.into_iter().map(|row| row.root).collect();
+        assert_eq!(rows, [root.canonicalize()?]);
+        assert_eq!(info(root)?.workspaces.len(), 2);
+        Ok(())
+    }
 }

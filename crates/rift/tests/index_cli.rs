@@ -2057,6 +2057,12 @@ fn a_removed_worktree_leaves_info_and_prune_deletes_its_state() -> TestResult {
             |row| row.get(0),
         )?)
     };
+    let store = rift_mcp::workspace_state_directory(
+        &worktrees[1],
+        &rift_protocol::identity::SymbolNamespace::Local,
+    )?;
+    assert!(store.starts_with(main.canonicalize()?.join(".git/.rift/linked")));
+    assert!(store.join("index-counts.json").is_file(), "{store:?}");
     let views_before = views()?;
     assert!(views_before >= 1, "the sync stored a checkout view");
     let records = main.join(".git/.rift/worktree-state");
@@ -2086,6 +2092,7 @@ fn a_removed_worktree_leaves_info_and_prune_deletes_its_state() -> TestResult {
         !record.exists(),
         "prune deletes the removed worktree's state"
     );
+    assert!(!store.exists(), "prune left the linked store at {store:?}");
     assert!(
         views()? < views_before,
         "prune deletes the removed worktree's index views"

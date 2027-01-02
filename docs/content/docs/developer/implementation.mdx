@@ -170,9 +170,9 @@ Startup runs one cycle:
 6. Serve until no request remains active and the [`server.timeouts.idle`](/docs/developer/configuration#server)
    span passes after the last response completes, then stop.
 
-`rift server start` runs that cycle detached, with the child's standard error on
-`.rift/server.stderr`, and waits for `.rift/server.json` to appear. Detached startup and
-`rift mcp` each allow 30 seconds for publication. A start that finds the election held by a
+`rift server start` runs that cycle detached and waits for `.rift/server.json` to appear.
+It writes the child's standard error to `server.stderr` in the launch folder's state directory.
+Detached startup and `rift mcp` each allow 30 seconds for publication. A start that finds the election held by a
 process without that file spawns nothing and waits the same window for it. When the window
 closes without the file, a start whose own child still runs reports it as starting. Any other
 start fails, because no server can be reached. `rift server stop` sends the authorized stop
@@ -458,12 +458,11 @@ file's stat equals its index entry and the entry is not racy, otherwise the stat
 observed - length and modification time, and on Unix status change time, device, inode, and
 mode. A clean tracked file therefore keys the same in every worktree. The build reads a
 timestamp from the workspace filesystem before it reads any file, and records whether each file's
-stat precedes it. It sets the times of the workspace's `.rift` folder and reads them back. The
-server makes that folder when it opens the workspace. Builds and captures never make it and add no
-file to it, so Git can delete a worktree beside them. When the folder is gone, as after
-`git clean -fdx`, they use the `.rift` folder under the common Git directory. With neither folder on
-the workspace's filesystem, for example in a project outside Git whose `.rift` was deleted, they
-read every file until the restarted server makes the folder again.
+stat precedes it. It sets the times of the workspace state directory and reads them back.
+A linked worktree uses its selected directory under `.rift/linked` in the common Git directory.
+A main worktree that lost its `.rift` folder, for example after `git clean -fdx`, uses the
+common Git directory's `.rift`. When no such directory exists on the workspace filesystem,
+builds and captures read every file whose blob identity remains unproven.
 
 A file without a proven clean Git index entry keeps its captured path and stat record as its
 identity. A capture compares that identity with the publication's record before reading a path
@@ -481,9 +480,9 @@ filesystem types read every file whose blob identity is not proven again. A fail
 device, or backwards timestamp also selects full reads under the same request budget.
 
 A publication answers for the tree revision `<origin>.<serial>`. The origin is random per index
-store and recorded in `.rift/tree-origin`. The serial moves on each publication that changes a
-file, and a publication that changes none keeps it. A lineage takes its serials
-from a block it reserves in `.rift/tree-serial`, which records a serial ahead of every block. A
+store and recorded in `tree-origin` in the workspace state directory. The serial moves on each
+publication that changes a file, and a publication that changes none keeps it. A lineage takes its serials
+from a block it reserves in `tree-serial`, which records a serial ahead of every block. A
 block starts at the later of the lineage's serial and that record, and the record moves to the
 block's end: the record only rises, and within one process no two blocks overlap, so two
 lineages of one store hand out no serial twice. A start takes the later of the clock and the record, so a store never
@@ -618,7 +617,7 @@ or the first sync or compaction, starts both, and the first build of the worktre
 builds of worktrees no request waits on. A read that needs
 the index waits up to `server.timeouts.index` and then answers with the build's progress.
 
-Each admitted workspace holds an exclusive lease on its `.rift/server.lock` and keeps its own
+Each admitted workspace holds an exclusive lease on `server.lock` in its state directory and keeps its own
 metrics database, `local` scope, and tree revision. A command that works on the workspace's
 databases in its own process, such as `rift index sync` with no server, takes the same lease.
 Such a sync lays a linked worktree over the main worktree's index as the server does, when the
@@ -628,16 +627,22 @@ A competing process is refused before opening that workspace's databases until t
 released. Once a pass every second finds a linked worktree idle past `server.timeouts.idle`, or
 the root folder of a workspace gone, the process stops that workspace and releases its lease.
 
-On Windows, SQLite opens databases without `FILE_SHARE_DELETE`. The server keeps each linked
-worktree's metrics database under `.rift/linked-logs` in the common Git directory so that Git can
-remove the checkout and its private Git directory while the server runs. `rift server logs` uses
-the same location. The watcher and workspace lease share deletion.
+Each linked project keeps its state under `.rift/linked/<name>/<key>` in the common Git
+directory, beside the shared index. This also applies when the repository is bare. The name
+comes from Git's private worktree directory. The key combines its file number and creation
+time with the canonical project path. On filesystems without a creation time, Rift uses the
+modification time of the registration's `commondir` file. Recreating a checkout at the same
+path gives it a new store. The main worktree and ordinary folders keep their own `.rift`.
 
-Each linked worktree store on Windows uses Git's administrative name, a random checkout key from `rift-metrics-id`
-in the private Git directory, the project path encoded in lowercase hexadecimal, and the owner
-folder. Git removes the key with the checkout. At startup the server checks up to 512 entries
-for obsolete stores. It takes an exclusive lock before cleanup so that a reader or writer
-can finish using its store.
+At startup and after releasing a removed checkout, the server checks a bounded number of
+entries for stores that Git no longer registers. It takes an exclusive lease before removing a
+store and leaves links and unknown files alone. Later passes can collect stores that another
+process still held. `rift index prune` checks all linked stores and removes the deleted
+checkout's rows from the shared index.
+
+The server checks the admitted checkout before work starts. Its metrics, counts, revision
+records, election, sync lock and logs use the selected directory even during removal.
+`rift index info` omits a checkout removed or replaced while its row was being read.
 
 A process stop keeps the size and page readings of each workspace's index and metrics databases
 until its final export, so the export reports each database as its close left it. A workspace
@@ -811,13 +816,12 @@ ends. The corpus shutdown tests use these records to observe work in progress be
   languages={["Rust", "JavaScript", "TypeScript", "Markdown", "JSON", "YAML", "TOML", "Python"]}
 />
 
-Two [SQLite](https://www.sqlite.org/) files under `.rift` hold what a server persists for its
-workspace:
+A server persists its workspace in two [SQLite](https://www.sqlite.org/) files.
 
 | File | Holds | Crate | Thread |
 | --- | --- | --- | --- |
 | `.rift/index` | lexical, trigram, and documentation tables | `rift-index` | `rift-db-index` |
-| `.rift/metrics` (under `.rift/linked-logs` for linked worktrees on Windows) | `log_records` | `rift-tracing` | `rift-db-metrics` |
+| `metrics` in the workspace state directory | `log_records` | `rift-tracing` | `rift-db-metrics` |
 
 In a Git repository, `.rift/index` sits in the common Git directory and serves every worktree. Its
 `repo_*` tables hold search rows in generations, beside the syntax facts and the
