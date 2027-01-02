@@ -614,6 +614,45 @@ fn rust_receivers_end_after_thousands_of_links() {
     assert!(together < 6_000, "{together}");
 }
 
+/// Count all the reads, including those of calls that start with separate work.
+/// Also ask for the last call first on a fresh file, with no earlier answers.
+#[test]
+fn rust_local_chain_work_grows_with_the_number_of_links() {
+    let reads = |links, last_only: bool| {
+        let source = rust_locals(links, |value| format!("{value}.next()"));
+        let total = Cell::new(0);
+        let calls = Cell::new(0);
+        most_work(
+            ("rust", "src/lib.rs", &source),
+            CARGO,
+            &|index, file, call, work| {
+                let rift_syntax::StaticCallee::Member { member, .. } = call.callee else {
+                    panic!("expected a method call");
+                };
+                if !last_only || file.text(member) == Some("go") {
+                    let method = index.rust().call(file, call, work).expect("known method");
+                    assert_eq!(Some(method.symbol.name.as_str()), file.text(member));
+                    total.set(total.get() + work.rust_owners.read);
+                    calls.set(calls.get() + 1);
+                }
+                work.rust_owners.read
+            },
+        );
+        assert_eq!(calls.get(), if last_only { 1 } else { links + 1 });
+        total.get()
+    };
+    let cold = reads(1_000, true);
+    assert!(
+        (1_000..6_000).contains(&cold),
+        "{cold} reads of the last call"
+    );
+    let (short, long) = (reads(100, false), reads(200, false));
+    assert!(
+        short > 0 && long <= short * 2 + 4,
+        "{long} reads after {short}"
+    );
+}
+
 #[test]
 fn rust_type_aliases_written_twice_are_compared_once() {
     let aliases = |levels: usize| {

@@ -1379,7 +1379,7 @@ impl<'source> Namespaces<'source> {
         let (parameter, element) = closure_parameter_position(file.text(closure)?, offset)?;
         let call = self.initializer(file, *call_range).unique()?;
         let member = matches!(call.callee, rift_syntax::StaticCallee::Member { .. });
-        let Some(callee) = self.call(file, call, work) else {
+        let Some((callee, _)) = self.call_in_crate(file, call, work) else {
             return self.iterated_owner(file, call, (arguments, binding), work);
         };
         if !callee.symbol.kinds.contains(&SymbolKind::Callable) {
