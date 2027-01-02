@@ -890,7 +890,10 @@ fn javascript_exports_patterns_follow_subpath_and_target_precedence() {
             r#"{"./*":{"import":null,"require":"./src/*.js"}}"#,
             Some("beacon/feature"),
         ),
-        (r#"{"./a/*":"./src/*.js","./b/*":"./src/*.js"}"#, None),
+        (
+            r#"{"./a/*":"./src/*.js","./b/*":"./src/*.js"}"#,
+            Some("beacon/a/feature"),
+        ),
         (
             r#"{".":"./src/feature.js","./*":"./src/*.js"}"#,
             Some("beacon"),
@@ -931,6 +934,18 @@ fn javascript_exports_patterns_follow_subpath_and_target_precedence() {
             ],
         );
 
+        // The two public paths share a file. Its member has one address,
+        // and the other module name leads to the same declaration.
+        if module == Some("beacon/a/feature") {
+            assert!(
+                edges(&analysis).contains(&(
+                    path(&["beacon/b/feature"]),
+                    EdgeKind::Aliases,
+                    path(&["beacon/a/feature"]),
+                )),
+                "{exports}"
+            );
+        }
         let declared = declared(&analysis);
         if module.is_none() {
             assert!(
@@ -2739,6 +2754,66 @@ fn a_reached_relative_module_augmentation_keeps_its_members_public() {
             public(&analysis, name, "augment.d.ts"),
             Some(true),
             "{name:?} {declared:?}"
+        );
+    }
+}
+
+#[test]
+fn a_later_export_mutation_refuses_the_first_function() {
+    for (mutation, stable) in [
+        ("", true),
+        ("Object.assign(exports, { other: second })", true),
+        ("let a = exports; a = {}; a.run = second", true),
+        ("const a = exports; const b = a; b.run = second", false),
+        (
+            "let a = exports; const b = a; a = {}; b.run = second",
+            false,
+        ),
+        ("const a = exports; { const a = {}; a.run = second; }", true),
+        ("Object['assign'](exports, {run:second})", false),
+        (
+            "Object['defineProperty'](exports, 'run', {value:second})",
+            false,
+        ),
+        ("Object['assign'](exports, {other:second})", true),
+        (
+            "const Object = other; Object['assign'](exports, {run:second})",
+            true,
+        ),
+        ("delete exports.run", false),
+        ("Object.assign(exports, { run: second })", false),
+        (
+            "Object.defineProperty(exports, 'run', { value: second })",
+            false,
+        ),
+        ("const other = exports; other.run = second", false),
+        ("const other = module.exports; other.run = second", false),
+        (
+            "const other = exports; Object.assign(other, changes)",
+            false,
+        ),
+    ] {
+        let library = format!(
+            "exports.run = first; function first() {{}} function second() {{}} function swap() {{ {mutation} }}"
+        );
+        let analysis = analyze(
+            MAIN,
+            &[
+                (
+                    "index.js",
+                    "var lib = require('./library'); function twice() { lib.run() } exports.twice = twice;",
+                ),
+                ("library.js", &library),
+            ],
+        );
+        assert_eq!(
+            edges(&analysis).contains(&(
+                path(&["beacon", "twice"]),
+                EdgeKind::Calls,
+                path(&["beacon/library.js", "first"])
+            )),
+            stable,
+            "{mutation}"
         );
     }
 }

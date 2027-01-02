@@ -106,7 +106,7 @@ pub(super) fn loader(file: &SelectedFile<'_>, module_type: Option<ModuleType>) -
     }
 }
 
-fn specifiers(file: &SelectedFile<'_>, loader: Loader) -> BTreeSet<String> {
+pub(super) fn specifiers(file: &SelectedFile<'_>, loader: Loader) -> BTreeSet<String> {
     let Some(facts) = file.syntax.static_facts() else {
         return BTreeSet::new();
     };
@@ -131,6 +131,17 @@ fn specifiers(file: &SelectedFile<'_>, loader: Loader) -> BTreeSet<String> {
                     observations::literal_module_name(file.source, binding.source?)
                 });
             modules.extend(imports.chain(reexports));
+            modules.extend(
+                facts
+                    .unbound_imports()
+                    .iter()
+                    .filter_map(|&(_, module, require)| {
+                        if require {
+                            return None;
+                        }
+                        binding_name(file.source, module?)
+                    }),
+            );
         }
         Loader::CommonJs => {
             let is_require = |name: ByteRange| {
@@ -161,6 +172,14 @@ fn specifiers(file: &SelectedFile<'_>, loader: Loader) -> BTreeSet<String> {
                     .then(|| binding_name(file.source, module))
                     .flatten()
             }));
+            modules.extend(facts.unbound_imports().iter().filter_map(
+                |&(site, module, require)| {
+                    if !require || !available(site) {
+                        return None;
+                    }
+                    binding_name(file.source, module?)
+                },
+            ));
             let arguments = facts
                 .references()
                 .iter()

@@ -1093,6 +1093,10 @@ pub struct StaticFactsParts {
     /// Assignments to `module.exports` or a computed key of `module` that run while the file
     /// does, in no function called later, and whether no condition encloses them.
     pub commonjs_writes: Vec<(ByteRange, bool)>,
+    /// Unbound module sites, their literal interiors if fixed, and whether they call require.
+    pub unbound_imports: Vec<(ByteRange, Option<ByteRange>, bool)>,
+    /// Object mutation calls, their receivers and the keys they can replace.
+    pub object_writes: Vec<(ByteRange, ByteRange, Option<ByteRange>)>,
     /// Source a `return` can skip: from the first one of the file, or of an immediately
     /// called function, to that function's end.
     pub skippable: Vec<ByteRange>,
@@ -1298,6 +1302,8 @@ crate::extract::row_lists! {
         jvm_arguments,
         jvm_methods,
         commonjs_writes,
+        unbound_imports,
+        object_writes,
         skippable,
         typescript_module_imports,
         javascript_dynamic_imports,
@@ -1793,7 +1799,19 @@ impl StaticFacts {
         &self.0.destructured
     }
 
-    /// Written JavaScript object binding keys and their direct call initializer ranges.
+    /// Object mutation calls, their receivers and the keys they can replace.
+    #[must_use]
+    pub fn object_writes(&self) -> &[(ByteRange, ByteRange, Option<ByteRange>)] {
+        &self.0.object_writes
+    }
+
+    /// Unbound module sites, their literal interiors if fixed, and whether they call require.
+    #[must_use]
+    pub fn unbound_imports(&self) -> &[(ByteRange, Option<ByteRange>, bool)] {
+        &self.0.unbound_imports
+    }
+
+    /// Object binding keys and their receiver or direct call initializer ranges.
     #[must_use]
     pub fn call_object_selectors(&self) -> &[(ByteRange, ByteRange)] {
         &self.0.call_object_selectors
@@ -2557,6 +2575,8 @@ impl StaticFacts {
             vector_capacity(&self.0.python_returns),
             vector_capacity(&self.0.python_operations),
             vector_capacity(&self.0.commonjs_writes),
+            vector_capacity(&self.0.unbound_imports),
+            vector_capacity(&self.0.object_writes),
             vector_capacity(&self.0.skippable),
             vector_capacity(&self.0.closure_calls),
             vector_capacity(&self.0.rust_branch_values),
@@ -2654,6 +2674,8 @@ impl StaticFacts {
             self.python_returns().len(),
             self.python_operations().len(),
             self.commonjs_writes().len(),
+            self.unbound_imports().len(),
+            self.object_writes().len(),
             self.skippable().len(),
             self.closure_calls().len(),
             self.0.rust_branch_values.len(),
@@ -2832,7 +2854,14 @@ impl StaticFacts {
     /// Whether the facts that connect function values and bound names to written types
     /// hold source ranges.
     fn typed_values_valid(&self, valid: impl Fn(ByteRange) -> bool + Copy) -> bool {
-        self.parameters().iter().all(|parameter| {
+        self.unbound_imports().iter().all(|(site, module, _)| {
+            valid(*site) && module.is_none_or(|module| valid(module) && site.encloses(module))
+        }) && self.object_writes().iter().all(|(call, receiver, key)| {
+            valid(*call)
+                && valid(*receiver)
+                && call.encloses(*receiver)
+                && key.is_none_or(|key| valid(key) && call.encloses(key))
+        }) && self.parameters().iter().all(|parameter| {
             valid(parameter.function) && valid(parameter.name) && parameter.owner.is_none_or(valid)
         }) && self.callback_pattern_parameters().iter().all(|parameter| {
             valid(parameter.function)

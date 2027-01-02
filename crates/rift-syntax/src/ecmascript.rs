@@ -1755,6 +1755,23 @@ impl EcmaScriptRules<'_> {
         }))
     }
 
+    fn anonymous_signature(&self, node: Node<'_>) -> Option<ByteRange> {
+        if !self.declaration_file
+            || !EcmaScriptNodeKind::FunctionSignature.matches(node.kind())
+            || !self
+                .text
+                .get(node.byte_range())?
+                .starts_with(DEFAULT_EXPORT_NAME)
+        {
+            return None;
+        }
+        let start = extract::byte_range(node).ok()?.start;
+        Some(ByteRange {
+            start,
+            end: start + DEFAULT_EXPORT_NAME.len() as u64,
+        })
+    }
+
     /// One declaration's export, without dropping later variable declarators.
     fn declaration_binding(
         &self,
@@ -1776,8 +1793,11 @@ impl EcmaScriptRules<'_> {
             })
             .map(extract::byte_range)
             .transpose()?;
-        let is_default = kind != EcmaScriptSymbolKind::Variable
-            && Self::has_token(statement, &[self.kinds.default_token]);
+        let anonymous = self.anonymous_signature(syntax_element);
+        let local = anonymous.or(local);
+        let is_default = anonymous.is_some()
+            || (kind != EcmaScriptSymbolKind::Variable
+                && Self::has_token(statement, &[self.kinds.default_token]));
         if local.is_none() && !is_default {
             return Ok(None);
         }
@@ -1854,6 +1874,9 @@ impl EcmaScriptRules<'_> {
         kind: EcmaScriptSymbolKind,
         text: &str,
     ) -> Option<String> {
+        if self.anonymous_signature(syntax_element).is_some() {
+            return Some(DEFAULT_EXPORT_NAME.to_owned());
+        }
         let name = self.kinds.name_syntax_element(syntax_element)?;
         if kind == EcmaScriptSymbolKind::Variable && name.kind_id() != self.kinds.identifier {
             return None;
@@ -2302,6 +2325,9 @@ impl GrammarRules for EcmaScriptRules<'_> {
         if self.exports.objects.contains(&syntax_element.id()) {
             return extract::byte_range(syntax_element).map(Some);
         }
+        if let Some(name) = self.anonymous_signature(syntax_element) {
+            return Ok(Some(name));
+        }
         if let Some(written) = self.default_function_name(syntax_element) {
             return Ok(Some(written));
         }
@@ -2687,6 +2713,38 @@ pub(crate) fn analyze_included(
     analyze_ranges(language, grammar, kinds, limits, source, ranges, None)
 }
 
+fn merge_default_signatures(
+    symbols: &mut Vec<crate::SyntaxSymbol>,
+    export_bindings: &mut Vec<SyntaxExportBinding>,
+) {
+    let mut signatures = Vec::new();
+    let mut redundant = BTreeSet::new();
+    symbols.retain(|symbol| {
+        if symbol.qualified_name != DEFAULT_EXPORT_NAME
+            || symbol.syntax_element_kind != Some(EcmaScriptNodeKind::FunctionSignature.as_str())
+        {
+            return true;
+        }
+        let first = signatures.is_empty();
+        signatures.extend(symbol.signatures.iter().cloned());
+        if !first {
+            redundant.extend(symbol.name_range);
+        }
+        first
+    });
+    export_bindings.retain(|binding| {
+        !binding
+            .local
+            .is_some_and(|range| redundant.contains(&range))
+    });
+    if let Some(symbol) = symbols.iter_mut().find(|symbol| {
+        symbol.qualified_name == DEFAULT_EXPORT_NAME
+            && symbol.syntax_element_kind == Some(EcmaScriptNodeKind::FunctionSignature.as_str())
+    }) {
+        symbol.signatures = signatures.into();
+    }
+}
+
 fn analyze_ranges(
     language: &Language,
     grammar: &tree_sitter::Language,
@@ -2708,13 +2766,21 @@ fn analyze_ranges(
     );
     let (tree, recovered) =
         parsed.ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
+    let declaration_file = syntax_cache_path_mode(language, source.path) != 0;
+    let repaired = if declaration_file && ranges.is_empty() && tree.root_node().has_error() {
+        recovery::anonymous_defaults(&mut parser, tree.root_node(), source.text, limits)
+    } else {
+        None
+    };
+    let anonymous = repaired.is_some();
+    if anonymous && let Some(held) = held.as_deref_mut() {
+        held.leave_walk();
+    }
+    let tree = repaired.unwrap_or(tree);
     let mut rules = EcmaScriptRules {
         kinds,
         text: source.text,
-        declaration_file: matches!(
-            syntax_cache_path_mode(language, source.path),
-            DECLARATION_TS | DECLARATION_MTS_CTS
-        ),
+        declaration_file,
         exports: ModuleExports::read(tree.root_node(), source.text, kinds)?,
         scopes: std::cell::RefCell::default(),
         limits,
@@ -2740,7 +2806,7 @@ fn analyze_ranges(
         language,
         rules: &rules,
     };
-    let ((syntax_elements, mut symbols, export_bindings), mut capture, visits) =
+    let ((syntax_elements, mut symbols, mut export_bindings), mut capture, visits) =
         collect(walk, ranges.is_empty(), held)?;
     if let Some(capture) = &mut capture
         && !recovered
@@ -2767,6 +2833,9 @@ fn analyze_ranges(
         &mut symbols,
     );
     symbols.sort_by_key(|symbol| symbol.range.start);
+    if anonymous {
+        merge_default_signatures(&mut symbols, &mut export_bindings);
+    }
     let document = SyntaxDocument::new(
         language.clone(),
         source.path.clone(),

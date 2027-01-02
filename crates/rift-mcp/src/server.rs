@@ -3826,8 +3826,35 @@ impl RiftMcp {
         if !deadline.is_spent() {
             let _ = REQUEST_TIME.try_with(|time| time.unfinished.take());
         }
-        let references =
+        let mut references =
             references.map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
+        if references
+            .package_callees()
+            .iter()
+            .any(rift_server::PackageCallee::needs_installed_position)
+        {
+            let accepted = resolved
+                .published
+                .configuration
+                .accepted_for_tool(wire::ErrorPhase::Read)?;
+            let tree = self.root.clone();
+            let kept = Arc::clone(&self.installed_analyses);
+            let refusals = Arc::clone(&resolved.published.engine_inventory.refusals);
+            references = self
+                .lanes
+                .read
+                .run("installed declaration positions", move || {
+                    let mut analyses = candidates::InstalledAnalyses::default();
+                    references.name_installed_positions(|callee| {
+                        analyses.installed_declaration(
+                            &kept, callee, &roots, &tree, &accepted, &refusals,
+                        )
+                    });
+                    Ok(references)
+                })
+                .await
+                .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
+        }
         if self.engine_tree_matches(resolved).await? {
             Ok(Some(references))
         } else {

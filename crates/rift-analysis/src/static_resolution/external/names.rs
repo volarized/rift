@@ -389,8 +389,35 @@ pub(super) const PYTHON_BUILTINS: [&str; 139] = [
     PythonBuiltin::Zip.as_str(),
 ];
 
+/// Node.js modules whose registration depends on a runtime option.
+pub(super) const NODE_FLAGGED: [&str; 9] = [
+    "bench",
+    "bench/reporters",
+    "dtls",
+    "ffi",
+    "quic",
+    "sqlite",
+    "stream/iter",
+    "vfs",
+    "zlib/iter",
+];
+
 /// Node.js built-in modules that load without the `node:` scheme, in byte order.
-pub(super) const NODE_BUILTIN_MODULES: [&str; 54] = [
+pub(super) const NODE_BUILTIN_MODULES: [&str; 70] = [
+    "_http_agent",
+    "_http_client",
+    "_http_common",
+    "_http_incoming",
+    "_http_outgoing",
+    "_http_server",
+    "_stream_duplex",
+    "_stream_passthrough",
+    "_stream_readable",
+    "_stream_transform",
+    "_stream_wrap",
+    "_stream_writable",
+    "_tls_common",
+    "_tls_wrap",
     "assert",
     "assert/strict",
     "async_hooks",
@@ -428,6 +455,7 @@ pub(super) const NODE_BUILTIN_MODULES: [&str; 54] = [
     "repl",
     "stream",
     "stream/consumers",
+    "stream/iter",
     "stream/promises",
     "stream/web",
     "string_decoder",
@@ -445,6 +473,47 @@ pub(super) const NODE_BUILTIN_MODULES: [&str; 54] = [
     "wasi",
     "worker_threads",
     "zlib",
+    "zlib/iter",
+];
+
+/// Node.js modules that require the `node:` scheme, including experimental modules.
+pub(super) const NODE_PREFIX_ONLY: [&str; 10] = [
+    "bench",
+    "bench/reporters",
+    "dtls",
+    "ffi",
+    "quic",
+    "sea",
+    "sqlite",
+    "test",
+    "test/reporters",
+    "vfs",
+];
+
+/// Modules registered by Bun, including its built-in replacements for packages.
+pub(super) const BUN_BUILTIN_MODULES: [&str; 22] = [
+    "@vercel/fetch",
+    "abort-controller",
+    "bun",
+    "bun:app",
+    "bun:ffi",
+    "bun:internal-for-testing",
+    "bun:jsc",
+    "bun:main",
+    "bun:sqlite",
+    "bun:test",
+    "bun:wrap",
+    "internal/repl",
+    "internal/repl/await",
+    "internal/repl/history",
+    "internal/test/binding",
+    "internal/util/inspect",
+    "internal:cluster/RoundRobinHandle",
+    "isomorphic-fetch",
+    "node-fetch",
+    "undici",
+    "utf-8-validate",
+    "ws",
 ];
 
 /// Defining path of one name the Rust standard prelude brings into every module.
@@ -525,6 +594,9 @@ mod tests {
         assert!(super::PYTHON_STANDARD_PACKAGES.is_sorted());
         assert!(super::PYTHON_BUILTINS.is_sorted());
         assert!(super::NODE_BUILTIN_MODULES.is_sorted());
+        assert!(super::NODE_PREFIX_ONLY.is_sorted());
+        assert!(super::NODE_FLAGGED.is_sorted());
+        assert!(super::BUN_BUILTIN_MODULES.is_sorted());
     }
 
     #[test]

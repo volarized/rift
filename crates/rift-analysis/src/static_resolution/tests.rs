@@ -2669,18 +2669,16 @@ fn javascript_dynamic_imports_from_commonjs_use_the_esm_loader() {
         ]);
         assert_eq!(found, expected, "{config:?}: {:?}", labelled(&result));
         for edge in imports {
+            let owner = if target(edge).ends_with("/other") {
+                "main#load"
+            } else if edge.binding.unit().key().as_str() == "control.mjs" {
+                "control"
+            } else {
+                "main#loaded"
+            };
             assert_eq!(
-                edge.edge_from.as_ref().expect("importing file").as_str(),
-                format!(
-                    "rift://symbol/javascript/{}",
-                    edge.binding
-                        .unit()
-                        .key()
-                        .as_str()
-                        .rsplit_once('.')
-                        .expect("file")
-                        .0
-                )
+                edge.edge_from.as_ref().expect("importer").as_str(),
+                format!("rift://symbol/javascript/{owner}")
             );
         }
     }
@@ -3703,7 +3701,7 @@ fn captured_static_replay_follows_an_installed_package_entry_language() {
     // Only the installed manifest changes: the importer's source and syntax stay the same.
     for (entry, target) in [
         ("./entry.js", "rift://symbol/javascript/pkg#run"),
-        ("./entry.ts", "rift://symbol/typescript/pkg#run"),
+        ("./entry.ts", "rift://symbol/javascript/pkg#run"),
     ] {
         let manifest = format!("{{\"name\":\"pkg\",\"exports\":\"{entry}\"}}");
         let metadata = [
@@ -7981,4 +7979,113 @@ mod workspace_package_resolution {
             );
         }
     }
+}
+
+#[test]
+fn unbound_imports_use_their_loader_and_count_unresolved_sites() {
+    use rift_protocol::read::EdgeKind;
+    let metadata = [(
+        "package.json",
+        r#"{"name":"app","dependencies":{"beacon":"1"}}"#,
+    )];
+    for (language, esm, common) in [
+        ("javascript", "app.mjs", "use.cjs"),
+        ("typescript", "app.mts", "use.cts"),
+    ] {
+        let result = resolution(
+            language,
+            &[
+                (
+                    esm,
+                    "import './leaf.js'; import 'beacon'; import 'beacon/a'; import 'node:fs'; import 'missing'; export async function load(name) { await import(name); await import('fs'); await import('beacon'); const { a } = await import('beacon/a'); await import('./leaf.js'); }",
+                ),
+                (
+                    common,
+                    "require('./leaf.js'); require('./helper.cjs'); require('beacon'); require('beacon/a'); require('fs'); require(name); function local(require) { require('hidden'); }",
+                ),
+                ("leaf.js", "export const a = 1;"),
+                (
+                    "helper.cjs",
+                    "var helper = { value: 1 }; module.exports = helper;",
+                ),
+            ],
+            &metadata,
+        );
+        let imports = result
+            .external
+            .iter()
+            .filter(|site| site.role == ReferenceRole::Import)
+            .collect::<Vec<_>>();
+        assert_eq!(imports.len(), 9, "{language} {imports:?}");
+        for suffix in ["/fs", "/beacon", "/beacon/a"] {
+            let sites = imports
+                .iter()
+                .filter(|site| site.target.as_str().ends_with(suffix))
+                .collect::<Vec<_>>();
+            assert_eq!(sites.len(), 3);
+            assert_eq!(
+                sites
+                    .iter()
+                    .filter(|site| site
+                        .edge_from
+                        .as_ref()
+                        .is_some_and(|id| id.as_str().ends_with("#load")))
+                    .count(),
+                1
+            );
+        }
+        // leaf.js uses ESM syntax. Static and dynamic imports load it, while
+        // require can load the CommonJS helper but cannot claim the ESM file.
+        let mut local = result
+            .occurrences
+            .iter()
+            .filter(|site| site.role == ReferenceRole::Import)
+            .map(|site| {
+                let file = site.binding.unit().key().as_str();
+                let imported = target(site).rsplit('/').next().expect("module name");
+                (file, imported)
+            })
+            .collect::<Vec<_>>();
+        local.sort_unstable();
+        assert_eq!(
+            local,
+            [(esm, "leaf"), (esm, "leaf"), (common, "helper")],
+            "{language}"
+        );
+        // The missing package, two computed names and the incompatible require.
+        assert_eq!(result.omitted.get(&EdgeKind::Imports), Some(&4));
+    }
+}
+
+#[test]
+fn empty_imports_and_wrapped_requires_belong_to_their_written_sites() {
+    let result = resolution(
+        "javascript",
+        &[
+            (
+                "app.mjs",
+                "import {} from 'node:fs'; export const load = import('node:fs');",
+            ),
+            (
+                "other.cjs",
+                "(require('node:fs')); function f(require) { (require('node:fs')); }",
+            ),
+        ],
+        &[],
+    );
+    let mut owners = result
+        .external
+        .iter()
+        .filter(|site| site.role == ReferenceRole::Import && site.target.as_str().ends_with("/fs"))
+        .map(|site| site.edge_from.as_ref().expect("importer").as_str())
+        .collect::<Vec<_>>();
+    owners.sort_unstable();
+    assert_eq!(
+        owners,
+        [
+            "rift://symbol/javascript/app",
+            "rift://symbol/javascript/app#load",
+            "rift://symbol/javascript/other"
+        ]
+    );
 }

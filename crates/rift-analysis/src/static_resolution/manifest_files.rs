@@ -19,6 +19,7 @@ pub(super) struct ManifestFiles {
     source_bytes_max: usize,
     /// How many of `files` are sources of the selection; the others are its context.
     selected: usize,
+    missing_installs: std::collections::BTreeSet<String>,
     files: Box<[(ProjectPath, FileKey)]>,
 }
 
@@ -32,6 +33,7 @@ impl ManifestFiles {
         let selected = configuration_sources(namespace.files().iter().copied());
         let context = configuration_sources(namespace.context_sources().iter().copied());
         let count = selected.len();
+        let missing_installs = super::external::missing_installs(namespace);
         let files = selected
             .into_iter()
             .chain(context)
@@ -43,6 +45,7 @@ impl ManifestFiles {
                 && held.release.as_deref() == namespace.release_version()
                 && held.source_bytes_max == source_bytes_max
                 && held.selected == count
+                && held.missing_installs == missing_installs
                 && held.files.len() == files.len()
                 && held
                     .files
@@ -58,6 +61,7 @@ impl ManifestFiles {
             release: namespace.release_version().map(str::to_owned),
             source_bytes_max,
             selected: count,
+            missing_installs,
             files: files
                 .into_iter()
                 .map(|(path, key)| (path.clone(), key.clone()))
@@ -73,6 +77,7 @@ impl ManifestFiles {
             )
         };
         self.namespace == other.namespace
+            && self.missing_installs == other.missing_installs
             && self.release == other.release
             && self.source_bytes_max == other.source_bytes_max
             && self
@@ -83,12 +88,14 @@ impl ManifestFiles {
     }
 
     fn bytes(&self) -> usize {
+        use get_size2::GetSize as _;
         let paths = self.files.iter().map(|(path, _)| path.as_str().len());
         paths
             .fold(
                 std::mem::size_of_val(self.files.as_ref()),
                 usize::saturating_add,
             )
+            .saturating_add(self.missing_installs.get_heap_size())
             .saturating_add(std::mem::size_of::<Self>())
     }
 }

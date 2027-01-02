@@ -13,17 +13,14 @@ pub(super) fn prepare(
     files: &PackageFiles<'_>,
     metadata: Option<&PackageMetadata>,
     selected: &[SelectedFile<'_>],
-    imported: &BTreeSet<&str>,
+    observed: &BTreeMap<(ShippedLanguage, &str), BTreeSet<&ProjectPath>>,
     prepared: &mut PreparedModule,
 ) {
     let mut conflicts = BTreeSet::new();
     for observation in input.modules() {
-        // A build observed under `import` holds the module; the decision is made, not unknown.
-        if observation.declarations().is_empty()
-            && !observation
-                .export_conditions()
-                .contains(&EcmaScriptKeyword::Import.as_str())
-            && imported.contains(observation.module())
+        if observed
+            .get(&(ShippedLanguage::JavaScript, observation.module()))
+            .is_some_and(|holders| !holders.contains(observation.implementation().path()))
         {
             continue;
         }
@@ -39,6 +36,15 @@ pub(super) fn prepare(
             continue;
         }
         if observation.declarations().is_empty() {
+            if observation
+                .export_conditions()
+                .contains(&EcmaScriptKeyword::Import.as_str())
+                && observed
+                    .get(&(ShippedLanguage::JavaScript, observation.module()))
+                    .is_some_and(|paths| paths.contains(implementation.path))
+            {
+                continue;
+            }
             commonjs::prepare(
                 input,
                 files,
@@ -105,6 +111,58 @@ pub(super) fn prepare(
     }
 }
 
+/// An independently observed implementation can have its own, different
+/// signature. Keep that checked declaration join at the implementation's path
+/// when another observation won the package name. Never move a shared stub.
+pub(super) fn join_path_builds(
+    input: &ModulePlacementInput<'_>,
+    files: &PackageFiles<'_>,
+    metadata: &PackageMetadata,
+    selected: &[SelectedFile<'_>],
+    observed: &BTreeMap<(ShippedLanguage, &str), BTreeSet<&ProjectPath>>,
+    prepared: &mut PreparedModule,
+) {
+    let mut conflicts = BTreeSet::new();
+    for observation in input.modules() {
+        let module = observation.module();
+        let Some(winner) = observed.get(&(ShippedLanguage::JavaScript, module)) else {
+            continue;
+        };
+        if winner.contains(observation.implementation().path())
+            || observation.declarations().is_empty()
+        {
+            continue;
+        }
+        let Some(implementation) = javascript_file(files, selected, observation) else {
+            continue;
+        };
+        for path in joined_files(files, metadata, selected, observation) {
+            if observed
+                .get(&(ShippedLanguage::TypeScript, module))
+                .is_some_and(|held| held.contains(path))
+            {
+                continue;
+            }
+            let Some(declaration) = selected.iter().find(|file| file.path == path) else {
+                continue;
+            };
+            let (Some(types), Some(targets)) = (
+                prepared.anchors.get(path.as_str()),
+                prepared.anchors.get(implementation.path.as_str()),
+            ) else {
+                continue;
+            };
+            let mapped = map_files(declaration, implementation, types, targets, None);
+            merge_mappings(prepared, path.as_str(), mapped, &mut conflicts);
+        }
+    }
+    for (path, name) in conflicts {
+        if let Some(mappings) = prepared.mappings.get_mut(&path) {
+            mappings.remove(&name);
+        }
+    }
+}
+
 /// The files admitted resolver observations give each module, by language.
 pub(super) fn observed_files<'input>(
     input: &ModulePlacementInput<'input>,
@@ -113,7 +171,7 @@ pub(super) fn observed_files<'input>(
     selected: &[SelectedFile<'_>],
     imported: &BTreeSet<&str>,
 ) -> BTreeMap<(ShippedLanguage, &'input str), BTreeSet<&'input ProjectPath>> {
-    let mut observed = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut winners = BTreeMap::new();
     for observation in input.modules() {
         let Some(implementation) = javascript_file(files, selected, observation) else {
             continue;
@@ -133,23 +191,43 @@ pub(super) fn observed_files<'input>(
             !joined.is_empty()
         };
         if admitted {
-            observed
-                .entry((ShippedLanguage::JavaScript, module))
-                .or_default()
-                .insert(observation.implementation().path());
-            observed
-                .entry((ShippedLanguage::TypeScript, module))
-                .or_default()
-                .extend(joined);
+            let conditions = observation.export_conditions();
+            // The manifest decides which paths are admissible. Rank only those
+            // observations, breaking ties by path, never by arrival order.
+            let priority = if conditions.contains(&EcmaScriptKeyword::Import.as_str()) {
+                0
+            } else if conditions.contains(&EcmaScriptWellKnownName::Require.as_str()) {
+                2
+            } else {
+                1
+            };
+            let candidate = (priority, observation.implementation().path());
+            let (best, declarations) = winners
+                .entry(module)
+                .or_insert_with(|| (candidate, BTreeSet::new()));
+            if candidate < *best {
+                *best = candidate;
+                declarations.clear();
+            }
+            if candidate == *best {
+                declarations.extend(joined);
+            }
         }
+    }
+    let mut observed = BTreeMap::new();
+    for (module, ((_, path), declarations)) in winners {
+        observed.insert(
+            (ShippedLanguage::JavaScript, module),
+            BTreeSet::from([path]),
+        );
+        observed.insert((ShippedLanguage::TypeScript, module), declarations);
     }
     observed.retain(|_, files| !files.is_empty());
     observed
 }
 
 /// Modules a build observed under `import` holds: the manifest's conditions describe that
-/// build, its file is selected and is the one the static entries give the module, and no
-/// admitted observation joins declarations to the module.
+/// build, its file is selected and is the one the static entries give the module. A declaration join does not change this selection.
 pub(super) fn import_builds<'input>(
     input: &ModulePlacementInput<'input>,
     files: &PackageFiles<'_>,
@@ -157,15 +235,6 @@ pub(super) fn import_builds<'input>(
     selected: &[SelectedFile<'_>],
     entries: &BTreeMap<ProjectPath, Option<String>>,
 ) -> BTreeSet<&'input str> {
-    let joined = input
-        .modules()
-        .iter()
-        .filter(|observation| {
-            javascript_file(files, selected, observation).is_some()
-                && !joined_files(files, metadata, selected, observation).is_empty()
-        })
-        .map(|observation| observation.module())
-        .collect::<BTreeSet<_>>();
     input
         .modules()
         .iter()
@@ -175,7 +244,6 @@ pub(super) fn import_builds<'input>(
                 && observation
                     .export_conditions()
                     .contains(&EcmaScriptKeyword::Import.as_str())
-                && !joined.contains(module)
                 && javascript_file(files, selected, observation).is_some()
                 && entries
                     .get(observation.implementation().path())

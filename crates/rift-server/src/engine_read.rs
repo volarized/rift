@@ -173,6 +173,20 @@ impl EngineReferences {
         &self.package_callees
     }
 
+    /// Name only positions that must be read from the installation. Keep the others
+    /// for the batch of published positions.
+    pub fn name_installed_positions(
+        &mut self,
+        named: impl FnMut(&PackageCallee) -> Option<CalleeDeclaration>,
+    ) {
+        let (installed, published) = std::mem::take(&mut self.package_callees)
+            .into_iter()
+            .partition(PackageCallee::needs_installed_position);
+        self.package_callees = installed;
+        self.name_package_callees(named);
+        self.package_callees = published;
+    }
+
     /// Ends each waiting callee's edge at the declaration `named` answers for it, with its
     /// kind and the exact package that holds it, and counts the callees `named` answers
     /// nothing for as dropped.

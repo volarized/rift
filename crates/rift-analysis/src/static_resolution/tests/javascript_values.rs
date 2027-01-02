@@ -603,8 +603,8 @@ fn javascript_shorthand_members_call_only_names_bound_to_functions() {
 
 #[test]
 fn commonjs_literal_members_need_a_pair_and_closed_require_uses() {
-    let library = "module.exports = { run: function () {}, go() {} };\n";
-    let closed = "const lib = require('./lib.cjs');\nfunction use() { lib.run(); }\n";
+    let library = "module.exports = { run: function () {}, arrow: () => {}, go() {} };\n";
+    let closed = "const lib = require('./lib.cjs');\nfunction use() { lib.run(); lib.arrow(); }\n";
     let method = "const lib = require('./lib.cjs');\nfunction use() { lib.go(); }\n";
     let open =
         "const lib = require('./lib.cjs');\nfunction use() { lib.run(); }\nconst load = require;\n";
@@ -628,6 +628,10 @@ fn commonjs_literal_members_need_a_pair_and_closed_require_uses() {
     assert_eq!(
         reads("closed.cjs", closed, "lib.run"),
         ["rift://symbol/javascript/lib#default/run"]
+    );
+    assert_eq!(
+        reads("closed.cjs", closed, "lib.arrow"),
+        ["rift://symbol/javascript/lib#default/arrow"]
     );
     // A method definition is not a settled pair a new literal member can name.
     assert_eq!(reads("method.cjs", method, "lib.go"), Vec::<String>::new());

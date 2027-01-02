@@ -896,6 +896,9 @@ impl SyntaxPublicationBuilder {
                 SourceRange::new(alias.range.start, alias.range.end)?,
             );
             let mut kinds = vec![rift_protocol::read::SymbolKind::Alias];
+            if alias.module_target.is_some() && alias.identity.path().declarations().is_empty() {
+                kinds.push(rift_protocol::read::SymbolKind::Module);
+            }
             if alias.visibility.is_none() {
                 kinds.push(rift_protocol::read::SymbolKind::Public);
             }

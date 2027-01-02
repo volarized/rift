@@ -67,6 +67,7 @@ pub struct ModulePlacementInput<'input> {
     shared_sources: usize,
     shared_bytes: u64,
     shared_tree: Option<&'input crate::WorkspaceSemantics>,
+    pub(crate) package_cancellation: Option<&'input std::sync::atomic::AtomicBool>,
     namespace: &'input SymbolNamespace,
     release_version: Option<&'input str>,
     rust_configuration: Option<(&'input ProjectPath, &'input [&'input str])>,
@@ -105,6 +106,9 @@ impl<'input> ModulePlacementInput<'input> {
 
     pub(crate) fn cancelled(&self) -> bool {
         self.cancellation.is_some_and(|check| (check.0)())
+            || self
+                .package_cancellation
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The identity key one of this input's sources stands under.
@@ -127,6 +131,7 @@ impl<'input> ModulePlacementInput<'input> {
             syntax: input.limits.syntax(),
             library: input.library,
             modules: input.modules,
+            package_cancellation: input.cancellation,
             dependencies: input.dependencies,
             build_paths: input.build_paths,
             cancellation: None,
@@ -232,6 +237,7 @@ impl<'input> ModulePlacementInput<'input> {
             syntax,
             library: None,
             modules: &[],
+            package_cancellation: None,
             dependencies: &[],
             build_paths: None,
             cancellation: None,

@@ -583,10 +583,16 @@ impl<'source> Exports<'_, 'source> {
                 continue;
             }
             let literal = file.facts.commonjs_export()?.literal?;
-            let owner = file.qualified_target("default")?;
+            let owner = file.qualified_target(EcmaScriptKeyword::Default.as_str())?;
             return (owner.symbol.kind == EcmaScriptSymbolKind::Object.as_str()
                 && owner.symbol.body_range == Some(literal))
-            .then(|| file.qualified_target(&format!("default.{}", name?)))?
+            .then(|| {
+                file.qualified_target(&format!(
+                    "{}.{}",
+                    EcmaScriptKeyword::Default.as_str(),
+                    name?
+                ))
+            })?
             .filter(|member| {
                 member.symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
                     && file.exported_pair_is_settled(*member)
@@ -751,7 +757,7 @@ impl<'source> Exports<'_, 'source> {
                 module: file.text(module)?,
                 name: export
                     .and_then(|range| file.text(range))
-                    .unwrap_or("default"),
+                    .unwrap_or(EcmaScriptKeyword::Default.as_str()),
             }),
             StaticBindingKind::JavaScriptEdgeNamespace { module } => Some(Export::Module {
                 module: file.text(module)?,
@@ -914,7 +920,7 @@ impl<'source> Exports<'_, 'source> {
                 .facts
                 .commonjs_export()
                 .and_then(|export| export.literal)
-                .and_then(|_| supplied.qualified_target("default")),
+                .and_then(|_| supplied.qualified_target(EcmaScriptKeyword::Default.as_str())),
         };
         let Some(owner) = owner else {
             return false;
@@ -2287,13 +2293,7 @@ impl<'source> File<'source> {
             return Some(());
         }
         let mut declared = None;
-        for member in self.facts.members() {
-            work.charge();
-            self.members
-                .entry(member.range)
-                .and_modify(|entry| *entry = None)
-                .or_insert(Some(member));
-        }
+        self.index_member_ranges(work);
         let mut repeated = BTreeMap::new();
         for &range in self.facts.assignments() {
             work.charge();
@@ -2339,6 +2339,13 @@ impl<'source> File<'source> {
             self.index_javascript_object_write(member, key.clone(), work);
             self.index_exported_object_write(member, key, &mut declared, work);
             let Some((receiver, slot)) = self.javascript_export_slot(member) else {
+                if self.commonjs_object_alias(member.receiver, work) {
+                    let slot = member
+                        .member
+                        .and_then(|key| self.text(key))
+                        .map_or(ExportSlot::Unknown, ExportSlot::Named);
+                    self.record_export_write(slot, range.start, &mut repeated);
+                }
                 continue;
             };
             if matches!(
@@ -2365,12 +2372,100 @@ impl<'source> File<'source> {
                 self.record_export_write(slot, range.start, &mut repeated);
             }
         }
+        self.index_commonjs_object_writes(&mut repeated, work);
         self.index_commonjs_class_initializations(&repeated);
         self.module_value.writes.sort_unstable();
         let (value, modules) = self.module_value(work);
         self.module_value.value = value;
         self.module_value.modules = modules;
         Some(())
+    }
+
+    fn index_member_ranges(&mut self, work: &mut Work) {
+        for member in self.facts.members() {
+            work.charge();
+            self.members
+                .entry(member.range)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(member));
+        }
+    }
+
+    fn index_commonjs_object_writes(
+        &mut self,
+        repeated: &mut BTreeMap<&'source str, [u64; 2]>,
+        work: &mut Work,
+    ) {
+        for &(call, receiver, key) in self.facts.object_writes() {
+            work.charge();
+            if !matches!(
+                self.binding(
+                    EcmaScriptWellKnownName::Object.as_str(),
+                    call.start,
+                    |_| true,
+                    work
+                ),
+                super::Binding::Missing
+            ) || !(self.commonjs_object(receiver, work)
+                || self.commonjs_object_alias(receiver, work))
+            {
+                continue;
+            }
+            let slot = key
+                .and_then(|key| self.text(key))
+                .map_or(ExportSlot::Unknown, ExportSlot::Named);
+            // A checked defineProperty binding owns the write at its own call.
+            self.record_export_write(slot, call.start, repeated);
+        }
+    }
+
+    fn commonjs_object(&self, receiver: ByteRange, work: &mut Work) -> bool {
+        let name = match self.text(receiver).and_then(EcmaScriptWellKnownName::parse) {
+            Some(EcmaScriptWellKnownName::Exports) => EcmaScriptWellKnownName::Exports,
+            Some(EcmaScriptWellKnownName::ModuleExports) => EcmaScriptWellKnownName::Module,
+            _ => return false,
+        };
+        matches!(
+            self.binding(name.as_str(), receiver.start, |_| true, work),
+            super::Binding::Missing
+        )
+    }
+
+    fn commonjs_object_alias(&self, mut receiver: ByteRange, work: &mut Work) -> bool {
+        // An initializer must precede the read that uses it. Following earlier
+        // reads also fixes the value of b = a before a later reassignment of a.
+        while let Some(name) = self.text(receiver) {
+            work.charge();
+            let super::Binding::Found(binding) = self.binding(name, receiver.start, |_| true, work)
+            else {
+                break;
+            };
+            let Some(value) = self
+                .target_at(binding.name)
+                .and_then(super::Index::javascript_alias_initializer)
+            else {
+                break;
+            };
+            if value.end > receiver.start || binding.available_from > receiver.start {
+                break;
+            }
+            if let Some(writes) = self.assignments.name_writes.get(name) {
+                for &position in writes {
+                    work.charge();
+                    if position >= binding.available_from
+                        && position < receiver.start
+                        && matches!(self.binding(name,position, |_| true,work),super::Binding::Found(target) if target.name == binding.name)
+                    {
+                        return false;
+                    }
+                }
+            }
+            if self.commonjs_object(value, work) {
+                return true;
+            }
+            receiver = value;
+        }
+        false
     }
 
     /// Retains exactly two named writes for checking an initial placeholder.

@@ -1,7 +1,7 @@
 //! TypeScript and JavaScript module identities from captured package metadata.
 
-use rift_syntax::EcmaScriptExtension;
 use rift_syntax::ShippedLanguage;
+use rift_syntax::{EcmaScriptExtension, EcmaScriptSymbolKind as Kind};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use serde::{Deserialize, Deserializer, de};
 use super::{ExportBinding, PreparedModule, SelectedFile};
 use crate::ModulePlacementInput;
 
+mod builds;
 pub(crate) mod cache;
 pub(crate) mod commonjs;
 mod compiler_options;
@@ -150,24 +151,44 @@ fn prepare_with(
         { PackageFiles::captured(input) }
     );
     files.observe_placement(input);
-    let mut imported = BTreeSet::new();
+    let mut observed = BTreeMap::new();
     // Each file an entry names, with a module or without one the entries settle.
+    let mut groups = builds::Groups::default();
     let mut entry_files = BTreeSet::new();
     if let Some(metadata) = &metadata {
-        let entries = [ShippedLanguage::TypeScript, ShippedLanguage::JavaScript].map(|language| {
-            let has_files = selected
-                .iter()
-                .any(|file| module_language(file.syntax.language()) == Some(language));
-            let (modules, unresolved) = entry_modules(&files, metadata, language, has_files);
-            prepared.unresolved_exports |=
-                unresolved && (has_files || language != ShippedLanguage::TypeScript);
-            (language, modules)
-        });
+        let mut aliases = BTreeMap::new();
+        let mut walk = builds::Walk::new(input);
+        let mut entries =
+            [ShippedLanguage::TypeScript, ShippedLanguage::JavaScript].map(|language| {
+                let has_files = selected
+                    .iter()
+                    .any(|file| module_language(file.syntax.language()) == Some(language));
+                let (modules, unresolved) = entry_modules(
+                    &files,
+                    metadata,
+                    language,
+                    has_files,
+                    &mut aliases,
+                    &mut walk,
+                );
+                prepared.unresolved_exports |=
+                    unresolved && (has_files || language != ShippedLanguage::TypeScript);
+                (language, modules)
+            });
+        if matches!(input.namespace(), SymbolNamespace::Package { manager, .. } if manager == "npm")
+        {
+            if let Some(discovered) = walk.discover(input, &files, metadata, selected) {
+                groups = discovered;
+                groups.choose_declarations(&mut entries[0].1, &mut aliases);
+            } else {
+                prepared.unresolved_exports = true;
+            }
+        }
         // The file an admitted observation names holds its module before any file the
-        // manifest alone names. Two admitted observations of one module still share its
-        // identity (#995).
-        imported = observations::import_builds(input, &files, metadata, selected, &entries[1].1);
-        let observed = observations::observed_files(input, &files, metadata, selected, &imported);
+        // manifest alone names. Select the holder before either placement pass.
+        let imported =
+            observations::import_builds(input, &files, metadata, selected, &entries[1].1);
+        observed = observations::observed_files(input, &files, metadata, selected, &imported);
         let entries = entries.map(|(language, modules)| {
             let kept = modules
                 .into_iter()
@@ -184,42 +205,24 @@ fn prepare_with(
         for (language, modules) in &entries {
             entry_files.extend(modules.keys().map(|path| (*language, path.clone())));
         }
-        let inventory = selected
-            .iter()
-            .filter_map(|file| {
-                module_language(file.syntax.language()).map(|language| (file.path, language))
-            })
-            .collect::<BTreeSet<_>>();
-        for (language, modules) in &entries {
-            if selected
-                .iter()
-                .any(|file| module_language(file.syntax.language()) == Some(*language))
-            {
-                prepared.unresolved_exports |= modules
-                    .keys()
-                    .any(|path| !inventory.contains(&(path, *language)));
-            }
-        }
-        for file in selected {
-            let Some(module) = entries
-                .iter()
-                .find(|(language, _)| module_language(file.syntax.language()) == Some(*language))
-                .and_then(|(_, modules)| modules.get(file.path))
-                .and_then(Option::as_deref)
-            else {
-                continue;
-            };
-            prepare_entry_file(input, &files, file, module, &mut prepared);
-        }
+        place_entries(
+            input,
+            &files,
+            selected,
+            &entries,
+            &mut aliases,
+            &mut prepared,
+        );
         prepare_ambient_modules(input, &files, selected, &mut prepared);
         map_declared_types(&files, metadata, selected, &mut prepared);
     }
+    prepare_node_builtins(input, &files, selected, &mut prepared);
     observations::prepare(
         input,
         &files,
         metadata.as_ref(),
         selected,
-        &imported,
+        &observed,
         &mut prepared,
     );
     if let Some(metadata) = &metadata {
@@ -232,9 +235,98 @@ fn prepare_with(
             &mut prepared,
         );
     }
+    if let Some(metadata) = &metadata {
+        observations::join_path_builds(input, &files, metadata, selected, &observed, &mut prepared);
+    }
     prepare_local_files(input, &files, selected, &mut prepared, local_file);
     prepare_relative_augmentations(input, &files, selected, &mut prepared);
+    groups.place(selected, &mut prepared);
     (prepared, files.placement_queries())
+}
+
+fn place_entries(
+    input: &ModulePlacementInput<'_>,
+    files: &PackageFiles<'_>,
+    selected: &[SelectedFile<'_>],
+    entries: &[(ShippedLanguage, BTreeMap<ProjectPath, Option<String>>)],
+    aliases: &mut BTreeMap<(ShippedLanguage, ProjectPath), Vec<String>>,
+    prepared: &mut PreparedModule,
+) {
+    let inventory = selected
+        .iter()
+        .filter_map(|file| {
+            module_language(file.syntax.language()).map(|language| (file.path, language))
+        })
+        .collect::<BTreeSet<_>>();
+    for (language, modules) in entries {
+        if selected
+            .iter()
+            .any(|file| module_language(file.syntax.language()) == Some(*language))
+        {
+            prepared.unresolved_exports |= modules
+                .keys()
+                .any(|path| !inventory.contains(&(path, *language)));
+        }
+    }
+    for file in selected {
+        let Some(module) = entries
+            .iter()
+            .find(|(language, _)| module_language(file.syntax.language()) == Some(*language))
+            .and_then(|(_, modules)| modules.get(file.path))
+            .and_then(Option::as_deref)
+        else {
+            continue;
+        };
+        prepare_entry_file(input, files, file, module, prepared);
+        if let Some(language) = module_language(file.syntax.language())
+            && let Some(names) = aliases.remove(&(language, file.path.clone()))
+        {
+            place_module_aliases(input, file, names, prepared);
+        }
+    }
+}
+
+fn prepare_node_builtins(
+    input: &ModulePlacementInput<'_>,
+    files: &PackageFiles<'_>,
+    selected: &[SelectedFile<'_>],
+    prepared: &mut PreparedModule,
+) {
+    if matches!(input.namespace(), SymbolNamespace::Runtime { runtime } if runtime == "node")
+        && ShippedLanguage::of(input.language()) == Some(ShippedLanguage::JavaScript)
+        && input.modules().is_empty()
+    {
+        for file in selected {
+            if !crate::static_resolution::is_declaration_file(file.path.as_str())
+                || !selected_source_is_valid(files, file)
+            {
+                continue;
+            }
+            let mut anchors = declaration_anchors(input, file, None);
+            let mut mappings = BTreeMap::new();
+            anchors.retain(|name, anchor| {
+                let Some(identity) = crate::static_resolution::node_builtin_address(anchor) else {
+                    return false;
+                };
+                mappings.insert(
+                    name.clone(),
+                    LogicalDeclaration {
+                        identity,
+                        language: ShippedLanguage::JavaScript.language(),
+                    },
+                );
+                true
+            });
+            if !anchors.is_empty() {
+                prepared
+                    .anchors
+                    .insert(file.path.as_str().to_owned(), anchors.into());
+                prepared
+                    .mappings
+                    .insert(file.path.as_str().to_owned(), mappings);
+            }
+        }
+    }
 }
 
 fn prepare_local_files(
@@ -972,7 +1064,7 @@ fn owned_exports(
         .symbols()
         .iter()
         .filter(|symbol| {
-            (symbol.syntax_element_kind == Some("pair")
+            (symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
                 || symbol.container.as_deref() == Some(EXPORTS_NAME))
                 && anchors.contains_key(&symbol.qualified_name)
         })
@@ -1084,6 +1176,8 @@ pub(crate) fn checked_javascript_module_paths<'input>(
             &metadata,
             ShippedLanguage::JavaScript,
             true,
+            &mut BTreeMap::new(),
+            &mut builds::Walk::new(input),
         )
         .0
     } else {
@@ -1187,11 +1281,20 @@ fn entry_modules(
     metadata: &PackageMetadata,
     language: ShippedLanguage,
     has_files: bool,
+    aliases: &mut BTreeMap<(ShippedLanguage, ProjectPath), Vec<String>>,
+    walk: &mut builds::Walk<'_>,
 ) -> (BTreeMap<ProjectPath, Option<String>>, bool) {
-    let mut declaration_root = (language == ShippedLanguage::TypeScript)
-        .then(|| metadata.exports.as_ref()?.direct_root()?.strip_prefix("./"))
+    let declaration_root = (language == ShippedLanguage::TypeScript)
+        .then(|| {
+            metadata
+                .exports
+                .as_ref()?
+                .target(language)?
+                .strip_prefix("./")
+        })
         .flatten()
-        .and_then(|runtime| files.runtime_declaration(runtime));
+        .filter(|path| export_subpath_is_valid(path))
+        .and_then(|path| files.export_type_root(path));
     let Some(export_map @ Exports::Subpaths(exports)) = &metadata.exports else {
         let entry =
             declaration_root.map_or_else(|| entry::resolve(files, metadata, language), Entry::File);
@@ -1201,111 +1304,108 @@ fn entry_modules(
             Entry::Absent => (BTreeMap::new(), false),
         };
     };
-    let mut pattern_entries = exports
-        .0
-        .iter()
-        .filter(|(key, _)| key.contains('*'))
-        .map(|(key, target)| {
-            (
-                key.as_str(),
-                pattern_candidates(files, export_map, &metadata.name, key, target, language),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
     let mut candidates = BTreeMap::<ProjectPath, Vec<EntryCandidate>>::new();
-    let mut declaration_subpaths = if language == ShippedLanguage::TypeScript {
-        runtime_subpath_declarations(files, export_map, &pattern_entries)
-    } else {
-        BTreeMap::new()
-    };
     let mut unresolved = false;
     for (key, target) in &exports.0 {
-        if key.contains('*') {
-            match pattern_entries.remove(key.as_str()).flatten() {
-                Some(entries) => {
-                    for (path, entry) in entries {
-                        let path = declaration_subpaths.remove(&entry.key).unwrap_or(path);
-                        candidates.entry(path).or_default().push(entry);
-                    }
-                }
-                None => unresolved = true,
-            }
-            continue;
-        }
-        let suffix = if key == "." {
-            ""
-        } else if let Some(suffix) = key.strip_prefix("./") {
-            if !export_subpath_is_valid(suffix) {
-                unresolved = true;
-                continue;
-            }
-            &key[1..]
-        } else {
+        if walk.step().is_none() {
             unresolved = true;
-            continue;
-        };
-        let path = (key == ".")
-            .then(|| declaration_root.take())
-            .flatten()
-            .or_else(|| declaration_subpaths.remove(key.as_str()))
-            .or_else(|| {
-                target
-                    .target(language)
-                    .and_then(|path| path.strip_prefix("./"))
-                    .filter(|relative| export_subpath_is_valid(relative))
-                    .and_then(|relative| ProjectPath::new(relative).ok())
-            });
-        let Some(path) = path else {
+            break;
+        }
+        let (primary, choices) = target.publication_routes(language);
+        if primary.is_none() {
             unresolved |= !target.excludes_all(language);
-            continue;
-        };
-        candidates.entry(path).or_default().push(EntryCandidate {
-            key: key.clone(),
-            module: format!("{}{suffix}", metadata.name),
-            unconditional: target.is_unconditional(language),
-            pattern: false,
-        });
+        }
+        let types = language == ShippedLanguage::TypeScript;
+        for choice in choices {
+            let Some(entries) = route_candidates(
+                files,
+                export_map,
+                &metadata.name,
+                (key, target),
+                language,
+                choice,
+                walk,
+            ) else {
+                unresolved |= primary == Some(choice);
+                continue;
+            };
+            for (path, entry) in entries {
+                if !types
+                    || (!entry.inferred
+                        && crate::static_resolution::is_declaration_file(path.as_str()))
+                {
+                    walk.record(&entry, path.clone());
+                }
+                if primary == Some(choice) {
+                    candidates.entry(path).or_default().push(entry);
+                }
+            }
+        }
     }
     let modules = candidates
         .into_iter()
         .map(|(path, candidates)| {
-            let (module, unresolved_aliases) = file_module(candidates);
-            unresolved |= unresolved_aliases || module.is_none();
+            let previous = shared_inferred(&candidates)
+                .then(|| format!("{}/{}", metadata.name, path.as_str()));
+            let (module, others) = file_module(candidates, previous);
+            if !others.is_empty() {
+                aliases.insert((language, path.clone()), others);
+            }
             (path, module)
         })
         .collect();
     (modules, unresolved)
 }
 
-/// Invert the selected target over captured files, then resolve each proposed name.
-fn pattern_candidates(
+/// Expand one selected route once, sharing the resulting files between
+/// declaration placement, aliases and build discovery.
+fn route_candidates(
     files: &PackageFiles<'_>,
     exports: &Exports,
     name: &str,
-    key: &str,
-    target: &ExportTarget,
+    (key, target): (&str, &ExportTarget),
     language: ShippedLanguage,
+    pattern: &str,
+    walk: &mut builds::Walk<'_>,
 ) -> Option<BTreeMap<ProjectPath, EntryCandidate>> {
+    if !key.contains('*') {
+        let suffix = if key == "." {
+            ""
+        } else {
+            export_subpath_is_valid(key.strip_prefix("./")?).then_some(&key[1..])?
+        };
+        let relative = pattern.strip_prefix("./")?;
+        if !export_subpath_is_valid(relative) {
+            return None;
+        }
+        let path = ProjectPath::new(relative).ok()?;
+        let selected = entry_file(files, language, &path);
+        let inferred = selected != path;
+        return Some(BTreeMap::from([(
+            selected,
+            EntryCandidate {
+                inferred,
+                key: key.to_owned(),
+                module: format!("{name}{suffix}"),
+                unconditional: target.is_unconditional(language),
+                pattern: false,
+            },
+        )]));
+    }
     let (prefix, suffix) = key.split_once('*').filter(|(prefix, suffix)| {
         prefix.starts_with("./")
             && !suffix.contains('*')
             && export_subpath_is_valid(&key[2..].replace('*', "pattern"))
     })?;
-    if target.excludes_all(language) {
-        return Some(BTreeMap::new());
-    }
-    let pattern = target.target(language)?;
     if !pattern.contains('*') {
         return None;
     }
     let mut candidates = BTreeMap::new();
-    for path in files.paths() {
-        let spelled = format!("./{path}");
-        let Some(matched) = target_pattern_match(pattern, &spelled) else {
-            continue;
-        };
+    let captures = walk.captures(files, pattern, language)?;
+    for matched in captures.iter().map(String::as_str) {
+        walk.step()?;
         let subpath = format!("{prefix}{matched}{suffix}");
-        if !export_subpath_is_valid(&subpath[2..]) || !export_subpath_is_valid(path) {
+        if !export_subpath_is_valid(&subpath[2..]) {
             continue;
         }
         // Inverting a target only proposes a name. Resolve that name again so an
@@ -1318,12 +1418,15 @@ fn pattern_candidates(
         {
             continue;
         }
-        let Ok(path) = ProjectPath::new(path) else {
-            continue;
-        };
+        let runtime =
+            expanded_pattern(pattern.strip_prefix("./")?, matched, PROJECT_PATH_BYTES_MAX)?;
+        let runtime = ProjectPath::new(runtime).ok()?;
+        let selected = entry_file(files, language, &runtime);
+        let inferred = selected != runtime;
         candidates.insert(
-            path,
+            selected,
             EntryCandidate {
+                inferred,
                 module: format!("{name}{}", &subpath[1..]),
                 key: subpath,
                 unconditional: target.is_unconditional(language),
@@ -1360,113 +1463,123 @@ fn target_pattern_match<'path>(pattern: &str, path: &'path str) -> Option<&'path
     (pattern.replace('*', matched) == path).then_some(matched)
 }
 
-/// A direct runtime subpath can seed a declaration only when no other route claims it.
-fn runtime_subpath_declarations(
+/// Substitution precedes the runtime file probe, including for declaration-only archives.
+fn entry_file(
     files: &PackageFiles<'_>,
-    exports: &Exports,
-    pattern_entries: &BTreeMap<&str, Option<BTreeMap<ProjectPath, EntryCandidate>>>,
-) -> BTreeMap<String, ProjectPath> {
-    let Exports::Subpaths(subpaths) = exports else {
-        return BTreeMap::new();
-    };
-    let mut explicit = BTreeSet::new();
-    let mut inferred = BTreeMap::new();
-    for (key, target) in &subpaths.0 {
-        let pattern = key.contains('*');
-        let paths = if pattern {
-            pattern_entries
-                .get(key.as_str())
-                .and_then(Option::as_ref)
-                .into_iter()
-                .flatten()
-                .map(|(path, entry)| (entry.key.clone(), path.clone()))
-                .collect::<Vec<_>>()
-        } else {
-            if key != "." && !key.strip_prefix("./").is_some_and(export_subpath_is_valid) {
-                continue;
-            }
-            let Some(path) = target
-                .target(ShippedLanguage::TypeScript)
-                .and_then(|path| path.strip_prefix("./"))
-                .filter(|path| export_subpath_is_valid(path))
-                .and_then(|path| ProjectPath::new(path).ok())
-            else {
-                continue;
-            };
-            vec![(key.clone(), path)]
-        };
-        for (key, path) in paths {
-            if crate::static_resolution::is_declaration_file(path.as_str()) {
-                explicit.insert(path);
-            } else if let Some(declaration) = files.runtime_declaration(path.as_str()) {
-                let candidate =
-                    (key != "." && matches!(target, ExportTarget::Direct(_))).then_some(key);
-                inferred
-                    .entry(declaration)
-                    .and_modify(|(prior_pattern, prior)| {
-                        if *prior_pattern == pattern {
-                            *prior = None;
-                        } else if *prior_pattern {
-                            // Authored routes keep priority over expanded pattern aliases.
-                            *prior_pattern = false;
-                            prior.clone_from(&candidate);
-                        }
-                    })
-                    .or_insert((pattern, candidate));
-            }
-        }
+    language: ShippedLanguage,
+    path: &ProjectPath,
+) -> ProjectPath {
+    if language == ShippedLanguage::TypeScript
+        && let Some(file) = files.export_type_root(path.as_str())
+    {
+        return file;
     }
-    inferred
-        .into_iter()
-        .filter_map(|(path, (_, key))| (!explicit.contains(&path)).then_some((key?, path)))
-        .collect()
+    path.clone()
+}
+
+/// Competing inferred routes previously left the declaration at its file address.
+fn shared_inferred(entries: &[EntryCandidate]) -> bool {
+    entries.len() > 1
+        && entries
+            .iter()
+            .all(|route| route.inferred && route.key != ".")
+        && (entries.iter().all(|route| route.pattern)
+            || entries.iter().filter(|route| !route.pattern).count() > 1)
 }
 
 /// One subpath whose target is a file.
 struct EntryCandidate {
+    inferred: bool,
     key: String,
     module: String,
     unconditional: bool,
     pattern: bool,
 }
 
-/// The module of the selected file and whether competing unconditional aliases remain.
-/// Expanded patterns do not displace authored exact routes, even conditional ones.
-/// Among unconditional routes only the authored package root can settle a shared file.
-/// Otherwise preserve the existing precedence of unconditional routes and ordered keys.
-fn file_module(mut candidates: Vec<EntryCandidate>) -> (Option<String>, bool) {
-    let unresolved_patterns = candidates.iter().any(|candidate| candidate.pattern)
-        && candidates
-            .iter()
-            .filter(|candidate| candidate.unconditional)
-            .count()
-            > 1;
-    if candidates.iter().any(|candidate| !candidate.pattern) {
-        candidates.retain(|candidate| !candidate.pattern);
-    }
-    let unconditional = candidates
-        .iter()
-        .filter(|candidate| candidate.unconditional)
-        .count();
-    if unconditional > 1 {
-        let root = candidates
-            .into_iter()
-            .find(|candidate| candidate.unconditional && candidate.key == ".")
-            .map(|candidate| candidate.module);
-        return (root, true);
-    }
+/// Keep the established member address. Exact, explicit targets precede
+/// inferred and expanded ones. An unconditional route already owning a file
+/// takes precedence over a conditional root.
+fn file_module(
+    mut candidates: Vec<EntryCandidate>,
+    previous: Option<String>,
+) -> (Option<String>, Vec<String>) {
     candidates.sort_by(|left, right| {
-        (!left.unconditional, left.key != ".", &left.key).cmp(&(
-            !right.unconditional,
-            right.key != ".",
-            &right.key,
-        ))
+        (
+            left.inferred,
+            left.pattern,
+            !left.unconditional,
+            left.key != ".",
+            &left.key,
+        )
+            .cmp(&(
+                right.inferred,
+                right.pattern,
+                !right.unconditional,
+                right.key != ".",
+                &right.key,
+            ))
     });
-    let module = candidates
-        .into_iter()
-        .next()
-        .map(|candidate| candidate.module);
-    (module, unresolved_patterns)
+    let mut names = candidates.into_iter().map(|candidate| candidate.module);
+    let module = previous.or_else(|| names.next());
+    let others = names.filter(|name| Some(name) != module.as_ref()).collect();
+    (module, others)
+}
+
+/// The exported unit itself is the declaration shared by the module spellings.
+/// Its members stay at the defining module and are never copied under the alias.
+fn place_module_aliases(
+    input: &ModulePlacementInput<'_>,
+    file: &SelectedFile<'_>,
+    names: Vec<String>,
+    prepared: &mut PreparedModule,
+) {
+    let path = file.path.as_str();
+    let Some(target) = prepared
+        .anchors
+        .get(path)
+        .and_then(|anchors| anchors.get("."))
+    else {
+        return;
+    };
+    if file.source.is_empty() || file.syntax.has_errors() {
+        prepared.unresolved_exports = true;
+        return;
+    }
+    for name in names {
+        let Ok(identity) = target.with_path(&SymbolPath::module_specifier(&name, Vec::new()))
+        else {
+            prepared.unresolved_exports = true;
+            continue;
+        };
+        prepared.exports.push(ExportBinding {
+            path: path.to_owned(),
+            binding: SyntaxExportBinding {
+                kind: SyntaxExportKind::Namespace,
+                range: ByteRange {
+                    start: 0,
+                    end: file.source.len() as u64,
+                },
+                local: None,
+                exported: None,
+                source: None,
+                container: None,
+                type_only: false,
+            },
+            identity,
+            target: target.clone(),
+            target_owner: input.namespace().address_namespace(),
+            target_path: path.to_owned(),
+            target_qualified_name: ".".to_owned(),
+            target_range: None,
+            qualified_name: name.clone(),
+            name,
+        });
+    }
+}
+
+/// A published package can reference its own exports under its checked manifest name.
+pub(crate) fn has_self_reference(input: &ModulePlacementInput<'_>) -> bool {
+    captured_metadata(input).is_some_and(|metadata| metadata.exports.is_some())
 }
 
 fn export_subpath_is_valid(path: &str) -> bool {
@@ -1580,16 +1693,16 @@ fn map_files(
         };
         let declared_callable = declared.kinds.contains(&SymbolKind::Callable);
         let target_callable = target.kinds.contains(&SymbolKind::Callable);
-        let category_matches = match (declared.kind, target.kind) {
-            ("variable", "variable") => {
+        let category_matches = match (Kind::parse(declared.kind), Kind::parse(target.kind)) {
+            (Some(Kind::Variable), Some(Kind::Variable)) => {
                 declared.kinds.contains(&SymbolKind::Value)
                     && target.kinds.contains(&SymbolKind::Value)
                     && declared_callable == target_callable
             }
-            ("function" | "variable", "function") => {
+            (Some(Kind::Function | Kind::Variable), Some(Kind::Function)) => {
                 declared_callable
                     && target_callable
-                    && (declared.kind == "variable" || !declared.signatures.is_empty())
+                    && (Kind::Variable.matches(declared.kind) || !declared.signatures.is_empty())
                     && !target.signatures.is_empty()
             }
             _ => false,
@@ -1856,7 +1969,12 @@ impl RouteTargets {
         }
     }
 
-    fn path(&self, reader: ModuleReader, added: ConfiguredConditions<'_>) -> Option<&str> {
+    fn path(
+        &self,
+        reader: ModuleReader,
+        added: ConfiguredConditions<'_>,
+        runtime: bool,
+    ) -> Option<&str> {
         let target = self.target.as_ref()?;
         let added = match added {
             ConfiguredConditions::Known(names) => names,
@@ -1867,13 +1985,29 @@ impl RouteTargets {
                 &[]
             }
         };
+        target
+            .file_for(reader, added, runtime, TargetUse::File)
+            .file()
+    }
+}
+
+impl ExportTarget {
+    /// Both publication and installed lookups match the loader's conditions in
+    /// manifest order. Only identity evidence has a stricter array guard.
+    fn file_for(
+        &self,
+        reader: ModuleReader,
+        added: &[String],
+        runtime: bool,
+        use_target: TargetUse,
+    ) -> SelectedTarget<'_> {
         let select = |types, standard: &[PackageCondition<'_>]| {
             let selected = standard
                 .iter()
                 .copied()
                 .chain(added.iter().map(|name| PackageCondition::parse(name)))
                 .collect::<Vec<_>>();
-            target.selected_file(types, &selected)
+            self.select(types && !runtime, &selected, false, use_target)
         };
         match reader {
             ModuleReader::Node(loader) => select(
@@ -1886,14 +2020,18 @@ impl RouteTargets {
             ),
             ModuleReader::Bundler(loader) => select(true, bundler_conditions(loader)),
             ModuleReader::Unstated(loader) => {
-                let path = select(true, bundler_conditions(loader))?;
-                (select(
+                let bundled = select(true, bundler_conditions(loader));
+                let node = select(
                     true,
                     consumer_conditions(ShippedLanguage::TypeScript, loader),
-                ) == Some(path))
-                .then_some(path)
+                );
+                if bundled.file() == node.file() {
+                    bundled
+                } else {
+                    SelectedTarget::Refused
+                }
             }
-            ModuleReader::Folders => None,
+            ModuleReader::Folders => SelectedTarget::Unmatched,
         }
     }
 }
@@ -2019,6 +2157,11 @@ impl PackageRoutes {
         read
     }
 
+    /// One exact lookup and at most one pass over the ordered patterns.
+    pub(crate) fn lookup_steps(&self) -> usize {
+        self.patterns.len().saturating_add(1)
+    }
+
     /// Whether the manifest spells this complete import specifier.
     pub(crate) fn has_exact(&self, specifier: &str) -> bool {
         self.exact.contains_key(specifier)
@@ -2037,10 +2180,14 @@ impl PackageRoutes {
         specifier: &str,
         reader: ModuleReader,
         added: ConfiguredConditions<'_>,
-        charge: impl FnMut(),
+        mut charge: impl FnMut(),
     ) -> Option<ProjectPath> {
-        export_subpath_is_valid(specifier.strip_prefix(PRIVATE_IMPORT_PREFIX)?)
-            .then(|| self.route(specifier, reader, added, charge))?
+        export_subpath_is_valid(specifier.strip_prefix(PRIVATE_IMPORT_PREFIX)?).then(|| {
+            self.route(specifier, reader, added, false, || {
+                charge();
+                Some(())
+            })
+        })?
     }
 
     /// The file an export gives `reader`, in the folder of the manifest. An empty `subpath`
@@ -2050,16 +2197,42 @@ impl PackageRoutes {
         subpath: &str,
         reader: ModuleReader,
         added: ConfiguredConditions<'_>,
-        charge: impl FnMut(),
+        mut charge: impl FnMut(),
+    ) -> Option<ProjectPath> {
+        self.select_export(subpath, reader, added, false, || {
+            charge();
+            Some(())
+        })
+    }
+
+    /// The same loader and conditions, without TypeScript's declaration overlay.
+    pub(crate) fn runtime_export(
+        &self,
+        subpath: &str,
+        reader: ModuleReader,
+        added: ConfiguredConditions<'_>,
+        charge: impl FnMut() -> Option<()>,
+    ) -> Option<ProjectPath> {
+        self.select_export(subpath, reader, added, true, charge)
+    }
+
+    fn select_export(
+        &self,
+        subpath: &str,
+        reader: ModuleReader,
+        added: ConfiguredConditions<'_>,
+        runtime: bool,
+        charge: impl FnMut() -> Option<()>,
     ) -> Option<ProjectPath> {
         if subpath.is_empty() {
-            return self.route(PACKAGE_ROOT_KEY, reader, added, charge);
+            return self.route(PACKAGE_ROOT_KEY, reader, added, runtime, charge);
         }
         export_subpath_is_valid(subpath).then(|| {
             self.route(
                 &format!("{PACKAGE_ROOT_KEY}/{subpath}"),
                 reader,
                 added,
+                runtime,
                 charge,
             )
         })?
@@ -2070,21 +2243,22 @@ impl PackageRoutes {
         key: &str,
         reader: ModuleReader,
         added: ConfiguredConditions<'_>,
-        mut charge: impl FnMut(),
+        runtime: bool,
+        mut charge: impl FnMut() -> Option<()>,
     ) -> Option<ProjectPath> {
-        charge();
+        charge()?;
         let path = if let Some(targets) = self.exact.get(key) {
-            targets.path(reader, added)?.to_owned()
+            targets.path(reader, added, runtime)?.to_owned()
         } else {
             let mut selected = None;
             for pattern in &self.patterns {
-                charge();
+                charge()?;
                 if let Some(matched) = key
                     .strip_prefix(&pattern.prefix)
                     .and_then(|suffix| suffix.strip_suffix(&pattern.suffix))
                     .filter(|matched| !matched.is_empty())
                 {
-                    let target = pattern.targets.path(reader, added)?;
+                    let target = pattern.targets.path(reader, added, runtime)?;
                     selected = expanded_pattern(target, matched, EXPANDED_TARGET_BYTES_MAX);
                     break;
                 }
@@ -2236,17 +2410,6 @@ impl Exports {
         Some(target)
     }
 
-    /// The single authored root path shared by both static consumers.
-    fn direct_root(&self) -> Option<&str> {
-        match self {
-            Self::Direct(path) => Some(path),
-            Self::Subpaths(_) => match self.entry()? {
-                ExportTarget::Direct(path) => Some(path),
-                _ => None,
-            },
-        }
-    }
-
     /// Whether the conditions of the package entry name more than one file that is no
     /// declared type: which of them a declared type describes depends on the consumer.
     fn has_several_implementations(&self) -> bool {
@@ -2373,6 +2536,15 @@ enum TargetUse {
     File,
 }
 
+impl<'a> SelectedTarget<'a> {
+    fn file(&self) -> Option<&'a str> {
+        match self {
+            Self::Path { path, .. } => Some(*path),
+            _ => None,
+        }
+    }
+}
+
 /// What one export target gives a consumer.
 enum SelectedTarget<'metadata> {
     Path {
@@ -2432,19 +2604,40 @@ impl ExportTarget {
     /// The target that holds the module identity for `language`: the one an ECMAScript
     /// module consumer selects in the declared order, else the one a `require` selects.
     fn target(&self, language: ShippedLanguage) -> Option<&str> {
+        self.publication_routes(language).0
+    }
+
+    /// Keep all selected files for build discovery, even when a different
+    /// loader owns the public module. A refused array cannot establish a holder.
+    fn publication_routes(&self, language: ShippedLanguage) -> (Option<&str>, BTreeSet<&str>) {
+        let mut choices = BTreeSet::new();
+        let mut primary = None;
+        let mut refused = false;
         for loader in [Loader::Module, Loader::CommonJs] {
-            match self.select(
-                language == ShippedLanguage::TypeScript,
-                consumer_conditions(language, loader),
-                false,
-                TargetUse::Identity,
-            ) {
-                SelectedTarget::Path { path, .. } => return Some(path),
-                SelectedTarget::RefusedAlternative => return None,
-                SelectedTarget::Excluded | SelectedTarget::Refused | SelectedTarget::Unmatched => {}
+            let reader = if language == ShippedLanguage::TypeScript {
+                ModuleReader::TypeScript(loader)
+            } else {
+                ModuleReader::Node(loader)
+            };
+            match self.file_for(reader, &[], false, TargetUse::Identity) {
+                SelectedTarget::Path { path, .. } => {
+                    choices.insert(path);
+                    if !refused {
+                        primary.get_or_insert(path);
+                    }
+                }
+                answer => {
+                    refused |= matches!(answer, SelectedTarget::RefusedAlternative);
+                    if matches!(
+                        answer,
+                        SelectedTarget::RefusedAlternative | SelectedTarget::Excluded
+                    ) {
+                        choices.extend(self.file_for(reader, &[], false, TargetUse::File).file());
+                    }
+                }
             }
         }
-        None
+        (primary, choices)
     }
 
     /// Every static loader must exclude this key. TypeScript falls through null
@@ -2626,13 +2819,6 @@ impl ExportTarget {
             | SelectedTarget::Refused
             | SelectedTarget::RefusedAlternative
             | SelectedTarget::Unmatched => None,
-        }
-    }
-
-    fn selected_file(&self, types: bool, selected: &[PackageCondition<'_>]) -> Option<&str> {
-        match self.select(types, selected, false, TargetUse::File) {
-            SelectedTarget::Path { path, .. } => Some(path),
-            _ => None,
         }
     }
 
@@ -2857,7 +3043,7 @@ fn declaration_anchors_in(
         .symbols()
         .iter()
         .filter(|symbol| {
-            symbol.syntax_element_kind != Some("assignment_expression")
+            symbol.syntax_element_kind != Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
                 || member_assignment(symbol)
                 || symbol.kinds.contains(&SymbolKind::Public)
                 || public.contains(&symbol.qualified_name)
@@ -2939,7 +3125,6 @@ fn declaration_anchors_in(
 
 fn report_unaddressed_members(file: &SelectedFile<'_>, anchors: &BTreeMap<String, SymbolAddress>) {
     for symbol in file.syntax.symbols() {
-        use rift_syntax::EcmaScriptSymbolKind as Kind;
         if matches!(
             Kind::parse(symbol.kind),
             Some(Kind::Property | Kind::Method | Kind::Field | Kind::EnumMember)
@@ -2991,7 +3176,9 @@ fn assignment_name_conflicts<'source>(
     let lexical = syntax
         .symbols()
         .iter()
-        .filter(|symbol| symbol.syntax_element_kind != Some("assignment_expression"))
+        .filter(|symbol| {
+            symbol.syntax_element_kind != Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+        })
         .map(|symbol| symbol.qualified_name.as_str())
         .collect::<BTreeSet<_>>();
     // A member assigned to a class or a constructor function is another contribution of a
@@ -3000,7 +3187,7 @@ fn assignment_name_conflicts<'source>(
         .symbols()
         .iter()
         .filter(|symbol| {
-            symbol.syntax_element_kind == Some("assignment_expression")
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
                 && !member_assignment(symbol)
         })
         .map(|symbol| symbol.qualified_name.as_str())
@@ -3009,14 +3196,18 @@ fn assignment_name_conflicts<'source>(
     let literal = syntax
         .symbols()
         .iter()
-        .filter(|symbol| symbol.syntax_element_kind == Some("assignment_expression"))
+        .filter(|symbol| {
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+        })
         .filter(|symbol| assignment_name_is_literal(symbol, source))
         .map(|symbol| symbol.qualified_name.as_str())
         .collect::<BTreeSet<_>>();
     let generated = syntax
         .symbols()
         .iter()
-        .filter(|symbol| symbol.syntax_element_kind == Some("assignment_expression"))
+        .filter(|symbol| {
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+        })
         .filter(|symbol| !assignment_name_is_literal(symbol, source))
         .map(|symbol| symbol.qualified_name.as_str());
     assignments
@@ -3028,7 +3219,10 @@ fn assignment_name_conflicts<'source>(
 /// Whether an assignment declares a member of the declaration it belongs to: a method
 /// or a field assigned to a class, a constructor function or its prototype.
 fn member_assignment(symbol: &SyntaxSymbol) -> bool {
-    matches!(symbol.kind, "method" | "property") && symbol.container.is_some()
+    matches!(
+        Kind::parse(symbol.kind),
+        Some(Kind::Method | Kind::Property)
+    ) && symbol.container.is_some()
 }
 
 fn assignment_name_is_literal(symbol: &SyntaxSymbol, source: &str) -> bool {
@@ -3091,7 +3285,7 @@ fn defining_name(symbol: &SyntaxSymbol) -> String {
 /// literal its declaration names. As TypeScript's `isAmbientModule` does, the kind of the
 /// `name` node decides, whatever comment precedes the declaration.
 pub(crate) fn declared_module_name(symbol: &SyntaxSymbol, source: &str) -> Option<String> {
-    if symbol.kind != "namespace"
+    if !Kind::Namespace.matches(symbol.kind)
         || symbol.container.is_some()
         || !symbol
             .syntax_element_kind
@@ -3104,7 +3298,7 @@ pub(crate) fn declared_module_name(symbol: &SyntaxSymbol, source: &str) -> Optio
 
 /// The container the syntax provider gives an export assignment that shares its name with
 /// a declaration of the module.
-const EXPORTS_NAME: &str = "exports";
+const EXPORTS_NAME: &str = rift_syntax::EcmaScriptWellKnownName::Exports.as_str();
 
 /// The container of an export the symbol declares: `exports` is the module itself.
 fn export_container(symbol: &SyntaxSymbol) -> Option<&str> {

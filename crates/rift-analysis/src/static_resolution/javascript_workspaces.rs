@@ -437,7 +437,7 @@ impl WorkspacePackages {
     ) -> Option<PackagePlace<'context>> {
         let (name, subpath) = package_name(specifier)?;
         // Node takes its own module before any package.
-        if is_node_module(name) {
+        if is_node_module(specifier) {
             return None;
         }
         let exports = |package: &'context Package| {
