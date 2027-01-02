@@ -9192,3 +9192,45 @@ fn a_rust_export_shortage_is_retried_after_a_body_edit() {
         assert_same_uses(&warm, &cold);
     }
 }
+
+#[test]
+fn rust_module_target_survives_declaration_and_deferred_builds() {
+    use crate::RustTarget;
+
+    let root = local_file("src/lib.rs", "#[cfg(windows)] mod native;");
+    let native = local_file("src/native.rs", "pub fn open() {}");
+    let documents = [&root, &native];
+    let sources = documents
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.file_key()));
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let input = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
+        &language,
+        &sources,
+        &[],
+        &[],
+        ExactPackageLimits::new(8, 65_536),
+    )
+    .expect("project");
+    let windows = RustTarget::from_triple("x86_64-pc-windows-msvc").expect("Windows");
+    for target in [Some(windows), RustTarget::host(), None] {
+        let prepare = || {
+            WorkspaceSemantics::prepare_captured_project_facts(
+                input.with_rust_target(target),
+                &documents,
+                1,
+            )
+            .expect("captured modules")
+        };
+        let declarations = prepare().build_declarations(None).expect("declarations");
+        let deferred = prepare().build_deferring_static(None).expect("deferred");
+        let expected = target.map(RustTarget::triple);
+        assert_eq!(
+            [
+                declarations.semantics.rust_target(),
+                deferred.semantics.rust_target()
+            ],
+            [expected; 2]
+        );
+    }
+}

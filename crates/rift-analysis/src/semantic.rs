@@ -90,6 +90,7 @@ pub struct WorkspaceSemantics {
     modules:
         std::collections::BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolAddress>,
     syntax_provider: ProviderId,
+    rust_target: Option<&'static str>,
     static_resolution: StaticResolution,
     static_occurrence_order: Arc<crate::static_resolution::UsageOrder>,
     /// External occurrences by target, then position.
@@ -413,7 +414,7 @@ impl PreparedSemantics {
     /// # Errors
     /// Returns a typed error when graph validation fails.
     pub fn build(self, previous: Option<&NormalizedGraph>) -> Result<BuiltSemantics, RiftError> {
-        self.build_with_external(previous, None, None, None)
+        self.build_with_external(previous, None, None, None, None)
     }
 
     fn build_with_external(
@@ -421,6 +422,7 @@ impl PreparedSemantics {
         previous: Option<&NormalizedGraph>,
         external: Option<&ExternalTarget<'_>>,
         static_inputs: Option<StaticInputs<'_, '_>>,
+        rust_target: Option<&'static str>,
         artifacts: Option<&StaticReplaySource<'_>>,
     ) -> Result<BuiltSemantics, RiftError> {
         let index_revision = IndexRevision::new(self.revision)?;
@@ -485,6 +487,7 @@ impl PreparedSemantics {
             graph,
             modules,
             syntax_provider,
+            rust_target,
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
             external_occurrence_order: Arc::default(),
@@ -543,6 +546,19 @@ type StaticInputs<'call, 'source> = (
     &'call [StaticSource<'source>],
     &'call crate::ModulePlacementInput<'source>,
 );
+
+fn selected_rust_target((sources, shared, input): StaticInputs<'_, '_>) -> Option<&'static str> {
+    let target = input.rust_target()?;
+    let rust = if input.namespace().is_local() {
+        sources
+            .iter()
+            .chain(shared)
+            .any(|source| source.language() == Some(ShippedLanguage::Rust))
+    } else {
+        ShippedLanguage::of(input.language()) == Some(ShippedLanguage::Rust)
+    };
+    rust.then_some(target.triple())
+}
 
 impl StaticResolution {
     fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
@@ -1102,7 +1118,13 @@ impl WorkspaceSemantics {
                 builder.add_facts_placed_with_bindings(placed.facts, &placed.placement, true)
             },
         )?
-        .build_with_external(None, Some(external), Some(static_inputs), None)
+        .build_with_external(
+            None,
+            Some(external),
+            Some(static_inputs),
+            selected_rust_target(static_inputs),
+            None,
+        )
     }
 
     fn prepare_facts_placed(
@@ -1238,6 +1260,13 @@ impl WorkspaceSemantics {
     #[must_use]
     pub fn crate_of(&self, unit: &rift_core::SourceUnitId) -> Option<&str> {
         self.rust_crates.get(unit).map(String::as_str)
+    }
+
+    /// The target triple used to resolve conditional Rust items in this publication.
+    /// Absent when the analysis selected no target or did not analyze Rust.
+    #[must_use]
+    pub const fn rust_target(&self) -> Option<&'static str> {
+        self.rust_target
     }
 
     /// Whether a package or registry dependency already names this crate.
@@ -2057,6 +2086,7 @@ impl WorkspaceSemantics {
             graph,
             modules,
             syntax_provider,
+            rust_target: None,
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
             external_occurrence_order: Arc::default(),
@@ -2414,6 +2444,48 @@ mod tests {
                 SyntaxLimits::default(),
             )
             .expect("document")
+    }
+
+    #[test]
+    fn local_rust_publications_state_the_target_used_for_resolution() {
+        use crate::{
+            ExactPackageLimits, IndexedFile, ModulePlacementInput, PackageSource, RustTarget,
+        };
+
+        let syntax = document();
+        let file = IndexedFile::new(
+            syntax.path().clone(),
+            std::sync::Arc::new("pub fn beacon() {}\n".to_owned()),
+            syntax.source_identity().expect("identity").clone(),
+            false,
+            syntax,
+        );
+        let sources =
+            [PackageSource::new(file.path(), file.source()).with_identity(file.file_key())];
+        // The workspace language alone does not identify Rust files in a mixed tree.
+        let language = super::ShippedLanguage::JavaScript.language();
+        let project = ModulePlacementInput::project(
+            &rift_protocol::identity::SymbolNamespace::Local,
+            &language,
+            &sources,
+            &[],
+            &[],
+            ExactPackageLimits::new(8, 65_536),
+        )
+        .expect("project");
+        let windows = RustTarget::from_triple("x86_64-pc-windows-msvc").expect("Windows");
+        for (input, expected) in [
+            (project, RustTarget::host()),
+            (project.with_rust_target(Some(windows)), Some(windows)),
+            (project.with_rust_target(None), None),
+        ] {
+            let built = WorkspaceSemantics::build_captured_project_facts(input, &[&file], 1, None)
+                .expect("local Rust publication");
+            assert_eq!(
+                built.semantics.rust_target(),
+                expected.map(RustTarget::triple)
+            );
+        }
     }
 
     #[test]

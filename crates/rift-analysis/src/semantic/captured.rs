@@ -399,8 +399,10 @@ impl PreparedProjectSemantics<'_> {
             .input
             .with_cargo_manifests(&cargo_manifests)
             .with_typescript_resolution(&typescript_resolution);
-        let static_inputs =
-            (pass == StaticPass::Run).then_some((sources.as_slice(), shared.as_slice(), &input));
+        // Module placement already applied the target, even when calls are deferred.
+        let inputs = (sources.as_slice(), shared.as_slice(), &input);
+        let rust_target = super::selected_rust_target(inputs);
+        let static_inputs = (pass == StaticPass::Run).then_some(inputs);
         let source_publication = self
             .held_definitions
             .as_ref()
@@ -425,7 +427,8 @@ impl PreparedProjectSemantics<'_> {
                 elsewhere: rows_elsewhere(&placements, &self.shared, self.shared_rows),
             });
         }
-        let mut built = prepared.build_with_external(previous, None, static_inputs, artifacts)?;
+        let mut built =
+            prepared.build_with_external(previous, None, static_inputs, rust_target, artifacts)?;
         if input.cancelled() {
             return errors::index::workspace_cancelled().fail();
         }
