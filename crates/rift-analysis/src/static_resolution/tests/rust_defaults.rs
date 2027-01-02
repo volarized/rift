@@ -501,3 +501,20 @@ fn distinct_defaults_do_not_hide_an_ambiguity() {
         [format!("{ROOT}#One/act")]
     );
 }
+
+#[test]
+fn arithmetic_arguments_keep_the_type_of_every_operand() {
+    for (term, owner) in [("1u16", "K"), ("1u8", "Convert")] {
+        let expression = std::iter::repeat_n(term, 65)
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let site = format!("k.change({expression})");
+        let body = format!(
+            "pub trait Convert<T> {{ fn change(&self, _: T) {{}} }}
+             impl Convert<u8> for K {{}}
+             impl Convert<u16> for K {{fn change(&self,_:u16){{}}}}
+             pub fn run(k: K){{ {site}; }}"
+        );
+        assert_eq!(calls(&body, &site), [format!("{ROOT}#{owner}/change")]);
+    }
+}

@@ -2912,6 +2912,108 @@ fn package_javascript_body_object_property_parameter_1645() {
     ecmascript_body_object_property_parameter(2);
 }
 
+#[test]
+fn literal_reader_distinguishes_a_block_local_outside_the_key_scope() {
+    for statement in ["return { x: seed };", "let result; result = { x: seed };"] {
+        let source =
+            format!("const seed = 1; export function f() {{ {{ const x = 0; }} {statement} }}");
+        ecmascript_shadow_publication(
+            0,
+            &source,
+            &[("x = 0", 0, "f/x"), ("x: seed", 0, "f/$object-literal/x")],
+            &[("f/$object-literal/x", "seed", 1, "seed")],
+        );
+    }
+}
+
+#[test]
+fn literal_reader_preserves_the_method_parameter_and_its_read_when_a_key_moves() {
+    ecmascript_shadow_publication(
+        0,
+        "export function f() { const box = 0; void ({ box: { m(p) { return p; } } }); }",
+        &[
+            ("box = 0", 0, "f/box"),
+            ("box: { m(p) { return p; } }", 0, "f/$object-literal/box"),
+            ("m(p) { return p; }", 0, "f/$object-literal/box/m"),
+            ("p", 0, "f/$object-literal/box/m/p"),
+        ],
+        &[(
+            "f/$object-literal/box/m",
+            "p",
+            1,
+            "f/$object-literal/box/m/p",
+        )],
+    );
+}
+
+#[test]
+fn literal_reader_uses_the_executing_function_for_nested_defaults_and_arrow_values() {
+    for variant in 0..3 {
+        ecmascript_shadow_publication(
+            variant,
+            "const a = 1, b = 2; export function f(o = { box: { k: a }, run: () => b }) {}",
+            &[("run: () => b", 0, "f/$object-literal/run")],
+            &[("f", "a", 1, "a"), ("f/$object-literal/run", "b", 1, "b")],
+        );
+    }
+}
+
+#[test]
+fn explicit_property_reads_are_distinct_from_defaults_and_shorthand() {
+    for variant in 0..3 {
+        ecmascript_shadow_publication(
+            variant,
+            "const base = 1; export function choose(key, opts = { key: base }) { const data = [1]; return { key: data[0] }; }",
+            &[
+                ("key", 0, "choose/key"),
+                ("key: base", 0, "choose/$object-literal/key"),
+                ("key: data[0]", 0, "choose/$body-literal/key"),
+            ],
+            &[
+                ("choose", "base", 1, "base"),
+                ("choose/$body-literal/key", "data", 1, "choose/data"),
+            ],
+        );
+    }
+    ecmascript_shadow_publication(
+        0,
+        "export function choose() { const key = 1; const other = 2; return { key: other, other }; }",
+        &[("key: other", 0, "choose/$object-literal/key")],
+        &[
+            ("choose/$object-literal/key", "other", 1, "choose/other"),
+            ("choose", "other", 2, "choose/other"),
+        ],
+    );
+}
+
+#[test]
+fn explicit_property_reads_the_local_even_when_both_have_the_same_name() {
+    for body in [
+        "const item = get(); return { item: item };",
+        "const item = get(); return { item: item.promise };",
+        "const item = get(); return { item: item.serialize() };",
+        "const item = get(); return { item: item || {} };",
+        "const item = get(); return { item: item as boolean as any };",
+        "const item = get(); target.info = { item: `root/${item}` };",
+        "const item = get(); run(() => send({ item: item }));",
+        "for (const [item] of rows) { send({ item: format(item) }); }",
+        "try { run() } catch (item) { return send({ item: String(item) }); }",
+    ] {
+        let source = format!("export function choose() {{ {body} }}");
+        let found = publication(ShippedLanguage::TypeScript, "index.ts", &source);
+        found
+            .validate_facts()
+            .expect("valid declarations and edges");
+        let expected = read(
+            "rift://symbol/typescript/beacon",
+            "choose/$object-literal/item",
+            "choose/item",
+            site(&source, "item", 2),
+        );
+        assert_eq!(reads(&found), BTreeSet::from([expected]), "{body}");
+    }
+}
+
 fn ecmascript_body_object_shorthand_parameter(variant: usize) {
     let (declarations, target) = if variant == 2 {
         (

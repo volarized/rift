@@ -11,7 +11,6 @@ use rift_syntax::{
 };
 
 use super::receivers::{split_references, subrange};
-use super::reference_owners::VALUES_FOLLOWED_MAX;
 use super::references::ReceiverOwner;
 use super::value_types::Written;
 use super::{Around, Namespaces, inner_value, is_value_binding};
@@ -84,7 +83,8 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<(ByteRange, Option<RustIteratorMethod>)> {
         let mut is_iterated = None;
-        for _ in 0..VALUES_FOLLOWED_MAX {
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(value) {
             work.charge();
             let call = self.initializer(file, value);
             if !matches!(call, StaticCallMatch::Missing) {
@@ -116,7 +116,6 @@ impl<'source> Namespaces<'source> {
                 _ => return Some((value, is_iterated)),
             }
         }
-        work.rust_owners.end_walk(file, "values");
         None
     }
 

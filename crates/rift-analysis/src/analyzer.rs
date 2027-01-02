@@ -985,11 +985,7 @@ fn publish(
             occurrences: records.occurrences,
             analyzer_revision: analyzer_revision(),
             library: module::library(&input.module_placement_input()).map(|(_, name)| name),
-            target: input
-                .module_placement_input()
-                .rust_target()
-                .filter(|_| ShippedLanguage::of(input.language()) == Some(ShippedLanguage::Rust))
-                .map(|target| target.triple().to_owned()),
+            target: semantics.rust_target().map(str::to_owned),
             namespace: package.clone(),
             revision,
 

@@ -9,8 +9,8 @@ use crate::static_resolution::replay::lookups::{
     TableName, record_below, record_bindings, record_row,
 };
 
-fn remaining_methods(left: usize, mut counts: impl Iterator<Item = usize>) -> Option<usize> {
-    counts.try_fold(left, |left, count| left.checked_sub(count.max(1)))
+fn method_count(held: usize, mut counts: impl Iterator<Item = usize>) -> Option<usize> {
+    counts.try_fold(held, |held, count| held.checked_add(count.max(1)))
 }
 
 impl<'source> Namespaces<'source> {
@@ -21,13 +21,19 @@ impl<'source> Namespaces<'source> {
         path: &[String],
     ) -> Option<Vec<Method<'source>>> {
         let plain = super::test_build::normal(path);
-        let mut left = super::METHODS_MAX;
+        let mut count = 0;
         for path in std::iter::once(path).chain(plain.as_deref()) {
             let (_, owner) = path.split_last()?;
             record_below(TableName::TraitImplementations.into(), owner);
             if let Some(rows) = self.landings.implementations.get(&PathKey::new(owner)) {
-                left = remaining_methods(left, rows.iter().map(|row| row.1.len()))?;
+                count = method_count(count, rows.iter().map(|row| row.1.len()))?;
             }
+        }
+        let (member, owner) = path.split_last()?;
+        let mut scratch = crate::resolution_budget::Scratch::new();
+        if count != 0 {
+            let bytes = count.saturating_mul(size_of::<Method<'_>>());
+            scratch.reserve(bytes, &owner.join("::"), member)?;
         }
         let mut methods = self.methods_at(path);
         let (file, position, _) = at;
@@ -148,9 +154,18 @@ impl Method<'_> {
 
 #[test]
 fn the_method_budget_covers_both_placements_before_selecting_a_target() {
-    let left = remaining_methods(super::METHODS_MAX, [super::METHODS_MAX - 2].into_iter())
-        .expect("two left");
-    assert_eq!(remaining_methods(left, [1, 1].into_iter()), Some(0));
-    assert_eq!(remaining_methods(left, [1, 2].into_iter()), None);
-    assert_eq!(remaining_methods(left, [0, 0, 0].into_iter()), None);
+    let available = |counts: &[usize]| {
+        let bytes = size_of::<Method<'_>>();
+        crate::ResolutionBudget::new(4096 * bytes, || false).enter(|| {
+            let mut held = crate::resolution_budget::Scratch::new();
+            let count = method_count(0, [4094].into_iter())?;
+            held.reserve(count * bytes, "fixture", "read")?;
+            let more = method_count(0, counts.iter().copied())?;
+            held.reserve(more * bytes, "fixture", "read")
+        })
+    };
+    assert_eq!(available(&[1, 1]), Some(()));
+    assert_eq!(available(&[1, 2]), None);
+    assert_eq!(available(&[0, 0, 0]), None);
+    assert_eq!(method_count(4096, [1].into_iter()), Some(4097));
 }

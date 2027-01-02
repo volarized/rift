@@ -1164,23 +1164,21 @@ impl<'source> Namespaces<'source> {
         member: &str,
         work: &mut Work,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        use super::receiver_owners::{Answer, Probe};
+
         let method = self.receiver_method_at_owner(file, receiver, member, work);
         // A suspended owner is still being resolved. Following its written
         // return type here would re-enter the very same chain of calls.
-        // The same applies to reference walks that are unwinding at their limit.
-        if method.is_some() || work.rust_owners.waits() || work.rust_owners.references_cut() {
+        if method.is_some() || work.rust_owners.waits() {
             return method;
         }
-        // A written pointer type can itself come from a method call.
-        if !work.rust_owners.enter_references() {
+        let Answer::Pointer(place) =
+            self.probe(file, Probe::Pointer(receiver, member.to_owned()), work)?
+        else {
             return None;
-        }
-        let method = self.pointer_method(file, receiver, member, work);
-        if work.rust_owners.leave_references() {
-            work.rust_owners.end_walk(file, "pointer receivers");
-            return None;
-        }
-        method
+        };
+        let bound = place.bind(self.sources())?;
+        Some((bound.owner, bound.ended?))
     }
 
     fn receiver_method_at_owner(

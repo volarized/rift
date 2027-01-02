@@ -36,7 +36,6 @@ pub(super) use test_build::Admissions;
 mod trait_implementations;
 mod trait_scope;
 
-const METHODS_MAX: usize = 4096;
 mod value_reads;
 mod value_types;
 
@@ -327,9 +326,6 @@ enum Namespace {
     Value,
     ConstantOrStatic,
 }
-
-/// The most bindings one path is followed through.
-const MODULE_BINDINGS_MAX: usize = 32;
 
 #[derive(Clone, Copy)]
 enum GlobTarget<'source> {
@@ -2213,7 +2209,6 @@ impl<'source> Namespaces<'source> {
 
     fn export_in_namespace<'row>(
         &self,
-        file: &File<'source>,
         exports: &'row imports::Exports,
         namespace: Namespace,
         work: &mut Work,
@@ -2225,7 +2220,7 @@ impl<'source> Namespaces<'source> {
         for export in exports.as_slice() {
             let mut path = export.target.as_slice();
             let mut seen = BTreeSet::new();
-            for _ in 0..MODULE_BINDINGS_MAX {
+            loop {
                 work.charge();
                 if self.claimed(namespace, path) {
                     if selected.is_some() {
@@ -2241,10 +2236,6 @@ impl<'source> Namespaces<'source> {
                     break;
                 };
                 path = &next.target;
-            }
-            if seen.len() >= MODULE_BINDINGS_MAX {
-                work.rust_owners.end_walk(file, "exports");
-                return None;
             }
         }
         selected
@@ -2337,6 +2328,7 @@ impl<'source> Namespaces<'source> {
         // is followed to its target; a cycle of bindings resolves nothing.
         let mut path = std::borrow::Cow::Borrowed(path);
         let mut followed = BTreeSet::new();
+        let mut bound = BTreeMap::new();
         let mut binding_module = None;
         // How many names of the path a binding of a module above the item gives.
         let mut given = None;
@@ -2360,9 +2352,13 @@ impl<'source> Namespaces<'source> {
                     }
                     return self.linked_type(file, position, source, &path, work);
                 };
-                // Bindings that name each other can lengthen the path without end.
-                if followed.len() >= MODULE_BINDINGS_MAX {
-                    work.rust_owners.end_walk(file, "exported modules");
+                // A module may re-export itself. A second expansion can only
+                // make progress if it consumes more of the caller's path.
+                let remaining = target.len() - names;
+                if bound
+                    .insert(target[..names].to_vec(), remaining)
+                    .is_some_and(|last| remaining >= last)
+                {
                     return None;
                 }
                 if !followed.insert(path.to_vec()) {
@@ -2372,7 +2368,7 @@ impl<'source> Namespaces<'source> {
                 path = std::borrow::Cow::Owned(target);
                 continue;
             };
-            let export = self.export_in_namespace(file, exports, namespace, work)?;
+            let export = self.export_in_namespace(exports, namespace, work)?;
             if !namespace_visible(
                 self.module(file, position, work)?,
                 &export.module,
@@ -2385,13 +2381,11 @@ impl<'source> Namespaces<'source> {
             if self.states(table, &path) {
                 break self.declared(namespace, &path).target()?;
             }
-            if followed.len() >= MODULE_BINDINGS_MAX {
-                work.rust_owners.end_walk(file, "exports");
-                return None;
-            }
             if !followed.insert(path.to_vec()) {
                 return None;
             }
+            // An exact export replaces the whole path, including the suffix.
+            bound.clear();
             binding_module = Some(export.module.as_slice());
             given = None;
             path = std::borrow::Cow::Owned(export.target.clone());
@@ -2817,10 +2811,6 @@ impl<'source> Namespaces<'source> {
                     || !visited.insert(parent.len())
                 {
                     continue;
-                }
-                if visited.len() > MODULE_BINDINGS_MAX {
-                    work.rust_owners.end_walk(file, "glob imports");
-                    return None;
                 }
                 for &at in imports {
                     work.charge();
@@ -3718,7 +3708,10 @@ mod call_admission_tests {
         pub(super) static TYPE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    fn with_crate(source: &str, check: impl for<'a> Fn(&Namespaces<'a>, &super::File<'a>)) {
+    pub(super) fn with_crate(
+        source: &str,
+        check: impl for<'a> Fn(&Namespaces<'a>, &super::File<'a>),
+    ) {
         use crate::static_resolution::{resolve_by, tests::resolution_by};
 
         let manifest = ("Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\n");
@@ -3734,6 +3727,65 @@ mod call_admission_tests {
                     );
                 })
             },
+        );
+    }
+
+    fn call_work(source: &str, count: usize) -> usize {
+        let used = std::cell::Cell::new(0);
+        with_crate(source, |namespaces, file| {
+            assert_eq!(file.facts.calls().len(), count);
+            for call in file.facts.calls() {
+                let mut work = Work::new();
+                namespaces.call(file, call, &mut work).expect("method");
+                used.set(used.get() + work.used);
+            }
+        });
+        used.get()
+    }
+
+    #[test]
+    fn reference_answers_are_shared_by_successive_calls() {
+        use std::fmt::Write as _;
+
+        let visits = |count| {
+            let mut source = "pub struct K;
+                pub trait Read { fn read(self) -> &'static K; }
+                impl Read for K { fn read(self) -> &'static K { &K } }
+                impl Read for &K { fn read(self) -> &'static K { &K } }
+                pub fn run(a0: &K) {"
+                .to_owned();
+            for at in 1..=count {
+                write!(source, "let a{at} = a{}.read();", at - 1).expect("call");
+            }
+            source.push('}');
+            call_work(&source, count)
+        };
+        let small = visits(32);
+        let large = visits(64);
+        assert!(
+            small > 0 && large <= 3 * small,
+            "reference work grew from {small} to {large}"
+        );
+    }
+
+    #[test]
+    fn wide_tuple_matching_reads_each_argument_once() {
+        let visits = |width| {
+            let yes = "u8,".repeat(width);
+            let no = "u16,".repeat(width);
+            let source = format!(
+                "pub struct Pick<T>(T);
+                impl Pick<({no})> {{ pub fn select(&self) {{}} }}
+                impl Pick<({yes})> {{ pub fn select(&self) {{}} }}
+                pub fn run(value: Pick<({yes})>) {{ value.select(); }}"
+            );
+            call_work(&source, 1)
+        };
+        let small = visits(32);
+        let large = visits(64);
+        assert!(
+            small > 0 && large <= 3 * small,
+            "tuple work grew from {small} to {large}"
         );
     }
 

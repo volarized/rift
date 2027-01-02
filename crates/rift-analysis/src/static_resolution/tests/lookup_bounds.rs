@@ -714,6 +714,29 @@ fn rust_local_chain_work_grows_with_the_number_of_links() {
 }
 
 #[test]
+fn rust_unresolved_method_chains_share_completed_probes() {
+    let probes = |links| {
+        let source = rust_locals(links, |value| format!("{value}.missing()"));
+        let total = Cell::new(0);
+        most_work(
+            ("rust", "src/lib.rs", &source),
+            CARGO,
+            &|index, file, call, work| {
+                assert!(index.rust().call(file, call, work).is_none());
+                total.set(total.get() + work.rust_owners.probes);
+                work.rust_owners.probes
+            },
+        );
+        total.get()
+    };
+    let (short, long) = (probes(50), probes(100));
+    assert!(
+        short > 0 && long <= 2 * short + 4,
+        "{long} probes after {short}"
+    );
+}
+
+#[test]
 fn rust_type_aliases_written_twice_are_compared_once() {
     let aliases = |levels: usize| {
         let mut source = "pub type A0 = u8;\npub type B0 = u8;\n".to_owned();

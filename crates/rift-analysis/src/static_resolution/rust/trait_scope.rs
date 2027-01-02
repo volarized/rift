@@ -1,7 +1,6 @@
 //! The traits visible in the module and imports around a method call.
 
 use super::receivers::{CallPlace, Fit, enclosing_method};
-use super::value_types::IMPORTS_READ_MAX;
 use super::{
     File, GlobTarget, Method, Namespace, Namespaces, Target, Work, enclosing_inherent_impl,
     same_declaration,
@@ -161,9 +160,6 @@ impl<'source> Namespaces<'source> {
             self.resolved_path(file, position, &[name], work)
                 .and_then(|path| self.lookup(file, position, &path, Namespace::Type, work))
                 .map(|target| same_declaration(target, declared))
-        } else if imports.len() > IMPORTS_READ_MAX {
-            work.rust_owners.end_walk(file, "imports");
-            None
         } else {
             let mut is_unknown = false;
             let mut is_found = imports.iter().any(|import| import.glob)
@@ -244,11 +240,6 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Vec<Visible<'source>>> {
         let (file, position, _) = at;
-        // Refuse the whole choice before probing an incomplete candidate set.
-        if methods.len() > super::METHODS_MAX {
-            work.rust_owners.end_walk(file, "methods");
-            return None;
-        }
         let mut visible = Vec::new();
         let mut unfit = Vec::new();
         let mut has_fit = false;

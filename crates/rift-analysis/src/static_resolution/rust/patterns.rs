@@ -18,7 +18,7 @@ use crate::static_resolution::{Binding, File, Target, Work};
 pub(super) struct PatternType<'index, 'source> {
     pub(super) written: Written<'index, 'source>,
     pub(super) references: Vec<Reference>,
-    expression: bool,
+    pub(super) expression: bool,
 }
 
 impl<'index, 'source> PatternType<'index, 'source> {
@@ -56,6 +56,8 @@ impl<'source> Namespaces<'source> {
         binding: &StaticBinding,
         work: &mut Work,
     ) -> Option<PatternType<'index, 'source>> {
+        use super::receiver_owners::{Answer, Probe};
+
         if !file
             .facts
             .rust_pattern_bindings(binding.name)
@@ -67,20 +69,26 @@ impl<'source> Namespaces<'source> {
         if file.skip_site(binding.name)
             || file.blocked(binding.name.start)
             || self.pattern_is_value(file, binding.name, work)
-            || !work.rust_owners.enter_references()
         {
             return None;
         }
-        let result = self.agreed_pattern_type(file, binding, work);
-        let cut = work.rust_owners.leave_references();
-        if cut {
-            work.rust_owners.end_walk(file, "pattern sources");
+        let Answer::Pattern(path, range, references, expression) =
+            self.probe(file, Probe::Pattern(*binding), work)?
+        else {
             return None;
-        }
-        result
+        };
+        let file = match path {
+            None => file,
+            Some(path) => self.sources().files.get(path.as_str())?,
+        };
+        Some(PatternType {
+            written: (file, range),
+            references,
+            expression,
+        })
     }
 
-    fn agreed_pattern_type<'index>(
+    pub(super) fn agreed_pattern_type<'index>(
         &'index self,
         file: &'index File<'source>,
         binding: &StaticBinding,
@@ -267,7 +275,8 @@ impl<'source> Namespaces<'source> {
         mut references: Vec<Reference>,
         work: &mut Work,
     ) -> Option<PatternType<'index, 'source>> {
-        for _ in 0..super::reference_owners::VALUES_FOLLOWED_MAX {
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(written.1) {
             work.charge();
             let (file, range) = written;
             let text = file.text(range)?;
@@ -358,7 +367,6 @@ impl<'source> Namespaces<'source> {
                 _ => return None,
             }
         }
-        work.rust_owners.end_walk(written.0, "pattern values");
         None
     }
 

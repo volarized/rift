@@ -2267,6 +2267,7 @@ impl EcmaScriptRules<'_> {
 
 const TYPE_LITERAL: &str = "$type-literal";
 const OBJECT_LITERAL: &str = "$object-literal";
+const BODY_LITERAL: &str = "$body-literal";
 
 impl crate::SyntaxSymbol {
     /// The extra path component that keeps a literal member apart from a
@@ -2290,6 +2291,7 @@ impl crate::SyntaxSymbol {
         let label = match scope {
             TYPE_LITERAL => TYPE_LITERAL,
             OBJECT_LITERAL => OBJECT_LITERAL,
+            BODY_LITERAL => BODY_LITERAL,
             _ => return None,
         };
         (suffix == ecmascript_qualified_name(label, &self.name)).then_some(label)
@@ -2892,6 +2894,7 @@ fn analyze_ranges(
     let parameters = take_parameters(&mut symbols);
     let mut static_facts = capture.map(crate::static_analysis::Capture::finish);
     if let Some(facts) = &mut static_facts {
+        facts.set_javascript_default_properties(checked_parameters::default_properties(&symbols));
         let aliases = members::record(&rules, source.text, language, facts, &visits, &mut symbols)?;
         facts.set_member_aliases(aliases);
         if !recovered {
@@ -3164,7 +3167,8 @@ fn append_package_declarations(
     let (root, language) = (walk.root, walk.language);
     if root.has_error() {
         if syntax_cache_path_mode(language, walk.source.path) == DECLARATION_TS {
-            append_parameters(symbols, candidates.values, facts, Some(root));
+            let keys = append_parameters(symbols, candidates.values, facts, Some(root), language);
+            checked_parameters::qualify_literal_keys(symbols, &keys);
         }
         return Ok(());
     }
@@ -3195,7 +3199,7 @@ fn append_package_declarations(
     } else {
         Vec::new()
     };
-    append_parameters(symbols, parameters, facts, None);
+    let keys = append_parameters(symbols, parameters, facts, None, language);
     symbols.extend(scoped);
     symbols.extend(shorthand);
     callback_parameters::append(symbols, facts, source, is_javascript(language));
@@ -3258,6 +3262,7 @@ fn append_package_declarations(
     checked_parameters::append_under_checked_owner(symbols, arrow_wrapped, facts, |owner, name| {
         wrapped_parameters::arrow_binding_scope(root, owner, name)
     });
+    checked_parameters::qualify_literal_keys(symbols, &keys);
     returned_functions::append(walk, facts, visits, symbols)
 }
 
@@ -3317,15 +3322,23 @@ fn take_parameters(symbols: &mut Vec<crate::SyntaxSymbol>) -> ParameterDeclarati
     candidates
 }
 
-/// Retains an ordinary parameter beside declarations in distinct lexical scopes.
+/// Keeps local bindings distinct from keys of object literals in their scope.
 fn append_parameters(
     symbols: &mut Vec<crate::SyntaxSymbol>,
     parameters: Vec<crate::SyntaxSymbol>,
     facts: &crate::StaticFacts,
     incomplete_declaration: Option<Node<'_>>,
-) {
-    if parameters.is_empty() {
-        return;
+    language: &Language,
+) -> checked_parameters::LiteralKeys {
+    let typescript = incomplete_declaration.is_none()
+        && ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_typescript);
+    let is_local = |symbol: &crate::SyntaxSymbol| {
+        typescript
+            && symbol.container.is_some()
+            && EcmaScriptSymbolKind::Variable.matches(symbol.kind)
+    };
+    if parameters.is_empty() && (!typescript || !symbols.iter().any(is_local)) {
+        return checked_parameters::LiteralKeys::default();
     }
     // Declarations of each qualified name, and how many of them are parameters.
     let mut counts = BTreeMap::<&str, (usize, usize)>::new();
@@ -3380,8 +3393,13 @@ fn append_parameters(
         .filter(|symbol| rift_core::is_portable_name(&symbol.name))
         .map(|symbol| symbol.name_range)
         .collect::<BTreeSet<_>>();
-    // Keep the parameter's binding and give a same-named object key its own
-    // identity. Its nested members still need their containing declaration.
+    // A shorthand such as `return { d }` declares a key and reads the local
+    // binding. Keep the binding's address and move the key with its members.
+    let locals = symbols
+        .iter()
+        .filter(|symbol| is_local(symbol) && counts[symbol.qualified_name.as_str()].0 > 1)
+        .filter_map(|symbol| Some((symbol.name_range?, symbol.qualified_name.as_str())))
+        .collect::<BTreeMap<_, _>>();
     let held = parameters
         .iter()
         .filter(|symbol| {
@@ -3390,11 +3408,9 @@ fn append_parameters(
                     .get(symbol.qualified_name.as_str())
                     .is_some_and(|&(declarations, _)| declarations > 1)
         })
-        .map(|symbol| symbol.qualified_name.as_str())
+        .map(|symbol| symbol.qualified_name.clone())
         .collect::<BTreeSet<_>>();
-    if !held.is_empty() {
-        checked_parameters::qualify_literal_keys(symbols, &held);
-    }
+    let locals = checked_parameters::local_scopes(facts, &locals);
     symbols.extend(parameters.into_iter().filter_map(|mut symbol| {
         if !retained.contains(&symbol.name_range) {
             return None;
@@ -3404,6 +3420,10 @@ fn append_parameters(
         }
         Some(symbol)
     }));
+    checked_parameters::LiteralKeys {
+        parameters: held,
+        locals,
+    }
 }
 
 /// A declaration file may have an unrelated parse error. Only a complete named

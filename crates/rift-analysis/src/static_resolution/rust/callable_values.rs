@@ -3,7 +3,6 @@
 use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee};
 
 use super::receiver_owners::Callable;
-use super::reference_owners::VALUES_FOLLOWED_MAX;
 use super::{
     Namespaces, ReadCrate, Target, Work, callable_value, is_value_binding, path_segments,
     replaced_item_use,
@@ -31,7 +30,8 @@ impl<'source> Namespaces<'source> {
         followed: &mut Vec<ByteRange>,
         work: &mut Work,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
-        for _ in 0..VALUES_FOLLOWED_MAX {
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(binding.name) {
             work.charge();
             if let Callable::Known(found) = self.cached_callable(file, binding.name, work) {
                 return found;
@@ -69,7 +69,6 @@ impl<'source> Namespaces<'source> {
                 .call_in_crate(file, &call, work)
                 .filter(|(target, _)| callable_value(target));
         }
-        work.rust_owners.end_walk(file, "function values");
         None
     }
 }

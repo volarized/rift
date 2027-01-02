@@ -215,6 +215,7 @@ const TYPESCRIPT_SUFFIXES: [EcmaScriptExtension; 4] = [
 pub(super) struct ExternalTarget {
     pub(super) owner: SymbolNamespace,
     pub(super) address: SymbolAddress,
+    pub(super) pin: Option<Box<(DeclarationBinding, rift_protocol::revision::Revision)>>,
 }
 
 impl std::ops::Deref for ExternalTarget {
@@ -840,11 +841,17 @@ impl Publications<'_> {
     }
 }
 
+struct NpmPublication<'source> {
+    dependency: crate::PackageDependency<'source>,
+    exports: BTreeMap<SymbolPath, Option<&'source rift_protocol::index::PackageSymbol>>,
+}
+
 /// Dependency owners named by the manifests captured with one selection.
 pub(super) struct Owners<'source> {
     cancellation: Option<&'source std::sync::atomic::AtomicBool>,
     owner: SymbolNamespace,
     dependencies: BTreeMap<SymbolNamespace, Publications<'source>>,
+    npm: BTreeMap<SymbolNamespace, NpmPublication<'source>>,
     cargo: CargoPackages,
     /// What the npm and Python manifests state.
     pub(super) packages: Arc<PackageOwners>,
@@ -882,8 +889,20 @@ impl<'source> Owners<'source> {
             None => Arc::new(PackageOwners::read(namespace)?),
         };
         work.used = work.used.saturating_add(packages.used);
+        let mut npm = BTreeMap::new();
         let mut dependencies = BTreeMap::<_, Publications<'_>>::new();
         for dependency in namespace.dependencies() {
+            let owner = &dependency.publication().namespace;
+            if matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
+                npm.insert(
+                    owner.clone(),
+                    NpmPublication {
+                        dependency: *dependency,
+                        exports: dependency.npm_exports(&mut work.used),
+                    },
+                );
+                continue;
+            }
             dependencies
                 .entry(dependency.publication().namespace.clone())
                 .or_default()
@@ -894,6 +913,7 @@ impl<'source> Owners<'source> {
             cancellation: namespace.package_cancellation,
             owner: namespace.namespace().clone(),
             dependencies,
+            npm,
             cargo: CargoPackages::read(namespace, work),
             packages,
             installed: Table::new(TableName::PythonInstalledRoots),
@@ -1046,6 +1066,46 @@ impl<'source> Owners<'source> {
         ))
     }
 
+    /// Check the authored selector before expanding aliases loses the release.
+    /// The input has verified that this exact manifest selected the publication.
+    fn npm_target(
+        &self,
+        from: &str,
+        specifier: &str,
+        owner: &SymbolNamespace,
+        path: &SymbolPath,
+        work: &mut Work,
+    ) -> Option<ExternalTarget> {
+        let publication = self.npm.get(owner)?;
+        let dependency = publication.dependency;
+        let directory = from.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let nearest =
+            directories(directory).find(|dir| self.packages.npm.dependencies.contains_key(*dir))?;
+        let manifest = dependency.manifest_path().as_str();
+        if dependency_name(specifier)? != dependency.name()
+            || manifest.rsplit_once('/').map_or("", |(dir, _)| dir) != nearest
+        {
+            return None;
+        }
+        let written = (*publication.exports.get(path)?)?;
+        let address = dependency.defining(written.symbol.clone(), &mut work.used);
+        let row = (*publication.exports.get(&address.path())?)?;
+        if row.symbol != address {
+            return None;
+        }
+        let unit = SourceUnitId::parse(row.unit.as_str()).ok()?;
+        let range = SourceRange::new(row.range.start, row.range.end).ok()?;
+        let pin = (
+            DeclarationBinding::new(unit, range),
+            dependency.publication().revision.clone(),
+        );
+        Some(ExternalTarget {
+            owner: owner.clone(),
+            address,
+            pin: Some(Box::new(pin)),
+        })
+    }
+
     fn rust_identity(
         &self,
         owner: SymbolNamespace,
@@ -1096,6 +1156,7 @@ impl<'source> Owners<'source> {
                     return Some(ExternalTarget {
                         owner,
                         address: row.written.clone(),
+                        pin: None,
                     });
                 }
                 Witness::Ambiguous => return None,
@@ -1124,6 +1185,7 @@ impl<'source> Owners<'source> {
             return None;
         }
         Some(ExternalTarget {
+            pin: None,
             address: crate::PackageAnalyzer::symbol_address(&owner, language, path).ok()?,
             owner,
         })
@@ -1980,6 +2042,12 @@ impl<'source> Index<'source> {
             _ => return None,
         };
         let path = SymbolPath::module_specifier(&module, declarations);
+        if let Some(target) =
+            self.owners
+                .npm_target(file.document.path.as_str(), specifier, &owner, &path, work)
+        {
+            return Some(target);
+        }
         let language = Language {
             name: name.to_owned(),
             dialect: None,

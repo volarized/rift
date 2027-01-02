@@ -6,7 +6,7 @@ use rift_syntax::{
 
 use super::receivers::UndeclaredType;
 use super::references::source_text;
-use super::value_types::{IMPORTS_READ_MAX, is_standard_path};
+use super::value_types::is_standard_path;
 use super::{Namespaces, Target, Work, record_declarations, trait_name};
 use crate::static_resolution::File;
 
@@ -224,15 +224,9 @@ impl<'source> Namespaces<'source> {
         trait_: StandardTrait,
         work: &mut Work,
     ) -> bool {
-        let mut count = 0;
         for import in file.facts.rust_uses().iter().filter(|import| {
             import.scope.contains(position) && file.visible_from(import.range, position)
         }) {
-            count += 1;
-            if count > IMPORTS_READ_MAX {
-                work.rust_owners.end_walk(file, "imports");
-                return true;
-            }
             if import.glob || file.conditional(import.range) {
                 return true;
             }

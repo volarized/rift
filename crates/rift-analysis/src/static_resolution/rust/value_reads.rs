@@ -13,10 +13,6 @@ use super::{
 };
 use crate::static_resolution::{Binding, File, Index, StaticResolution, Target, Work};
 
-/// Most glob imports of a file that a name read as a value is looked up in. Every such name
-/// of the file is looked up in each of them.
-const GLOBS_READ_MAX: usize = 64;
-
 impl<'source> Index<'source> {
     pub(in crate::static_resolution) fn rust_value_reads(
         &self,
@@ -418,26 +414,7 @@ impl<'source> Namespaces<'source> {
         let [name] = parts else {
             return None;
         };
-        let position = read.range.start;
-        let scope = self.module(file, position, work)?;
-        let relevant = self
-            .imports
-            .globs(file.document.path.as_str())?
-            .iter()
-            .filter(|&&at| {
-                let import = &file.facts.rust_uses()[at];
-                import.scope.contains(position)
-                    && !file.conditional(import.range)
-                    && file.visible_from(import.range, position)
-                    && self
-                        .module(file, import.range.start, &mut Work::new())
-                        .is_some_and(|path| super::test_build::same_module(path, scope))
-            })
-            .count();
-        if relevant > GLOBS_READ_MAX {
-            work.rust_owners.end_walk(file, "glob imports");
-            return None;
-        }
+        self.imports.globs(file.document.path.as_str())?;
         let position = read.range.start;
         let module = self.module(file, position, work)?;
         let mut item = module.to_vec();
