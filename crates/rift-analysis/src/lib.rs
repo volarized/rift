@@ -75,4 +75,6 @@ pub use package_syntax::{
 mod test_capture;
 
 #[cfg(feature = "collector")]
-pub use static_resolution::{edge_kind, python_distributions, standard_library_of};
+pub use static_resolution::{
+    edge_kind, python_distributions, rust_standard_definition, standard_library_of,
+};

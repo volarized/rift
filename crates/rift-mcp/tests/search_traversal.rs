@@ -309,15 +309,16 @@ async fn search_traversal_without_a_seed_refuses() -> TestResult {
     Ok(())
 }
 
-/// No configured engine serves Rust in this workspace, so nothing resolves a reference for
-/// the seed and the walk has no edge source at all.
+/// The crate owns the function even without an engine to resolve references.
 #[tokio::test]
 async fn search_traversal_without_an_engine_refuses_capability_unavailable() -> TestResult {
     let (_directory, client, _server_task) = served_workspace(ENGINELESS_FILES, None).await?;
 
+    let seed = captured_owner(&client, "beacon", "lib.rs").await?;
+    assert_static_incoming(&client, &seed, &[("walk_fixture", "contains")]).await?;
     let code = refusal_code(
         &client,
-        &json!({"traversal": {"seed": captured_owner(&client, "beacon", "lib.rs").await?}}),
+        &json!({"traversal": {"seed": seed, "kinds": ["references"]}}),
     )
     .await?;
 
@@ -1446,6 +1447,27 @@ const UNSERVED_LINES: fake_engine::ScriptedLines = fake_engine::ScriptedLines {
     caller: 50,
 };
 
+#[cfg(unix)]
+fn assert_fixture_neighbors(structured: &Value, direction: &str) -> TestResult {
+    if direction == "out" {
+        assert_eq!(symbol_names(structured), ["beacon"], "{structured}");
+    } else {
+        assert_eq!(
+            symbol_names(structured),
+            ["caller", "fixture"],
+            "{structured}"
+        );
+        let owner = results(structured)
+            .into_iter()
+            .find(|hit| hit["hit"]["symbol"]["name"] == "fixture")
+            .ok_or("crate root")?;
+        let edge = direct_incoming(&owner, "rift://symbol/rust/fixture#beacon")?;
+        assert_eq!(edge["from"], "rift://symbol/rust/fixture");
+        assert_eq!(edge["kinds"], json!(["contains"]));
+    }
+    Ok(())
+}
+
 /// An engine that announces no work reads unconfirmed, so a walk in either direction takes
 /// its answer once the session read it quiet past `settle_delay`, and the answer names the
 /// engine in `engine_readiness_unconfirmed`.
@@ -1458,17 +1480,9 @@ async fn search_traversal_over_an_engine_that_announces_nothing_warns_readiness_
         fake_engine::SERVED_LINES,
     )
     .await?;
-    for (seed, direction, reached) in [
-        (
-            captured_owner(&client, "caller", "lib.rs").await?,
-            "out",
-            "beacon",
-        ),
-        (
-            captured_owner(&client, "beacon", "lib.rs").await?,
-            "in",
-            "caller",
-        ),
+    for (seed, direction) in [
+        (captured_owner(&client, "caller", "lib.rs").await?, "out"),
+        (captured_owner(&client, "beacon", "lib.rs").await?, "in"),
     ] {
         let (structured, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
             &client,
@@ -1478,7 +1492,7 @@ async fn search_traversal_over_an_engine_that_announces_nothing_warns_readiness_
             ),
         ))
         .await?;
-        assert_eq!(symbol_names(&structured), [reached], "{structured}");
+        assert_fixture_neighbors(&structured, direction)?;
 
         assert_eq!(warnings.len(), 1, "{structured}");
         assert_eq!(
@@ -1513,12 +1527,7 @@ async fn search_traversal_over_an_unmappable_engine_answer_warns_in_both_directi
             ),
         ))
         .await?;
-        let expected = if direction == "out" {
-            "beacon"
-        } else {
-            "caller"
-        };
-        assert_eq!(symbol_names(&structured), [expected], "{structured}");
+        assert_fixture_neighbors(&structured, direction)?;
 
         assert_eq!(warnings.len(), 1, "{structured}");
         assert_eq!(

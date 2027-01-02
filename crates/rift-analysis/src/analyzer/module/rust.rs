@@ -116,13 +116,15 @@ pub(super) fn prepare_with(
         return super::PreparedModule::default();
     };
     let originals = original_sources(input);
-    let targets = if input.namespace().is_local() {
+    let targets = if input.namespace().is_local()
+        || matches!(input.namespace(), SymbolNamespace::Package { manager, .. } if manager == "cargo")
+    {
         cargo_targets(input, &inventory)
     } else {
         CargoTargets::default()
     };
     let mut configurations = configuration::Configurations::new(input);
-    let Some((assigned, pending, targets, root, crate_preludes, walks)) =
+    let Some((assigned, pending, targets, crate_preludes, walks)) =
         library_roots_pending(input, &inventory, &mut configurations, targets)
     else {
         return super::PreparedModule::default();
@@ -189,7 +191,11 @@ pub(super) fn prepare_with(
         &mut prepared,
         rows,
     );
-    retain_root_anchor(input, root, &inventory, &assigned, &mut prepared);
+    for (path, namespace) in &assigned {
+        if namespace.len() == 1 {
+            retain_root_anchor(input, path, &inventory, namespace, &mut prepared);
+        }
+    }
     prepared
 }
 
@@ -1402,23 +1408,23 @@ fn module_identity(input: &ModulePlacementInput<'_>, module: &[String]) -> Optio
 /// Retains the accepted Cargo root namespace for package imports.
 fn retain_root_anchor(
     input: &ModulePlacementInput<'_>,
-    root: Option<String>,
+    path: &str,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-    assigned: &BTreeMap<String, Vec<String>>,
+    namespace: &[String],
     prepared: &mut super::PreparedModule,
 ) {
-    if let Some(path) = root
-        && let Some(file) = inventory.get(path.as_str())
+    if let Some(file) = inventory.get(path)
         && file.syntax.left_out_declaration_count() == 0
-        && prepared.anchors.contains_key(&path)
-        && let Some(namespace) = assigned.get(&path)
+        && prepared.anchors.contains_key(path)
         && let Ok(identity) = crate::PackageAnalyzer::symbol_address(
             &(input.namespace().clone()),
             file.syntax.language(),
-            &SymbolPath::from_module(namespace.clone()),
+            &SymbolPath::from_module(namespace.to_vec()),
         )
     {
-        prepared.rust_package_root = Some((path, identity));
+        prepared
+            .rust_package_roots
+            .insert(path.to_owned(), identity);
     }
 }
 
@@ -2152,7 +2158,6 @@ type LibraryRoots = (
     BTreeMap<String, Vec<String>>,
     Pending,
     Pending,
-    Option<String>,
     BTreeMap<String, rift_syntax::RustPreludeMacros>,
     PackageWalks,
 );
@@ -2241,24 +2246,12 @@ fn library_roots_pending(
             }
         }
     }
-    let package_root = pending
-        .front()
-        .filter(|_| matches!(input.namespace(), SymbolNamespace::Package { .. }))
-        .map(|(path, ..)| path.clone());
     let walks = PackageWalks::of(input, &assigned);
-    Some((
-        assigned,
-        pending,
-        pending_targets,
-        package_root,
-        preludes,
-        walks,
-    ))
+    Some((assigned, pending, pending_targets, preludes, walks))
 }
 
 /// The roots of the Cargo targets other than a library that establish a namespace, with
-/// their crate names: those of a project only, as a dependency and the runtime publish
-/// their libraries.
+/// their crate names: including tests and examples.
 fn selected_targets(targets: CargoTargets) -> Vec<(String, String)> {
     targets
         .into_iter()
@@ -2576,6 +2569,7 @@ fn shadowed_scopes(
     prelude: rift_syntax::RustPreludeMacros,
 ) -> rift_syntax::RustReplacedScopes {
     let facts = syntax.static_facts();
+    let inherited = prelude;
     // The file's own imports and definitions replace a prelude macro like the crate's.
     let prelude = facts.map_or(prelude, |facts| prelude.union(facts.rust_file_prelude()));
     let barriers = facts
@@ -2593,6 +2587,7 @@ fn shadowed_scopes(
         };
         (scope, barrier.block)
     }))
+    .with_prelude(inherited)
 }
 
 /// Whether one of the sorted disjoint `scopes` encloses `range`.
@@ -2781,6 +2776,17 @@ fn rust_symbol_path(
     SymbolPath::declaration(namespace, names[depth..].to_vec())
 }
 
+fn owner_component(name: &str) -> Option<String> {
+    if name
+        .strip_prefix("@block")
+        .is_some_and(|offset| offset.parse::<u64>().is_ok())
+    {
+        Some(name.to_owned())
+    } else {
+        source_identifier(name)
+    }
+}
+
 fn owner_path(base: &str, owners: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
     let mut prefix = base;
     // Each step removes a path component; structural owners stay one component.
@@ -2791,14 +2797,14 @@ fn owner_path(base: &str, owners: &BTreeMap<String, Vec<String>>) -> Option<Vec<
                 names.extend(
                     suffix
                         .split("::")
-                        .map(source_identifier)
+                        .map(owner_component)
                         .collect::<Option<Vec<_>>>()?,
                 );
             }
             return Some(names);
         }
         let Some((parent, _)) = prefix.rsplit_once("::") else {
-            return base.split("::").map(source_identifier).collect();
+            return base.split("::").map(owner_component).collect();
         };
         prefix = parent;
     }

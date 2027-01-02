@@ -1236,9 +1236,6 @@ fn validate_scope(
     for (index, (place, children)) in scopes.iter().rev().enumerate() {
         crate::work::check(index)?;
         if let Some(children) = children {
-            if parts.has_errors {
-                return errors::syntax::facts_structure_invalid().fail();
-            }
             ordered(children.iter().copied())?;
             if !groups.children_valid(source, *place, children, delimiter_depth(source, limits)) {
                 return errors::syntax::facts_range_invalid().fail();

@@ -534,10 +534,14 @@ impl<'source> Index<'source> {
         if sites.is_empty() || file.document.placement.module().is_none() {
             return;
         }
-        let Some(root) = self.rust_library_root_target() else {
+        let Some(root) = self.rust_library_root_target(file) else {
             return;
         };
-        let Some(crate_name) = root.file.placement.module_path().first() else {
+        let Some(crate_name) = self.rust_root_key(
+            root.file.path.as_str(),
+            root.file.placement.module_path(),
+            None,
+        ) else {
             return;
         };
         for &range in sites {
@@ -549,6 +553,7 @@ impl<'source> Index<'source> {
                     .rust()
                     .module(file, range.start, work)
                     .and_then(|module| module.first())
+                    .map(|name| name.strip_suffix(super::test_build::TEST).unwrap_or(name))
                     != Some(crate_name)
             {
                 continue;
@@ -573,7 +578,7 @@ impl<'source> Index<'source> {
         if sites.is_empty() {
             return;
         }
-        let root = self.rust_library_root_target();
+        let root = self.rust_library_root_target(file);
         for &range in sites {
             work.charge();
             if call_sites.contains(&range)
@@ -590,7 +595,7 @@ impl<'source> Index<'source> {
                 continue;
             };
             let target = root
-                .filter(|target| target.file.placement.module_path() == path)
+                .filter(|target| matches!(path.as_slice(), [name] if self.rust_root_key(target.file.path.as_str(),target.file.placement.module_path(),None) == Some(name.strip_suffix(super::test_build::TEST).unwrap_or(name))))
                 .or_else(|| {
                     self.rust()
                         .lookup(file, range.start, &path, Namespace::Type, work)
@@ -615,7 +620,7 @@ impl<'source> Index<'source> {
         if file.facts.rust_uses().is_empty() {
             return;
         }
-        let root = self.rust_library_root_target();
+        let root = self.rust_library_root_target(file);
         let mut sites = ImportQualifierSites::default();
         for imported in file.facts.rust_uses() {
             work.charge();
@@ -665,7 +670,7 @@ impl<'source> Index<'source> {
                     }) {
                         return None;
                     }
-                    root.filter(|target| target.file.placement.module_path() == path)
+                    root.filter(|target| matches!(path.as_slice(), [name] if self.rust_root_key(target.file.path.as_str(),target.file.placement.module_path(),None) == Some(name.strip_suffix(super::test_build::TEST).unwrap_or(name))))
                 })
             else {
                 continue;
@@ -1630,6 +1635,9 @@ impl<'source> Namespaces<'source> {
                 .or_else(|| file.qualified_target(container))
             {
                 return Some(target);
+            }
+            if container.contains("@block") {
+                return None;
             }
             let implementation = file.first_implementation_around(symbol.item_range, |_| true)?;
             return self.edge_type_target(file, implementation.type_path, work);

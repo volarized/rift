@@ -4,7 +4,7 @@ mod captured_rows;
 mod declarations;
 mod external;
 pub(crate) use external::{node_builtin_address, registry_crates};
-pub use external::{python_distributions, standard_library_of};
+pub use external::{python_distributions, rust_standard_definition, standard_library_of};
 mod javascript;
 mod javascript_callbacks;
 mod javascript_class_checks;
@@ -1129,6 +1129,8 @@ struct File<'source> {
     rust_admissions: OnceLock<rust::Admissions>,
     /// Rust modules this file's conditional item chains declare, with their admission.
     chain_modules: BTreeMap<&'source str, crate::analyzer::module::RustAdmission>,
+    /// Ordered textual macro definitions, scope changes and opaque arguments.
+    rust_macro_scopes: OnceLock<rust::MacroScopes<'source>>,
     /// The Rust implementations around a position, each by its place in the file. Built by
     /// the first lookup; a file nobody looks into has none.
     implementations: OnceLock<EnclosingDefinitions<usize>>,
@@ -1625,6 +1627,7 @@ impl<'source> File<'source> {
             rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
             chain_modules: BTreeMap::new(),
+            rust_macro_scopes: OnceLock::new(),
             implementations: OnceLock::new(),
             rust_imports: OnceLock::new(),
             rust_headers: OnceLock::new(),
@@ -1654,6 +1657,7 @@ impl<'source> File<'source> {
             rust_placement: OnceLock::new(),
             rust_admissions: OnceLock::new(),
             chain_modules: BTreeMap::new(),
+            rust_macro_scopes: OnceLock::new(),
             implementations: OnceLock::new(),
             rust_imports: OnceLock::new(),
             rust_headers: OnceLock::new(),
@@ -2376,6 +2380,19 @@ impl<'source> File<'source> {
         )
     }
 
+    // A call in an unplaced method must not fall through to its module.
+    fn unidentified_rust_caller(&self, role: ReferenceRole, range: ByteRange) -> bool {
+        role == ReferenceRole::Call
+            && self.language == Some(ShippedLanguage::Rust)
+            && self.enclosing_callable(range).is_some_and(|caller| {
+                caller
+                    .file
+                    .placement
+                    .logical_identity_for_symbol(caller.symbol)
+                    .is_none()
+            })
+    }
+
     fn enclosing_callable(&self, range: ByteRange) -> Option<Target<'source>> {
         Some(Target {
             file: self.document,
@@ -2505,11 +2522,19 @@ impl<'source> File<'source> {
     }
 
     fn blocked(&self, position: u64) -> bool {
+        self.blocked_at(position, None)
+    }
+
+    /// Only the textual macro lookup can read the name of its own invocation.
+    fn blocked_at(&self, position: u64, invocation: Option<ByteRange>) -> bool {
         if self.unread_ranges.is_empty() {
             return self.unsupported().any(|scope| scope.contains(position));
         }
         self.unread_around(position, position.saturating_add(1))
-            .any(|scope| !self.python_inner_scope(scope, position))
+            .any(|scope| {
+                !self.python_inner_scope(scope, position)
+                    && !self.rust_macro_site(scope, position, invocation)
+            })
     }
 
     /// Indexes the unread ranges, so a lookup in a file with many of them does not read each.
@@ -3903,6 +3928,9 @@ impl<'source> Index<'source> {
         role: ReferenceRole,
         target: external::ExternalTarget,
     ) -> Option<ExternalOccurrence> {
+        if file.unidentified_rust_caller(role, range) {
+            return None;
+        }
         file.text(range)?;
         file.text(callee_range)?;
         let range = SourceRange::new(range.start, range.end).ok()?;
@@ -4029,6 +4057,9 @@ impl<'source> Index<'source> {
         role: ReferenceRole,
         target: Target<'source>,
     ) -> Option<StaticOccurrence> {
+        if file.unidentified_rust_caller(role, range) {
+            return None;
+        }
         file.text(range)?;
         file.text(callee_range)?;
         let range = SourceRange::new(range.start, range.end).ok()?;

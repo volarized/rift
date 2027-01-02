@@ -9426,7 +9426,7 @@ done
         let search = client
             .call_tool(
                 CallToolRequestParams::new("search").with_arguments(arguments(&json!({
-                    "query": "SELECT ?symbol { ?symbol a :Symbol ; :name 'beacon' }"
+                    "query": "SELECT ?symbol { ?symbol a :Symbol ; :name 'beacon' } ORDER BY ?symbol"
                 }))?),
             )
             .await?;
@@ -9436,7 +9436,10 @@ done
         assert_eq!(structured["answer"]["result"], "bindings");
         assert_eq!(
             structured["answer"]["bindings"],
-            json!([{"symbol": {"type":"iri", "value":symbol_request(&id)?["symbol"]}}])
+            json!([
+                {"symbol": {"type":"iri", "value":"rift://symbol/rust/beacon"}},
+                {"symbol": {"type":"iri", "value":symbol_request(&id)?["symbol"]}}
+            ])
         );
 
         let source_uri = source_uri.to_string();

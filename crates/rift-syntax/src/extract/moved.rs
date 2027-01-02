@@ -236,12 +236,12 @@ moved_rows! {
     StaticReference { target, role }
     StaticRustFieldSite { owner, field, literal }
     StaticRustGenericReference { range, binding, role }
-    StaticRustMacroBarrier { item, scope, block, expands, prelude }
-    StaticRustMacroCall { range, name }
+    StaticRustMacroBarrier { item, scope, macro_use, block, expands, prelude }
+    StaticRustMacroCall { range, name, arguments, expressions }
     StaticRustMacroDefinition { name, item, scope }
     StaticRustOperator { range, argument, mutable, token, left, right }
     StaticRustPatternBinding { name, is_pattern, source, steps }
-    StaticRustUse { range, path, scope, glob, visibility }
+    StaticRustUse { range, path, scope, glob, shadow, visibility }
     StaticRustValueRead { range, pattern, plain_let }
     StaticTypeUnionBranch { owner, union, branch }
 }

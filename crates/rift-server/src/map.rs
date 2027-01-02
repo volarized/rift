@@ -249,7 +249,7 @@ struct TreeRecord<'graph> {
 }
 
 impl<'graph> TreeRecord<'graph> {
-    /// The member that comes first by definition rank, then by provider key, among those
+    /// The member that comes first by definition rank, Rust source order and provider key among those
     /// `selected` accepts.
     fn first_member(
         &self,
@@ -259,8 +259,12 @@ impl<'graph> TreeRecord<'graph> {
             .iter()
             .copied()
             .filter(|(_, member)| selected(member))
-            .min_by(|(left_rank, left), (right_rank, right)| {
-                (left_rank, reference(left)).cmp(&(right_rank, reference(right)))
+            .min_by_key(|&(rank, member)| {
+                (
+                    rank,
+                    rift_provider::RustDeclarationOrder::of(member),
+                    reference(member),
+                )
             })
             .map(|(_, member)| member)
     }
@@ -1007,7 +1011,10 @@ mod tests {
             .find(|module| module.path.0 == "src")
             .expect("src is a top-level module");
         assert_eq!(src.files, 2, "lib.rs and the nested leaf.rs");
-        assert_eq!(src.symbols, 6, "5 functions in lib.rs plus leaf_fn");
+        assert_eq!(
+            src.symbols, 7,
+            "the crate, 5 functions in lib.rs and leaf_fn"
+        );
 
         let nested = src
             .children
@@ -1212,7 +1219,7 @@ mod tests {
         let map = service.workspace_map();
         assert!(map.entry_points.is_empty());
         assert_eq!(map.referenced_symbols, 0);
-        assert_eq!(map.hubs.len(), 5);
+        assert_eq!(map.hubs.len(), 6);
         assert!(map.hubs.iter().all(|hub| hub.references == 0));
         assert!(
             map.hubs
@@ -1224,7 +1231,7 @@ mod tests {
                 .as_array()
                 .expect("hubs")
                 .len(),
-            5
+            6
         );
         let view = service.workspace_index().symbol_view()?;
         let names = view
@@ -1241,6 +1248,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "beacon",
                 "alpha",
                 "beta",
                 "package",
@@ -1451,6 +1459,24 @@ mod tests {
         assert!(
             module_edges(&graph, &unit_paths).is_empty(),
             "a reference whose source unit maps to no project path contributes nothing"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn equal_rank_rust_definitions_count_in_source_order() -> TestResult {
+        let rows = declared_contributions(&[
+            ("first", "Task", "src/z/mod.rs", (1, 10)),
+            ("second", "Task", "src/a/mod.rs", (1, 10)),
+        ])?;
+        let record = super::TreeRecord {
+            identity: None,
+            members: rows.iter().map(|member| (0, member)).collect(),
+        };
+        let chosen = record.first_member(|_| true).expect("definition");
+        assert_eq!(
+            chosen.source().expect("source").unit(),
+            &source_unit("src/a/mod.rs")?
         );
         Ok(())
     }

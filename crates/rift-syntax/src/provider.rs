@@ -275,6 +275,10 @@ impl RowBudget {
             .map_err(|_| errors::syntax::facts_count_exceeded().error())
     }
 
+    pub(crate) const fn limits(&self) -> SyntaxLimits {
+        self.limits
+    }
+
     pub(crate) fn consumed(&self) -> usize {
         self.completed + self.part.consumed()
     }

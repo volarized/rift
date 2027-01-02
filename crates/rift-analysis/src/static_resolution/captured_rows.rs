@@ -26,7 +26,7 @@ impl ProjectSymbolOrdinals {
                 let before = first;
                 let mut mask = 0;
                 for (bit, symbol) in chunk.iter().enumerate() {
-                    if !symbol.is_package_binding() {
+                    if !symbol.is_package_binding() || symbol.is_rust_library_root() {
                         mask |= 1_u64 << bit;
                         first += 1;
                     }

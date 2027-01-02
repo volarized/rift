@@ -1684,14 +1684,20 @@ fn check_map_example(map: &Value) -> TestResult {
         languages,
         [
             json!(["markdown", 1, 1]),
-            json!(["rust", 4, 10]),
+            json!(["rust", 4, 11]),
             json!(["toml", 2, 11])
         ],
         "{map}"
     );
-    let referenced: Vec<_> = answer["hubs"]
-        .as_array()
-        .ok_or("map hubs")?
+    let hubs = answer["hubs"].as_array().ok_or("map hubs")?;
+    // The crate root is a module alongside the config and error modules.
+    assert!(
+        hubs.iter().any(|hub| {
+            hub["symbol"] == "rift://symbol/rust/example_project" && hub["kind"] == "module"
+        }),
+        "{map}"
+    );
+    let referenced: Vec<_> = hubs
         .iter()
         .take(3)
         .map(|hub| json!([hub["symbol"], hub["references"]]))
@@ -1707,7 +1713,7 @@ fn check_map_example(map: &Value) -> TestResult {
     );
     let text = map["text"].as_str().ok_or("map text")?;
     for section in [
-        "\trust: 4 files | 10 symbols\n",
+        "\trust: 4 files | 11 symbols\n",
         "directories:\n\tsrc | 4 files\n",
         "entry points:\n\trift://symbol/rust/example_project#main\n",
         "documentation:\n\tREADME.md\n",
@@ -1740,11 +1746,13 @@ fn check_fixed_answers(capture: &Value) -> TestResult {
             "Document configuration loading\n"
         ]
     );
+    // The library root is also a candidate. Its shorter address wins
+    // the tie with data_dir after the close match for beacon.
     assert_eq!(
         queries["missing-symbol"]["json"]["symbols"][0]["closest"],
         json!([
             "rift://symbol/rust/docs_example#beacon",
-            "rift://symbol/rust/docs_example#data_dir"
+            "rift://symbol/rust/docs_example"
         ])
     );
     let [all, first, next] = ["full", "first", "next"].map(|page| {

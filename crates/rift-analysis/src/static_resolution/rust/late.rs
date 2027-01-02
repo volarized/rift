@@ -13,8 +13,8 @@ use rift_protocol::read::EdgeKind;
 use rift_syntax::{ByteRange, ShippedLanguage, StaticCall, StaticReference};
 
 use super::super::occurrence_rows::{PRIMARY_ROWS_HEADER, PrimaryRows, hidden_usage_charge};
-use super::super::replay::lookups::{Answering, Cell, Key, Row, TableName, record_answer};
-use super::super::replay::{MovedTarget, following_rows};
+use super::super::replay::lookups::{Cell, Row, Table, TableName};
+use super::super::replay::{MovedTarget, following_rows, unobserved};
 use super::super::{ExternalOccurrence, File, Index, StaticResolution, Target, Work};
 use super::path_cells;
 use crate::analyzer::module::RustConfigurations;
@@ -210,57 +210,79 @@ impl Stages {
     }
 }
 
-/// The declaration that stands for the root of the selected library.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::static_resolution) struct RustLibraryRoot<'source>(Option<Target<'source>>);
+/// The first root of each crate in file order.
+pub(in crate::static_resolution) type RustLibraryRoot<'source> = Table<String, Root<'source>>;
 
-/// Which file is the root, and the path of its module. A step that names the root reads
-/// its declaration in the graph, so its place there is no part of the answer.
-impl Row for RustLibraryRoot<'_> {
+/// Only a change of file or module changes this answer. A step using the
+/// declaration also asks the graph for it at its current position.
+#[derive(Debug)]
+pub(in crate::static_resolution) struct Root<'source>(Target<'source>);
+
+impl Row for Root<'_> {
     fn cells(&self, cells: &mut Vec<Cell>) {
-        match self.0 {
-            Some(root) => {
-                cells.push(Cell::text(root.file.path.as_str()));
-                path_cells(root.file.placement.module_path(), cells);
-            }
-            None => cells.push(Cell::Nothing),
-        }
-    }
-}
-
-impl Answering for RustLibraryRoot<'_> {
-    fn row_at<'row>(&'row self, _key: &'row Key) -> Option<&'row dyn Row> {
-        Some(self)
-    }
-
-    fn below(&self, _prefix: &[String]) -> bool {
-        false
-    }
-
-    fn every_row(&self) -> Vec<Cell> {
-        let mut cells = Vec::new();
-        self.cells(&mut cells);
-        cells
+        cells.push(Cell::text(self.0.file.path.as_str()));
+        path_cells(self.0.file.placement.module_path(), cells);
     }
 }
 
 impl<'source> Index<'source> {
-    /// The root of the selected library: that of the first file that has one.
+    /// Preparing the table reads every crate key. A step asks only about its own crate.
     pub(in crate::static_resolution) fn rust_library_root(&self) -> &RustLibraryRoot<'source> {
         self.rust_library_root.get_or_init(|| {
-            RustLibraryRoot(self.files.0.values().find_map(|file| {
-                Some(Target {
-                    file: file.document,
-                    symbol: file.library_root()?,
-                })
-            }))
+            unobserved(|| {
+                let mut roots = Table::new(TableName::LibraryRoot);
+                for file in self.files.0.values() {
+                    let Some(symbol) = file.library_root() else {
+                        continue;
+                    };
+                    let Some(name) = self.rust_root_key(
+                        file.document.path.as_str(),
+                        file.document.placement.module_path(),
+                        None,
+                    ) else {
+                        continue;
+                    };
+                    roots.entry(name.to_owned()).or_insert(Root(Target {
+                        file: file.document,
+                        symbol,
+                    }));
+                }
+                roots
+            })
         })
     }
 
+    pub(super) fn rust_root_key<'a>(
+        &'a self,
+        path: &str,
+        visible: &'a [String],
+        context: Option<usize>,
+    ) -> Option<&'a str> {
+        let key = self
+            .rust()
+            .crate_keys
+            .get(path)
+            .and_then(|keys| keys.get(context.map_or(0, |n| n + 1)))
+            .or_else(|| visible.first())?;
+        Some(key.strip_suffix(super::test_build::TEST).unwrap_or(key))
+    }
+
     /// The same for a step, which lists that it asked.
-    pub(super) fn rust_library_root_target(&self) -> Option<Target<'source>> {
-        record_answer(TableName::LibraryRoot, || Key::Path(Vec::new()));
-        self.rust_library_root().0
+    pub(super) fn rust_library_root_target(&self, file: &File<'source>) -> Option<Target<'source>> {
+        if let Some(symbol) = file.library_root() {
+            return Some(Target {
+                file: file.document,
+                symbol,
+            });
+        }
+        let name = self
+            .rust_root_key(
+                file.document.path.as_str(),
+                file.document.placement.module_path(),
+                file.rust_crate_context,
+            )?
+            .to_owned();
+        self.rust_library_root().get(&name).map(|root| root.0)
     }
 
     /// The files whose late Rust passes this publication runs or repeats.

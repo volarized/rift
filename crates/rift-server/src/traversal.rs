@@ -806,17 +806,41 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// `isolated` is a real declaration the engine answered no reference for: the walk
-    /// finds nothing, but the seed itself resolves, so the request answers an empty result
-    /// set rather than refusing.
+    fn assert_crate_owner(hits: &[super::SearchHit], name: &str) -> TestResult {
+        let [hit] = hits else {
+            return Err(format!("expected the crate alone: {hits:?}").into());
+        };
+        let SearchHitTarget::Symbol { symbol } = &hit.hit else {
+            return Err("crate symbol".into());
+        };
+        let Some([hop]) = hit.traversal_path.as_deref() else {
+            return Err("one incoming hop".into());
+        };
+        assert_eq!(symbol.fqdn.as_ref(), Some(&hop.edge.from));
+        assert_eq!(hop.direction, HopDirection::In);
+        assert_eq!(hop.edge.from.as_str(), "rift://symbol/rust/beacon");
+        assert_eq!(hop.edge.to.as_str(), graph_identity(name));
+        assert_eq!(hop.edge.kinds, [EdgeKind::Contains]);
+        Ok(())
+    }
+
+    /// The crate contains `isolated`, but the engine found no references to it.
     #[test]
     fn search_traversal_seed_with_no_edges_but_a_real_declaration_answers_empty() -> TestResult {
         let (_directory, service, references) = live_reference_graph_fixture()?;
-        let params: SearchParams = serde_json::from_value(json!({
+        let mut params: SearchParams = serde_json::from_value(json!({
             "traversal": {
                 "seed": graph_identity("isolated").as_str()
             }
         }))?;
+        let result = service.search_with_references(
+            &params,
+            &StoreAnswer::identifier_only(),
+            &references,
+        )?;
+        assert_crate_owner(&result.results, "isolated")?;
+        assert!(result.warnings.is_empty(), "{:#?}", result.warnings);
+        params.traversal.as_mut().expect("traversal").kinds = vec![EdgeKind::References];
         let result = service.search_with_references(
             &params,
             &StoreAnswer::identifier_only(),
@@ -859,10 +883,13 @@ pub(crate) mod tests {
                 "seed": graph_identity("beacon").as_str()
             }
         });
-        let params: SearchParams = serde_json::from_value(request)?;
+        let mut params: SearchParams = serde_json::from_value(request)?;
+        let result = service.search(&params, &StoreAnswer::identifier_only())?;
+        assert_crate_owner(&result.results, "beacon")?;
+        params.traversal.as_mut().expect("traversal").kinds = vec![EdgeKind::References];
         let error = service
             .search(&params, &StoreAnswer::identifier_only())
-            .expect_err("a workspace no engine serves must refuse the traversal lane");
+            .expect_err("references require an engine in this workspace");
         assert_eq!(error.slug().as_str(), "rift.server.read_unsupported");
         assert!(
             error.to_string().contains(super::TRAVERSAL_CAPABILITY),

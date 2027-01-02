@@ -44,20 +44,12 @@ impl<'a> Tokens<'a> {
         configuration: Option<&Configuration<'_>>,
     ) -> Option<Self> {
         let limits = file.syntax.syntax_limits()?;
-        let mut rows = Vec::new();
+        let mut broken = BTreeSet::new();
         let range = ByteRange {
             start: 0,
             end: u64::try_from(file.source.len()).ok()?,
         };
-        if !rift_syntax::tokens(file.source, range, limits, |range| {
-            let Some(text) = super::text_range(file.source, range) else {
-                return false;
-            };
-            rows.push((range, text));
-            true
-        }) {
-            return None;
-        }
+        let rows = Self::scan_rows(file, range, limits, &mut broken)?;
         let bodies = written_bodies(file);
         let mut result = Self {
             rows,
@@ -99,10 +91,13 @@ impl<'a> Tokens<'a> {
                 result.complete = false;
                 continue;
             };
-            let top_level = *place == ScopeRange::File
-                && !file.syntax.has_errors()
-                && file.syntax.left_out_declaration_count() == 0;
+            let top_level =
+                *place == ScopeRange::File && file.syntax.left_out_declaration_count() == 0;
             for child in children {
+                if broken.contains(child) {
+                    result.complete = false;
+                    continue;
+                }
                 if super::macro_export_attribute(file, *child) {
                     result.charge(file.syntax.symbols().len())?;
                     continue;
@@ -111,7 +106,7 @@ impl<'a> Tokens<'a> {
             }
         }
         for (range, _, children) in file.syntax.macro_invocations()? {
-            if within(&isolated, *range) {
+            if broken.contains(range) || within(&isolated, *range) {
                 continue;
             }
             if let Some(bare) = thread_local_statics(&result.range(*range)?, result.depth)
@@ -131,6 +126,53 @@ impl<'a> Tokens<'a> {
             result.complete = false;
         }
         Some(result)
+    }
+
+    fn scan_rows(
+        file: &'a SelectedFile<'a>,
+        range: ByteRange,
+        limits: rift_syntax::SyntaxLimits,
+        broken: &mut BTreeSet<ByteRange>,
+    ) -> Option<Vec<(ByteRange, &'a str)>> {
+        let mut rows = Vec::new();
+        let scan = |range, rows: &mut Vec<(ByteRange, &'a str)>| {
+            rift_syntax::tokens(file.source, range, limits, |range| {
+                let Some(text) = super::text_range(file.source, range) else {
+                    return false;
+                };
+                if rows.len() >= limits.syntax_elements_max() {
+                    return false;
+                }
+                rows.push((range, text));
+                true
+            })
+        };
+
+        if !scan(range, &mut rows) {
+            if !file.syntax.has_errors() {
+                return None;
+            }
+            rows.clear();
+            let children = file.syntax.scope()?.first()?.1.as_ref();
+            let ranges = children.cloned().unwrap_or_else(|| {
+                super::events(file)
+                    .into_iter()
+                    .map(|event| match event {
+                        super::Event::Symbol(symbol) => symbol.item_range,
+                        super::Event::Invocation((range, _, _)) => *range,
+                        super::Event::Item(range) => range,
+                    })
+                    .collect()
+            });
+            for child in ranges {
+                let start = rows.len();
+                if !scan(child, &mut rows) {
+                    rows.truncate(start);
+                    broken.insert(child);
+                }
+            }
+        }
+        Some(rows)
     }
 
     fn inactive_modules(
@@ -1093,6 +1135,34 @@ impl<'a> Tokens<'a> {
         };
         let mut callbacks: Modules<'_> = Some(&mut admitted);
         self.item_tokens(&tokens, scope, library, self.depth, true, &mut callbacks)
+    }
+
+    /// Only item invocations can pass declarations on to the module callback.
+    pub(super) fn inline_modules(
+        &self,
+        range: ByteRange,
+        scope: &mut Scope,
+        library: bool,
+    ) -> Option<Vec<(String, Scope)>> {
+        let tokens = self.range(range)?;
+        let mut input = tokens.as_slice();
+        let name = identifier(&mut input)?;
+        if scope.get(&name) != Some(&true) || !consume(&mut input, &["!"]) {
+            return None;
+        }
+        let mut names = Vec::new();
+        let mut collect = |module, at: &Scope| {
+            let item = self.range(module)?;
+            let mut plain = item.as_slice();
+            if !consume(&mut plain, &[RustKeyword::MOD]) {
+                return None;
+            }
+            names.push((identifier(&mut plain)?, at.clone()));
+            Some(())
+        };
+        let mut modules: Modules<'_> = Some(&mut collect);
+        self.item_tokens(&tokens, scope, library, self.depth, true, &mut modules)?;
+        Some(names)
     }
 
     fn module_range(&self, input: &[&str]) -> Option<ByteRange> {

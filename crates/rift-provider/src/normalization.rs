@@ -490,18 +490,17 @@ impl NormalizedGraph {
     ///
     /// A symbol can have several declarations in several files. Wherever one declaration
     /// stands for the symbol - in its presentation fields, in the order of its declarations,
-    /// in the file it is counted in - the lowest rank does, and a provider's key decides
-    /// between equal ranks only:
+    /// in the file it is counted in - the lowest rank does, with source order breaking Rust ties.
     ///
-    /// - 0: a declaration that is no part of an implementation;
-    /// - 1: an implementation, or a member declared in one, in a file that defines the type;
-    /// - 2: an implementation, or a member declared in one, in another file.
+    /// - 0: a definition, or 1 for a restricted Rust type definition;
+    /// - 2: an implementation, or a member declared in one, in a file that defines the type;
+    /// - 3: an implementation, or a member declared in one, in another file.
     ///
     /// Implementations of a type no declaration defines rank with the other declarations.
     #[must_use]
     pub fn definition_ranks(&self, contributions: &[&Contribution]) -> Vec<u8> {
         let Some(implemented) = self.implemented_record(contributions) else {
-            return vec![0; contributions.len()];
+            return self.definition_ranks_among(contributions, &BTreeSet::new());
         };
         let defining = self.defining_units(implemented).collect();
         self.definition_ranks_among(contributions, &defining)
@@ -542,7 +541,15 @@ impl NormalizedGraph {
             .map(|contribution| match self.implementation(contribution) {
                 Some(block) if !defining.is_empty() => {
                     let unit = block.source().map(DeclarationBinding::unit);
-                    1 + u8::from(!unit.is_some_and(|unit| defining.contains(unit)))
+                    2 + u8::from(!unit.is_some_and(|unit| defining.contains(unit)))
+                }
+                None if contribution.facts().is_some_and(|facts| {
+                    facts.language().name == "rust"
+                        && facts.symbol_kinds().contains(&SymbolKind::Type)
+                        && facts.visibility_spelling() != Some("pub")
+                }) =>
+                {
+                    1
                 }
                 _ => 0,
             })

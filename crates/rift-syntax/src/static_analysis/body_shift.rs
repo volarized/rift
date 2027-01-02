@@ -527,6 +527,7 @@ impl StaticFacts {
             spread_values,
             constructed_members,
             valueless_fields,
+            unread_places,
             unsupported_bindings,
             conditional_items,
             // Only Rust and Python fill the rest.
@@ -797,6 +798,7 @@ impl StaticFacts {
                 && edit.pairs_kept_beside(spread_values, &now.spread_values)
                 && edit.pairs_kept(constructed_members, &now.constructed_members)
                 && edit.all_kept(valueless_fields, &now.valueless_fields)
+                && edit.all_placed(unread_places, &now.unread_places)
                 && edit.all_placed(unsupported_bindings, &now.unsupported_bindings)
                 && conditional_items.is_empty()
                 && now.conditional_items.is_empty()

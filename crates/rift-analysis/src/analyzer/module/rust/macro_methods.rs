@@ -48,7 +48,6 @@ pub(super) fn retain(
             continue;
         };
         if !file.source.contains(RustKeyword::MACRO_RULES)
-            || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
             || !file.syntax.symbols().iter().any(|symbol| {
                 symbol
@@ -171,11 +170,11 @@ fn collect(
     let Ok(document) = RustSyntaxProvider::default().analyze(source, limits) else {
         return Vec::new();
     };
+    let Some(invalid) = super::super::errors::invalid_declarations(file, limits) else {
+        return Vec::new();
+    };
     let rows = document.syntax_elements();
-    if rows
-        .first()
-        .is_none_or(|root| root.kind != K::SOURCE_FILE || root.has_error)
-    {
+    if rows.first().is_none_or(|root| root.kind != K::SOURCE_FILE) {
         return Vec::new();
     }
     let mut children = vec![Vec::new(); rows.len()];
@@ -203,9 +202,10 @@ fn collect(
             continue;
         }
         let has_attributes = !attributes.is_empty();
-        let plain = attributes
-            .iter()
-            .all(|range| inert_attribute(file.source, *range));
+        let plain = !invalid.contains(&row.range)
+            && attributes
+                .iter()
+                .all(|range| inert_attribute(file.source, *range));
         attributes.clear();
         match row.kind {
             K::MOD_ITEM if module_shadows_macros(rows, index, has_attributes) => {
@@ -221,13 +221,14 @@ fn collect(
                     definitions.clear();
                     continue;
                 };
-                let checked = (plain && modules.declared(file, row.range) == Some(true))
-                    .then(|| rule(&mut tokens, row.range, name))
-                    .flatten();
+                let checked =
+                    (!row.has_error && plain && modules.declared(file, row.range) == Some(true))
+                        .then(|| rule(&mut tokens, row.range, name))
+                        .flatten();
                 definitions.insert(name, checked);
             }
             K::MACRO_INVOCATION | K::EXPRESSION_STATEMENT => definitions.clear(),
-            grammar if plain && !definitions.is_empty() => {
+            grammar if !row.has_error && plain && !definitions.is_empty() => {
                 let Some((kind, member_scope)) = method_owners.get(&(row.range, grammar)).copied()
                 else {
                     continue;

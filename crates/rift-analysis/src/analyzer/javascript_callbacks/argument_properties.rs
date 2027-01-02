@@ -259,6 +259,7 @@ impl Records {
                 signature_indices: Vec::new(),
                 type_indices: Vec::new(),
                 documentation_indices: Vec::new(),
+                implementation_documentation: None,
                 source: retained.text,
                 source_complete: retained.complete,
                 public: false,

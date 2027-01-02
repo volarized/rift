@@ -2109,6 +2109,12 @@ fn resolution_with_contents(
                 )
                 .with_module(namespaces.rust_modules.remove(source.path.as_str()))
                 .with_rust_package(namespaces.rust_packages.get(source.path.as_str()).cloned())
+                .with_rust_replaced_scopes(
+                    namespaces
+                        .rust_replaced_scopes
+                        .remove(source.path.as_str())
+                        .unwrap_or_default(),
+                )
                 .with_logical_declarations(
                     namespaces
                         .mappings
@@ -2118,25 +2124,7 @@ fn resolution_with_contents(
         })
         .collect::<Vec<_>>();
     if ShippedLanguage::of(&language) == Some(ShippedLanguage::Rust) {
-        let placements = placed
-            .iter()
-            .map(|placed| &placed.placement)
-            .collect::<Vec<_>>();
-        let mut aliases = crate::analyzer::module::placed_aliases(
-            &input,
-            &mut namespaces,
-            &selected,
-            &placements,
-            None,
-            || panic!("invalid fixture export"),
-        )
-        .expect("fixture aliases");
-        for placed in &mut placed {
-            placed.placement = placed
-                .placement
-                .clone()
-                .with_aliases(aliases.remove(placed.path.as_str()).unwrap_or_default());
-        }
+        place_fixture_aliases(&input, &mut namespaces, &selected, &mut placed);
     }
     let semantics = fixture_semantics(&placed, earlier);
     let placements = placed
@@ -2166,6 +2154,33 @@ fn resolution_with_contents(
     let resolution = pass(semantics.graph(), &documents, &input);
     let resolution = project_targets(resolution, semantics.graph());
     (semantics, resolution)
+}
+
+fn place_fixture_aliases(
+    input: &ModulePlacementInput<'_>,
+    namespaces: &mut crate::analyzer::module::PreparedModule,
+    selected: &[SelectedFile<'_>],
+    placed: &mut [PlacedFacts<'_>],
+) {
+    let placements = placed
+        .iter()
+        .map(|placed| &placed.placement)
+        .collect::<Vec<_>>();
+    let mut aliases = crate::analyzer::module::placed_aliases(
+        input,
+        namespaces,
+        selected,
+        &placements,
+        None,
+        || panic!("invalid fixture export"),
+    )
+    .expect("fixture aliases");
+    for placed in placed {
+        placed.placement = placed
+            .placement
+            .clone()
+            .with_aliases(aliases.remove(placed.path.as_str()).unwrap_or_default());
+    }
 }
 
 /// Rebuilding the rows drops the primary rows a replay holds weakly, so rows that need no
@@ -8191,4 +8206,144 @@ fn rust_generic_returns_use_the_parameter_of_the_callee() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn rust_exported_macro_example_keeps_both_spellings() {
+    let source = r"
+#[macro_export]
+macro_rules! m { ($e:expr) => { $e } }
+pub fn a() -> u8 { m!(1) }
+pub fn c() -> u8 { crate::m!(2) }
+";
+    let result = resolution(
+        "rust",
+        &[("src/lib.rs", source)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    let mut sites = calls(&result, "src/lib.rs")
+        .map(|edge| {
+            assert_eq!(target(edge), "rift://symbol/rust/fixture#m");
+            source_of(edge, source)
+        })
+        .collect::<Vec<_>>();
+    sites.sort_unstable();
+    assert_eq!(sites, ["crate::m!(2)", "m!(1)"]);
+}
+
+#[test]
+fn rust_missing_macro_calls_count_each_active_invocation_without_definitions() {
+    let source = r"
+fn earlier() { let _ = pick!(); }
+#[macro_use] mod defs;
+fn later() { let _ = pick!(); missing!(); somewhere::pick!(); crate::absent!(); }
+#[cfg(any())] fn off() { missing!(); }
+";
+    let result = resolution(
+        "rust",
+        &[
+            ("src/lib.rs", source),
+            ("src/defs.rs", "macro_rules! pick { () => { 1 }; }"),
+        ],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    let sites = calls(&result, "src/lib.rs")
+        .map(|edge| {
+            assert_eq!(target(edge), "rift://symbol/rust/fixture/defs#pick");
+            edge.binding.range().start()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sites,
+        [u64::try_from(source.rfind("pick!(); missing").expect("later pick")).expect("offset")]
+    );
+    assert_eq!(result.omitted.get(&super::EdgeKind::Calls), Some(&4));
+}
+
+#[test]
+fn rust_macro_use_continues_only_after_proving_absence() {
+    let source = "#[macro_use] mod a; #[macro_use] mod b; pub fn run() { pick!(); }";
+    for (second, owner) in [
+        ("macro_rules! other { () => {} }", Some("a")),
+        ("macro_rules! pick { () => {} }", Some("b")),
+        ("install!();", None),
+    ] {
+        let result = resolution(
+            "rust",
+            &[
+                ("src/lib.rs", source),
+                ("src/a.rs", "macro_rules! pick { () => {} }"),
+                ("src/b.rs", second),
+            ],
+            &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+        );
+        let actual = calls(&result, "src/lib.rs").map(target).collect::<Vec<_>>();
+        let expected = owner.map(|name| format!("rift://symbol/rust/fixture/{name}#pick"));
+        assert_eq!(
+            actual,
+            expected.as_deref().into_iter().collect::<Vec<_>>(),
+            "{second}"
+        );
+        if owner.is_none() {
+            assert_eq!(result.omitted.get(&super::EdgeKind::Calls), Some(&2));
+        }
+    }
+}
+
+#[test]
+fn rust_exported_macro_alias_yields_to_a_textual_definition() {
+    let source = r"
+#[macro_export] macro_rules! m { () => {} }
+use crate::m as alias;
+fn before() { alias!(); }
+macro_rules! alias { () => {} }
+fn after() { alias!(); }
+fn unknown() { missing!(); }
+";
+    let result = resolution(
+        "rust",
+        &[("src/lib.rs", source)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+    );
+    let actual = calls(&result, "src/lib.rs").map(target).collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        [
+            "rift://symbol/rust/fixture#m",
+            "rift://symbol/rust/fixture#alias"
+        ]
+    );
+    assert_eq!(result.omitted.get(&super::EdgeKind::Calls), Some(&1));
+}
+
+#[test]
+fn rust_macro_statement_work_scales_with_the_number_of_calls() {
+    for statement in ["println!();", "unknown!();"] {
+        let measure = |count: usize| {
+            let source = format!("fn run() {{ {} }}", statement.repeat(count));
+            let measured = std::cell::Cell::new(0);
+            let result = resolution_by(
+                "rust",
+                &[("src/lib.rs", &source)],
+                &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+                &|graph, documents, namespace| {
+                    let mut work = super::Work::new();
+                    let index = super::Index::new(graph, (documents, &[]), namespace, &mut work)
+                        .expect("index");
+                    let file = index.files.get("src/lib.rs").expect("file");
+                    let mut result = super::StaticResolution::default();
+                    let mut work = super::Work::new();
+                    index.rust_textual_macro_calls(file, &mut work, &mut result);
+                    measured.set(work.used);
+                    result
+                },
+            );
+            assert_eq!(
+                result.omitted.get(&super::EdgeKind::Calls).copied(),
+                Some(u64::try_from(count).expect("fixture size"))
+            );
+            measured.get()
+        };
+        assert!(measure(256) <= 3 * measure(128), "{statement}");
+    }
 }

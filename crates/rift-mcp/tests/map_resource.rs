@@ -550,7 +550,16 @@ async fn the_map_resource_answers_revision_languages_modules_and_entry_points() 
         .find(|language| language["language"] == "rust")
         .ok_or("the rust entry is reported")?;
     assert_eq!(rust["files"], Value::from(1), "{rust}");
-    assert_eq!(rust["symbols"], Value::from(2), "{rust}");
+    // The library root has its own address alongside beacon and main.
+    assert_eq!(rust["symbols"], Value::from(3), "{rust}");
+    assert!(
+        body["hubs"]
+            .as_array()
+            .ok_or("map hubs")?
+            .iter()
+            .any(|hub| { hub["symbol"] == "rift://symbol/rust/probe" && hub["kind"] == "module" }),
+        "{body:#}"
+    );
 
     let modules = body["modules"]
         .as_array()
@@ -560,7 +569,7 @@ async fn the_map_resource_answers_revision_languages_modules_and_entry_points() 
         .find(|module| module["path"] == "src")
         .ok_or("the src module is reported")?;
     assert_eq!(src["files"], Value::from(1), "{src}");
-    assert_eq!(src["symbols"], Value::from(2), "{src}");
+    assert_eq!(src["symbols"], Value::from(3), "{src}");
     assert!(
         modules.iter().all(|module| module["path"] != "src/lib.rs"),
         "modules name directories, not files: {body:#}"

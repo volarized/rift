@@ -643,10 +643,11 @@ impl LocalSymbolViewInput {
             check_graph_projection(cancellation, deadline)?;
             let unit = super::file_id(path);
             let ranges = contributions.iter().map(|(_, range, _)| range.clone());
-            for ((id, range, candidate), read) in contributions
+            for ((id, range, candidate), mut read) in contributions
                 .iter()
                 .zip(reads.publication_sources(path, ranges)?)
             {
+                attach_crate_syntax(id, range, &mut read)?;
                 dataset.insert_under(BTreeSet::from([candidate.clone()]), |dataset| {
                     dataset.insert_contribution_syntax(
                         id,
@@ -1655,6 +1656,29 @@ fn matches_symbol(
             matches!(address, SymbolNode::Established(id) if selected.contains(id.as_str()))
         }
     }
+}
+
+/// Cargo establishes the crate after parsing. It owns the root file's syntax
+/// outside the parsed declarations, as in package placement.
+fn attach_crate_syntax(
+    id: &SymbolAddress,
+    range: &rift_protocol::read::TextRange,
+    read: &mut rift_protocol::source_bytes::SourceRead,
+) -> Result<(), RiftError> {
+    if ShippedLanguage::of(&id.language()) == Some(ShippedLanguage::Rust)
+        && id.path().declarations().is_empty()
+        && id.path().module().len() == 1
+        && let Some(elements) = read.syntax.as_mut()
+    {
+        elements.retain(|element| element.contribution.is_none());
+        for element in elements {
+            element.contribution = Some(element.unit.with_range(range.clone())?);
+            if element.index == 0 {
+                element.range = range.clone();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_graph_projection(

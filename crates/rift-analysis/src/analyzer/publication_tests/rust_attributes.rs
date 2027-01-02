@@ -413,13 +413,24 @@ fn package_rust_top_level_and_path_qualified_pattern_macro_calls_keep_file_restr
     for item in [
         "pub const C: u8 = match 3 {\n    three!() => 0,\n    _ => 1,\n};\n",
         "pub const F: fn(u8) -> u8 = |three!(): u8| 0;\n",
-        "pub fn m(v: u8) -> u8 {\n    match v {\n        other::three!() => 0,\n        x => x,\n    }\n}\n",
     ] {
         let source = format!("{definition}{item}{CHOOSE}");
         let result = analyze(&[("src/lib.rs", &source)]);
         assert_eq!(locals(&result, &format!("{ROOT}#choose")), [], "{source}");
         assert_eq!(reads(&result, &format!("{ROOT}#choose")), [], "{source}");
     }
+
+    // The full path now identifies this invocation inside m. It can affect the
+    // patterns there, but it cannot introduce bindings into choose.
+    let item = "pub fn m(v: u8) -> u8 {\n    match v {\n        other::three!() => 0,\n        x => x,\n    }\n}\n";
+    let source = format!("{definition}{item}{CHOOSE}");
+    let result = analyze(&[("src/lib.rs", &source)]);
+    assert_choose(&result, &source, &format!("{ROOT}#choose"));
+    assert_eq!(locals(&result, &format!("{ROOT}#m")), [], "{source}");
+    assert_eq!(reads(&result, &format!("{ROOT}#m")), [], "{source}");
+    assert!(!result.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Calls] && edge.to.as_str() == format!("{ROOT}#three")
+    }));
 }
 
 const TEST: &str = "#[test]\nfn t() {\n    let a = 1;\n    a;\n}\n";

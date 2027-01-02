@@ -535,3 +535,29 @@ fn decoded_unit_map_survives_a_source_cut_and_checks_character_boundaries() {
     let invalid = rift_protocol::canonical::canonical_json(&damaged).expect("canonical record");
     assert!(decode_package_publication(invalid.as_bytes()).is_err());
 }
+
+#[test]
+fn declaration_ordinals_survive_grouping_by_unit() {
+    let mut expected = publication();
+    with_other_unit(&mut expected);
+    let mut definition = expected.declarations[1].clone();
+    definition.unit = expected.units[1].unit.clone();
+    definition.source = OTHER_SOURCE.to_owned();
+    definition.range.end = super::count(OTHER_SOURCE.len());
+    expected.declarations.insert(1, definition);
+    let bytes = encode_package_publication(&expected).expect("two declarations");
+    assert_eq!(
+        decode_package_publication(bytes.as_bytes()).expect("restore order"),
+        expected
+    );
+    let mut frame = compact(&bytes);
+    let first = &frame["records"]["units"][0]["declarations"][0];
+    assert!(first.get("ordinal").is_none());
+    assert!(first.get("implementation_documentation").is_none());
+    assert_eq!(
+        frame["records"]["units"][0]["declarations"][1]["ordinal"],
+        json!(1)
+    );
+    frame["records"]["units"][0]["declarations"][1]["ordinal"] = json!(0);
+    assert!(refusal(&frame).contains("ordinal"));
+}

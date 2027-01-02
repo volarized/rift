@@ -4085,7 +4085,9 @@ struct SymbolDeclarations {
     /// reads the ones of its base from the base's directory, so an edit assembles none of
     /// them again.
     records: Option<RecordObjects>,
-    /// One slot per declaration, in the file's syntax order.
+    /// Positions in the parsed file before which placement inserted a root or a macro item.
+    inserted: BTreeMap<ProjectPath, Box<[usize]>>,
+    /// One slot per declaration, in placement order.
     addresses: BTreeMap<ProjectPath, Box<[Option<SymbolAddress>]>>,
     /// The base's directory an overlay reads for every path it does not shadow. The maps
     /// above then hold the overlay's own files alone.
@@ -4155,9 +4157,13 @@ enum DeclaredRecord<'a> {
 impl SymbolDeclarations {
     /// The established symbol one declaration binds.
     pub(super) fn address(&self, path: &ProjectPath, position: usize) -> Option<&SymbolAddress> {
+        let added = self
+            .inserted
+            .get(path)
+            .map_or(0, |before| before.partition_point(|&at| at <= position));
         self.addresses
             .get(path)
-            .and_then(|rows| rows.get(position))
+            .and_then(|rows| rows.get(position.checked_add(added)?))
             .and_then(Option::as_ref)
             .or_else(|| self.address_below(path, position))
     }
@@ -7117,6 +7123,13 @@ fn repository_declarations(
     }
 }
 
+type DeclarationOrder<'a> = (
+    IdentifierMatch,
+    u8,
+    Option<rift_provider::RustDeclarationOrder<'a>>,
+    &'a str,
+);
+
 impl WorkspaceIndex {
     /// Selects the stored generation whose full source inventory matches this capture.
     /// The comparison also covers text-only paths and executable metadata.
@@ -7988,8 +8001,13 @@ impl WorkspaceIndex {
     }
 
     fn declaration_match(&self, path: &ProjectPath, index: usize) -> Option<SymbolMatch<'_>> {
+        if self.takes_from_base(path)
+            && let Some(base) = self.base()
+        {
+            return base.index().declaration_match(path, index);
+        }
         let file = self.file(path)?;
-        let symbol = file.syntax().symbols().get(index)?;
+        let symbol = self.semantics.placed_syntax(file).symbols().get(index)?;
         let rank = symbol_rank(symbol, &IdentifierMatcher::new(&symbol.qualified_name))?;
         Some(SymbolMatch { file, symbol, rank })
     }
@@ -8126,7 +8144,7 @@ impl WorkspaceIndex {
         &'index self,
         bindings: &[(ProjectPath, usize)],
         definition_ranks: impl FnOnce(&[&rift_core::Contribution]) -> Vec<u8>,
-    ) -> Vec<Option<(IdentifierMatch, u8, &'index str)>> {
+    ) -> Vec<Option<DeclarationOrder<'index>>> {
         let declared = bindings
             .iter()
             .map(|(path, index)| self.declaration_match(path, *index))
@@ -8149,9 +8167,14 @@ impl WorkspaceIndex {
             .zip(&contributions)
             .map(|(matched, contribution)| {
                 let rank = contribution.and_then(|_| ranks.next()).unwrap_or_default();
-                matched
-                    .as_ref()
-                    .map(|matched| (matched.rank, rank, matched.symbol.qualified_name.as_str()))
+                matched.as_ref().map(|matched| {
+                    (
+                        matched.rank,
+                        rank,
+                        contribution.and_then(rift_provider::RustDeclarationOrder::of),
+                        matched.symbol.qualified_name.as_str(),
+                    )
+                })
             })
             .collect()
     }
@@ -8274,9 +8297,28 @@ impl WorkspaceIndex {
         declarations.canonical.reserve_exact(count);
         for file in self.files.own().values() {
             let segment = file.syntax().language().identity_segment();
-            let symbols = file.syntax().symbols();
+            let symbols = self.semantics.placed_syntax(file).symbols();
             if symbols.is_empty() {
                 continue;
+            }
+            let original = file.syntax().symbols();
+            if original.len() != symbols.len() {
+                let mut next = 0;
+                let mut inserted = Vec::new();
+                for symbol in symbols {
+                    if original.get(next).is_some_and(|item| {
+                        item.item_range == symbol.item_range
+                            && item.qualified_name == symbol.qualified_name
+                    }) {
+                        next += 1;
+                    } else {
+                        inserted.push(next);
+                    }
+                }
+                debug_assert_eq!(next, original.len());
+                declarations
+                    .inserted
+                    .insert(file.path().clone(), inserted.into_boxed_slice());
             }
             let mut addresses = Vec::with_capacity(symbols.len());
             for (index, symbol) in symbols.iter().enumerate() {
@@ -8307,7 +8349,7 @@ impl WorkspaceIndex {
             let end = start + rows.len();
             if rows
                 .iter()
-                .any(|(_, (path, position))| declarations.address(path, *position).is_none())
+                .any(|(_, (path, position))| declarations.addresses[path][*position].is_none())
             {
                 declarations.unidentified.push(start..end);
             }

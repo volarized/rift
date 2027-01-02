@@ -265,7 +265,7 @@ impl SyntaxSymbol {
         self.kind == crate::EcmaScriptSyntheticKind::OverloadParameter.as_str()
     }
 
-    /// Whether this is a selected Cargo library's physical source root.
+    /// Whether this is a selected Cargo crate's physical source root.
     #[must_use]
     pub fn is_rust_library_root(&self) -> bool {
         RustSymbolKind::Module.matches(self.kind)
@@ -962,7 +962,6 @@ impl SyntaxDocument {
         facts.scope = rust_macros::capture_scope(
             source.text,
             facts.syntax_elements.as_deref().unwrap_or_default(),
-            has_errors,
         );
         facts.syntax_limits = Some(limits);
         document
@@ -1190,7 +1189,7 @@ impl SyntaxDocument {
         let source = source.text;
         let syntax_elements = facts.syntax_elements.clone().unwrap_or_default();
         if ShippedLanguage::of(&facts.language) == Some(ShippedLanguage::Rust) {
-            facts.scope = rust_macros::capture_scope(source, &syntax_elements, facts.has_errors);
+            facts.scope = rust_macros::capture_scope(source, &syntax_elements);
         }
         if let Some(invocations) = &mut facts.macro_invocations {
             rust_macros::capture(source, &syntax_elements, invocations, None);
@@ -1296,6 +1295,32 @@ impl SyntaxFacts {
         source: crate::SyntaxSource<'_>,
     ) -> Option<Self> {
         let root = self.rust_source_module(name, source, crate::RustSourceModule::LibraryRoot)?;
+        let mut root = root;
+        let mut offset = 0_u64;
+        let mut lines = Vec::new();
+        for line in source.text.split_inclusive('\n') {
+            let text = line.trim_end_matches(['\r', '\n']);
+            let trimmed = text.trim_start();
+            if let Some(comment) = trimmed.strip_prefix("//!") {
+                lines.push(comment.strip_prefix(' ').unwrap_or(comment));
+                root.documentation_ranges.push(ByteRange {
+                    start: offset + u64::try_from(text.len() - trimmed.len()).ok()?,
+                    end: offset + u64::try_from(text.len()).ok()?,
+                });
+            } else if !trimmed.is_empty()
+                && !trimmed.starts_with("//")
+                && !trimmed.starts_with("#![")
+            {
+                break;
+            }
+            offset += u64::try_from(line.len()).ok()?;
+        }
+        if !lines.is_empty() {
+            root.documentation = Arc::from([Documentation {
+                format: rift_protocol::read::DocumentationFormat::Markdown,
+                text: lines.join("\n"),
+            }]);
+        }
         self.symbols.insert(0, root);
         Some(self)
     }
@@ -1334,7 +1359,6 @@ impl SyntaxFacts {
         qualified: crate::RustSourceModule,
     ) -> Option<SyntaxSymbol> {
         if ShippedLanguage::of(&self.language) != Some(ShippedLanguage::Rust)
-            || (self.has_errors && qualified == crate::RustSourceModule::ModuleSource)
             || self.left_out_declaration_count() != 0
             || !self.parsed_from(source)
             || !is_portable_name(name)

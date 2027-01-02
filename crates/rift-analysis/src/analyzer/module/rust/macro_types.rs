@@ -428,7 +428,6 @@ pub(super) fn collect(
     limits: SyntaxLimits,
 ) -> Vec<Generated> {
     if !file.source.contains(RustKeyword::MACRO_RULES)
-        || file.syntax.has_errors()
         || file.syntax.left_out_declaration_count() != 0
         || !defines_rule(file, limits)
     {
@@ -553,6 +552,13 @@ impl Scan<'_, '_> {
             }
             if row.kind == K::ATTRIBUTE_ITEM {
                 attributes.push(row.range);
+                continue;
+            }
+            if row.has_error && row.kind != K::MOD_ITEM {
+                if row.kind == K::MACRO_DEFINITION || row.kind == K::MACRO_INVOCATION {
+                    definitions.clear();
+                }
+                attributes.clear();
                 continue;
             }
             let has_attributes = !attributes.is_empty();

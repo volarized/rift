@@ -49,8 +49,15 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
     }
     let context = Context::new(&publication.namespace, &publication.revision)?;
     let mut blocks = UnitBlocks::new(publication, &context)?;
-    for declaration in &publication.declarations {
-        blocks.declaration(declaration, &context)?;
+    for group in publication
+        .declarations
+        .chunk_by(|a, b| a.symbol == b.symbol)
+    {
+        for (index, declaration) in group.iter().enumerate() {
+            let ordinal =
+                u32::try_from(index).map_err(|_| invalid("declaration ordinal overflow"))?;
+            blocks.declaration(declaration, ordinal, &context)?;
+        }
     }
     let mut edges = Vec::new();
     for edge in &publication.edges {
@@ -108,7 +115,7 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
 /// Reads a canonical [`PackageRecordFile`] artifact and restores its logical publication.
 ///
 /// Callers apply their artifact byte bound before decoding. Edges are restored in
-/// [`StoredEdge::stored_order`], declarations in symbol, unit, and range order, occurrences
+/// [`StoredEdge::stored_order`], declarations in symbol and ordinal order, occurrences
 /// in unit, range, symbol, and producer order, and documents in kind and identity order.
 ///
 /// [`PackageRecordFile`]: rift_protocol::index::PackageRecordFile
@@ -155,7 +162,7 @@ pub fn decode_package_publication(bytes: &[u8]) -> Result<PackagePublication, Ri
     if restored.counts() != header.counts || restored.source_bytes != header.source_bytes {
         return Err(invalid("publication record counts differ"));
     }
-    let publication = restored.publication(header);
+    let publication = restored.publication(header)?;
     publication.validate_facts()?;
     Ok(publication)
 }
@@ -476,6 +483,7 @@ impl UnitBlocks {
     fn declaration(
         &mut self,
         declaration: &PackageSymbol,
+        ordinal: u32,
         context: &Context,
     ) -> Result<(), RiftError> {
         let PackageSymbol {
@@ -488,6 +496,7 @@ impl UnitBlocks {
             signature_indices,
             type_indices,
             documentation_indices,
+            implementation_documentation,
             source,
             source_complete,
             public,
@@ -498,6 +507,7 @@ impl UnitBlocks {
             && block.source_complete
             && source_at(&block.source, range) == Some(source.as_str());
         let record = PackageDeclarationRecord {
+            ordinal,
             symbol: context.unit_symbol(symbol, self.bases[index].as_ref()),
             origin: (*origin != self.origins[index]).then(|| origin.clone()),
             range: record_range(range)?,
@@ -506,6 +516,7 @@ impl UnitBlocks {
             signature_indices: signature_indices.clone(),
             type_indices: type_indices.clone(),
             documentation_indices: documentation_indices.clone(),
+            implementation_documentation: implementation_documentation.clone(),
             source: (!held).then(|| source.clone()),
             source_complete: *source_complete,
             public: *public,
@@ -819,6 +830,7 @@ struct Restored {
     units: Vec<PackageSourceUnit>,
     objects: Vec<Symbol>,
     declarations: Vec<PackageSymbol>,
+    additional: Vec<(u32, PackageSymbol)>,
     edges: Vec<StoredEdge>,
     occurrences: Vec<PackageOccurrence>,
     documents: Vec<PackageDocument>,
@@ -890,8 +902,13 @@ impl Restored {
             origin: &origin,
         };
         for record in declarations {
-            self.declarations
-                .push(declaration(record, &block, context)?);
+            let ordinal = record.ordinal;
+            let row = declaration(record, &block, context)?;
+            if ordinal == 0 {
+                self.declarations.push(row);
+            } else {
+                self.additional.push((ordinal, row));
+            }
         }
         for record in edges {
             self.edges
@@ -927,14 +944,14 @@ impl Restored {
         PackageRecordCounts {
             units: count(self.units.len()),
             objects: count(self.objects.len()),
-            declarations: count(self.declarations.len()),
+            declarations: count(self.declarations.len() + self.additional.len()),
             edges: count(self.edges.len()),
             occurrences: count(self.occurrences.len()),
             documents: count(self.documents.len()),
         }
     }
 
-    fn publication(mut self, header: PackageRecordHeader) -> PackagePublication {
+    fn publication(mut self, header: PackageRecordHeader) -> Result<PackagePublication, RiftError> {
         let PackageRecordHeader {
             analyzer_revision,
             namespace: owner,
@@ -947,18 +964,39 @@ impl Restored {
             source_bytes: _,
         } = header;
         self.edges.sort_by(StoredEdge::stored_order);
-        self.declarations.sort_by(|left, right| {
-            (&left.symbol, &left.unit, left.range.start, left.range.end).cmp(&(
-                &right.symbol,
-                &right.unit,
-                right.range.start,
-                right.range.end,
-            ))
-        });
+        self.declarations.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        if self
+            .declarations
+            .windows(2)
+            .any(|pair| pair[0].symbol == pair[1].symbol)
+        {
+            return Err(invalid("duplicate first declaration ordinal"));
+        }
+        if !self.additional.is_empty() {
+            self.additional
+                .sort_by(|(a, left), (b, right)| (&left.symbol, a).cmp(&(&right.symbol, b)));
+            for group in self.additional.chunk_by(|a, b| a.1.symbol == b.1.symbol) {
+                if self
+                    .declarations
+                    .binary_search_by(|row| row.symbol.cmp(&group[0].1.symbol))
+                    .is_err()
+                    || group
+                        .iter()
+                        .enumerate()
+                        .any(|(i, (ordinal, _))| u64::from(*ordinal) != count(i + 1))
+                {
+                    return Err(invalid("declaration ordinals are not consecutive"));
+                }
+            }
+            // Stable sorting preserves the first declaration and the ordinal order of the rest.
+            self.declarations
+                .extend(self.additional.into_iter().map(|(_, row)| row));
+            self.declarations.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        }
         self.occurrences.sort_by(PackageOccurrence::stored_order);
         self.documents
             .sort_by(|left, right| (left.kind, &left.identity).cmp(&(right.kind, &right.identity)));
-        PackagePublication {
+        Ok(PackagePublication {
             analyzer_revision,
             namespace: owner,
             revision,
@@ -972,7 +1010,7 @@ impl Restored {
             documents: self.documents,
             documentation,
             warnings,
-        }
+        })
     }
 }
 
@@ -982,6 +1020,7 @@ fn declaration(
     context: &Context,
 ) -> Result<PackageSymbol, RiftError> {
     let PackageDeclarationRecord {
+        ordinal: _,
         symbol,
         origin,
         range,
@@ -990,6 +1029,7 @@ fn declaration(
         signature_indices,
         type_indices,
         documentation_indices,
+        implementation_documentation,
         source,
         source_complete,
         public,
@@ -1014,6 +1054,7 @@ fn declaration(
         signature_indices,
         type_indices,
         documentation_indices,
+        implementation_documentation,
         source,
         source_complete,
         public,

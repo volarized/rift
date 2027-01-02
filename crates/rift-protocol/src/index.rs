@@ -76,7 +76,7 @@ pub struct PackagePublication {
         length(max = 50_000_000)
     )]
     pub objects: Vec<Symbol>,
-    /// Established source bindings, in symbol, unit and range order.
+    /// Established source bindings, by symbol, with Rust definitions first and other languages in unit and range order.
     #[schemars(length(max = 50_000_000))]
     pub declarations: Vec<PackageSymbol>,
     /// Normalized edges, preserving their source occurrences and derivation, in
@@ -174,6 +174,9 @@ pub struct PackageSymbol {
     pub type_indices: Vec<u64>,
     /// Entries in the logical object's documentation array supplied by this binding.
     pub documentation_indices: Vec<u64>,
+    /// Comments on a Rust implementation that belong only to this declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation_documentation: Option<Box<[crate::read::Documentation]>>,
     /// The declaration's own source, cut at the analyzer's retained-source bound.
     #[schemars(length(max = 67_108_864))]
     pub source: String,

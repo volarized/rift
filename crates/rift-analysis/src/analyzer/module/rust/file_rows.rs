@@ -740,7 +740,7 @@ impl<'held> FileRows<'held> {
                 admitted,
                 exports,
                 statics,
-                prelude: scope.prelude_macros().union(defined),
+                prelude: scope.prelude_macros().union(defined.attributes_only()),
                 closed: OnceLock::new(),
             })
         });

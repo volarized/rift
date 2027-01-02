@@ -3143,6 +3143,23 @@ mod tests {
     }
 
     #[test]
+    fn rust_declarations_in_an_untouched_crate_use_its_base_placement() {
+        let (index, whole, _roots) = symbol_layers();
+        let file = "beta/src/lib.rs";
+        assert!(index.takes_from_base(&path(file)));
+        let other = symbol_of(&whole, file, "other").expect("function");
+        assert_eq!(symbol_of(&index, file, "other").as_ref(), Some(&other));
+        assert_eq!(
+            declared_in(&index, &other),
+            [(path(file), "other".to_owned())]
+        );
+        let view = index.symbol_view().expect("view");
+        let (rows, total) = view.symbols_by_identity_page(&other, 0, 1).expect("page");
+        assert_eq!((rows.len(), total), (1, 1));
+        assert_eq!(rows[0].symbol.name, "other");
+    }
+
+    #[test]
     fn a_symbol_in_a_shared_file_is_found_through_the_base() {
         let (index, whole, _roots) = symbol_layers();
         let base = Arc::clone(index.base().expect("an overlay has a base").index());

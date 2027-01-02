@@ -5068,21 +5068,48 @@ fn non_library_targets_remain_exempt_when_the_library_walk_is_not_closed() {
         ("build_helper.rs", "pub fn generate() {}"),
         ("fixtures/orphan.rs", "pub struct Orphan;"),
     ]);
+    // Each discovered target has its own module tree even though the
+    // library includes an unknown item. Only the build script stays outside.
     assert_eq!(
-        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
-        [
-            "benches/helper.rs",
-            "benches/measure.rs",
-            "build.rs",
-            "build_helper.rs",
-            "examples/helper.rs",
-            "examples/show.rs",
-            "src/cli.rs",
-            "src/main.rs",
-            "tests/check.rs",
-            "tests/helper.rs",
-        ]
+        prepared
+            .outside_modules
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["build.rs", "build_helper.rs"]
     );
+    for (root, name, child) in [
+        ("benches/measure.rs", "measure", "benches/helper.rs"),
+        ("examples/show.rs", "show", "examples/helper.rs"),
+        ("src/main.rs", "crate_root", "src/cli.rs"),
+        ("tests/check.rs", "check", "tests/helper.rs"),
+    ] {
+        assert_eq!(
+            prepared.rust_package_roots[root].as_str(),
+            format!("rift://symbol/rust/{name}")
+        );
+        let module = if child == "src/cli.rs" {
+            "cli"
+        } else {
+            "helper"
+        };
+        let placements = prepared.rust_modules.get(child).into_iter().chain(
+            prepared
+                .shared_rust_modules
+                .get(child)
+                .into_iter()
+                .flatten()
+                .map(super::SharedRustModule::module),
+        );
+        let expected = format!("rift://symbol/rust/{name}/{module}");
+        assert_eq!(
+            placements
+                .filter(|address| address.as_str() == expected)
+                .count(),
+            1,
+            "{child}"
+        );
+    }
 }
 
 #[test]
@@ -5999,6 +6026,24 @@ fn assert_task_owner(cases: &[(Vec<(&str, &str)>, &str)]) {
 
 #[test]
 fn implementations_refuse_competing_names_and_blocks() {
+    // An explicit import in an initializer selects its own Task before the file import.
+    for user in [
+        "use crate::Task; const _: () = { use crate::other::Task; impl Task { fn a(&self) {} } };",
+        "use crate::Task; static VALUE: u8 = { use crate::other::Task; impl Task { fn a(&self) {} } 1 };",
+        "use crate::Task; enum Kind { One = { use crate::other::Task; impl Task { fn a(&self) {} } 1 } }",
+    ] {
+        let found = placed(&[("src/lib.rs", TWO_TASKS), ("src/user.rs", user)]);
+        let moved = found
+            .iter()
+            .filter(|((path, _), owner)| path == "src/user.rs" && !owner.starts_with("user/"))
+            .map(|(_, owner)| owner.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            moved,
+            ["other/Task", "other/Task/a", "other/Task/a/self#parameter0"],
+            "{user}: {found:?}"
+        );
+    }
     for (library, user) in [
         // Beside a declaration with an unknown condition the import can be the type.
         (
@@ -6039,19 +6084,7 @@ fn implementations_refuse_competing_names_and_blocks() {
         // A block reads its own names, whatever the file imports.
         (
             TWO_TASKS,
-            "use crate::Task; const _: () = { use crate::other::Task; impl Task { fn a(&self) {} } };",
-        ),
-        (
-            TWO_TASKS,
             "use crate::Task; const _: () = { use crate::other::*; impl Task { fn a(&self) {} } };",
-        ),
-        (
-            TWO_TASKS,
-            "use crate::Task; static VALUE: u8 = { use crate::other::Task; impl Task { fn a(&self) {} } 1 };",
-        ),
-        (
-            TWO_TASKS,
-            "use crate::Task; enum Kind { One = { use crate::other::Task; impl Task { fn a(&self) {} } 1 } }",
         ),
         (
             TWO_TASKS,
@@ -7510,7 +7543,7 @@ fn export_pairs(prepared: &super::super::PreparedModule) -> Vec<(&str, &str)> {
 const PACKAGE_ROOT: &str = "rift://symbol/rust/crate_root";
 
 #[test]
-fn a_module_two_integration_tests_declare_stays_outside_every_namespace_once() {
+fn a_module_two_integration_tests_declare_has_both_package_paths() {
     let prepared = prepared_package(&[
         ("src/lib.rs", "pub fn library() {}"),
         (
@@ -7523,10 +7556,22 @@ fn a_module_two_integration_tests_declare_stays_outside_every_namespace_once() {
         ),
         ("tests/common/mod.rs", "pub fn helper() {}"),
     ]);
-    for path in ["tests/first.rs", "tests/second.rs", "tests/common/mod.rs"] {
-        assert!(prepared.outside_modules.contains(path), "{path}");
-    }
-    assert!(!prepared.outside_modules.contains("src/lib.rs"));
+    // Cargo compiles the helper once in each test crate.
+    assert!(prepared.outside_modules.is_empty());
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/lib.rs", "library", "crate_root#library"),
+            ("tests/first.rs", "first", "first#first"),
+            ("tests/second.rs", "second", "second#second"),
+        ],
+    );
+    assert_projected(
+        &prepared,
+        "tests/common/mod.rs",
+        "helper",
+        &["first/common#helper", "second/common#helper"],
+    );
 }
 
 #[test]
@@ -8072,6 +8117,117 @@ fn dependency_value_reads_share_the_defining_binding_in_both_passes() {
                 edge.target_revision.as_ref(),
                 Some(&target.publication().revision)
             );
+        }
+    }
+}
+
+#[test]
+fn macro_module_items_keep_attributes_and_inline_module_paths() {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    for (invocation, path, expected) in [
+        (
+            "cfg_rt! { #[cfg(unix)] pub mod inner; }",
+            "src/inner.rs",
+            "crate_root/inner",
+        ),
+        (
+            "cfg_rt! { #[allow(dead_code)] pub mod inner; }",
+            "src/inner.rs",
+            "crate_root/inner",
+        ),
+        (
+            "pub mod outer { pub mod deeper { cfg_rt! { #[allow(dead_code)] pub mod inner; fn other() {} } } }",
+            "src/outer/deeper/inner.rs",
+            "crate_root/outer/deeper/inner",
+        ),
+        (
+            "pub mod outer { cfg_rt! { pub mod inner; } }",
+            "src/outer/inner.rs",
+            "crate_root/outer/inner",
+        ),
+    ] {
+        let root = format!("{definition}\n{invocation}");
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[("src/lib.rs", &root), (path, "pub struct Inner;")],
+            None,
+            false,
+        );
+        assert_eq!(
+            found[path]["Inner"].as_str(),
+            format!("rift://symbol/rust/{expected}#Inner"),
+            "{root}"
+        );
+    }
+}
+
+#[test]
+fn a_macro_module_keeps_its_file_beside_a_broken_function() {
+    for tail in [
+        "pub struct V; impl V { pub fn h() where (): Copy {} }",
+        "pub fn broken( {}",
+    ] {
+        let root = format!(
+            "macro_rules! items {{ ($($item:item)*) => {{ $( #[cfg(feature = \"rt\")] $item )* }} }}\nitems! {{ pub mod inner; }}\npub fn f() {{ inner::leaf(); }}\n{tail}"
+        );
+        let found = selected_anchors(
+            &[("Cargo.toml", MANIFEST)],
+            &[
+                ("src/lib.rs", &root),
+                ("src/inner.rs", "pub fn leaf() {} pub fn g() { leaf(); }"),
+            ],
+            None,
+            false,
+        );
+        for name in ["leaf", "g"] {
+            assert_eq!(
+                found["src/inner.rs"][name].as_str(),
+                format!("rift://symbol/rust/crate_root/inner#{name}")
+            );
+        }
+    }
+}
+
+#[test]
+fn initializer_blocks_separate_locals_but_keep_the_implemented_type() {
+    let source = "pub struct Outer; pub trait Tr { fn run(); } const _: () = { impl Tr for Outer { fn run() {} } struct Inner; impl Inner { fn f() {} } }; static S: () = { struct Inner; };";
+    let paths = placed(&[("src/lib.rs", source)]);
+    let locals = paths
+        .values()
+        .filter(|path| path.ends_with("/Inner"))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(locals.len(), 2, "{paths:?}");
+    assert!(paths.values().any(|path| path == "Outer/run"), "{paths:?}");
+    assert!(
+        paths.values().any(|path| path.ends_with("/Inner/f")),
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn nested_initializer_impl_uses_the_nearest_type_or_import() {
+    for (local, expected) in [
+        ("struct A;", "/A/run"),
+        ("use crate::Other as A;", "Other/run"),
+        ("", "A/run"),
+    ] {
+        let source = format!(
+            "pub struct A; pub struct Other; const _: () = {{ {local} {{ impl A {{ fn run(&self) {{}} }} }} }};"
+        );
+        let paths = placed(&[("src/lib.rs", &source)]);
+        let method = paths
+            .values()
+            .find(|path| path.ends_with("/run"))
+            .expect("method");
+        if local == "struct A;" {
+            assert!(
+                method.contains("@block") && method.ends_with(expected),
+                "{paths:?}"
+            );
+            assert_eq!(method.matches("@block").count(), 1);
+        } else {
+            assert_eq!(method, expected);
         }
     }
 }

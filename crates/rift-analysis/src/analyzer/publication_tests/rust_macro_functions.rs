@@ -300,3 +300,66 @@ fn local_macro_function_named_main_keeps_written_kinds() {
         );
     }
 }
+
+#[test]
+fn copied_impl_items_keep_their_body_calls_and_authored_ranges() {
+    for rule in [
+        "($($item:item)*) => { $($item)* }",
+        "($(#[$($a:tt)*])* $($tt:tt)*) => { $(#[$($a)*])* $($tt)* }",
+    ] {
+        let method = "pub fn spec(&self) { leaf() }";
+        let source = format!(
+            "macro_rules! default_fn {{ {rule}; }} pub struct Table; impl Table {{ default_fn! {{ {method} }} pub fn plain(&self) {{ self.spec(); }} }} pub fn leaf() {{}}"
+        );
+        let publication = analyze(&source);
+        let spec = format!("{ROOT}#Table/spec");
+        let declaration = publication
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str() == spec)
+            .expect("copied method");
+        assert_eq!(
+            (declaration.range.start, declaration.range.end),
+            range_of(&source, method)
+        );
+        for (from, to) in [("Table/plain", "Table/spec"), ("Table/spec", "leaf")] {
+            assert!(
+                publication
+                    .edges
+                    .iter()
+                    .any(|edge| edge.kinds.contains(&EdgeKind::Calls)
+                        && edge.from.as_str() == format!("{ROOT}#{from}")
+                        && edge.to.as_str() == format!("{ROOT}#{to}")),
+                "{rule}: {from} -> {to}"
+            );
+        }
+    }
+}
+
+#[test]
+fn copied_methods_follow_inline_scope_and_reject_a_broken_impl() {
+    for (body, expected) in [("", true), ("fn broken() { let x = ; }", false)] {
+        let source = format!(
+            "macro_rules! pass {{ ($($it:item)*) => {{ $($it)* }}; }} pub mod inner {{ pub struct Table; impl Table {{ pass! {{ pub fn spec(&self) {{ leaf() }} }} pub fn plain(&self) {{ self.spec(); }} {body} }} pub fn leaf() {{}} }}"
+        );
+        let publication = analyze(&source);
+        assert_eq!(
+            publication
+                .declarations
+                .iter()
+                .any(|row| row.symbol.as_str() == format!("{ROOT}/inner#Table/spec")),
+            expected
+        );
+        for (from, to) in [("Table/plain", "Table/spec"), ("Table/spec", "leaf")] {
+            assert_eq!(
+                publication
+                    .edges
+                    .iter()
+                    .any(|edge| edge.kinds.contains(&EdgeKind::Calls)
+                        && edge.from.as_str() == format!("{ROOT}/inner#{from}")
+                        && edge.to.as_str() == format!("{ROOT}/inner#{to}")),
+                expected
+            );
+        }
+    }
+}

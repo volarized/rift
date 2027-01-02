@@ -20,6 +20,14 @@ use crate::read::{
 };
 use crate::revision::Revision;
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde passes the field by reference to skip_serializing_if"
+)]
+fn first_declaration(ordinal: &u32) -> bool {
+    *ordinal == 0
+}
+
 /// One stored package publication: the [`PackageRecordHeader`], then the
 /// [`PackageRecordLists`].
 ///
@@ -193,6 +201,9 @@ pub struct PackageObjectRecord {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageDeclarationRecord {
+    /// Zero-based position among the declarations of this symbol.
+    #[serde(default, skip_serializing_if = "first_declaration")]
+    pub ordinal: u32,
     /// The declaration's identity.
     pub symbol: UnitRecordSymbol,
     /// Where the declaration came from. Absent when it is the unit's origin.
@@ -211,6 +222,9 @@ pub struct PackageDeclarationRecord {
     pub type_indices: Vec<u64>,
     /// Entries in the logical object's documentation array supplied by this binding.
     pub documentation_indices: Vec<u64>,
+    /// Comments on a Rust implementation that belong only to this declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation_documentation: Option<Box<[crate::read::Documentation]>>,
     /// The declaration's own source. Absent when the complete unit holds it at `range`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 67_108_864))]

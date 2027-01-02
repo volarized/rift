@@ -109,7 +109,7 @@ async fn test_rust_edges_name_crates_and_the_standard_library() -> TestResult {
              impl std::fmt::Display for Task {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(\"\") }\n}\n\
              impl undeclared::Trait for Task {}\n\
              pub fn encode() -> String { serde_json::to_string(&1).unwrap_or_default() }\n\
-             pub fn build() { let built: Vec<u8> = Vec::new(); }\n",
+             pub fn build() { let built: Vec<u8> = Vec::new(); }\n pub fn written() { let other = std::vec::Vec::<u8>::new(); }\n pub fn explicit() { let other = std::prelude::v1::Vec::<u8>::new(); }\n",
         ),
         (
             "src/globbed.rs",
@@ -123,6 +123,16 @@ async fn test_rust_edges_name_crates_and_the_standard_library() -> TestResult {
     for (seed, predicate, expected) in [
         ("fixture#Task", "implements", display),
         ("fixture#encode", "calls", to_string),
+        (
+            "fixture#written",
+            "calls",
+            "rift://symbol/rust/alloc/vec#Vec/new",
+        ),
+        (
+            "fixture#explicit",
+            "calls",
+            "rift://symbol/rust/alloc/vec#Vec/new",
+        ),
         (
             "fixture#build",
             "calls",

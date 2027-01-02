@@ -132,8 +132,10 @@ fn admitted_alike<'a>(
     placed: &PlacedFacts<'_>,
 ) -> Option<&'a AdmittedSource> {
     sources.get(placed.path).filter(|source| {
-        std::ptr::eq(placed.facts, document.syntax())
-            && std::ptr::eq(source.facts.as_ptr(), document.syntax_facts().as_ref())
+        std::ptr::eq(
+            placed.facts,
+            document_facts(document, source.generated.as_ref()),
+        ) && std::ptr::eq(source.facts.as_ptr(), document.syntax_facts().as_ref())
             && *source.placement == placed.placement
     })
 }
@@ -511,6 +513,18 @@ fn trace_admission(graph: &NormalizedGraph, admitted: &[SourceAdmission], moved:
 }
 
 impl WorkspaceSemantics {
+    /// The declarations of a placed file, including its crate root and macro items.
+    #[must_use]
+    pub fn placed_syntax<'a>(&'a self, file: &'a IndexedFile) -> &'a rift_syntax::SyntaxFacts {
+        document_facts(
+            file,
+            self.captured_sources
+                .files
+                .get(file.path())
+                .and_then(|held| held.generated.as_ref()),
+        )
+    }
+
     /// Whether the previous source's declarations and normalized identities are retained.
     #[must_use]
     pub fn carries_declaration_identities(&self, path: &rift_core::ProjectPath) -> bool {
@@ -1334,6 +1348,13 @@ fn placed_names(
                 )
                 .with_module(namespace.rust_modules.remove(path))
                 .with_rust_package(namespace.rust_packages.get(path).cloned())
+                .with_rust_replaced_scopes(
+                    namespace
+                        .rust_replaced_scopes
+                        .get(path)
+                        .map(rift_syntax::RustReplacedScopes::inherited)
+                        .unwrap_or_default(),
+                )
                 .with_logical_declarations(namespace.mappings.remove(path).unwrap_or_default())
                 .with_aliases(aliases.remove(path).unwrap_or_default())
         })
@@ -1367,6 +1388,11 @@ fn project_placements(
         Some(capture),
         invalid,
     )?;
+    for (path, root) in &namespace.rust_package_roots {
+        if let Some(anchors) = namespace.anchors.get_mut(path) {
+            Arc::make_mut(anchors).insert(".".to_owned(), root.clone());
+        }
+    }
     let mut placements = placed_names(tree, physical, namespace, aliases, kept);
     let apart = input.tree().map_or_else(RowsApart::default, |held| {
         RowsApart::of((tree, &placements), namespace, (held.base, previous))
@@ -1387,8 +1413,22 @@ fn project_placements(
     let mut generated = Vec::with_capacity(documents.len());
     for (index, (placement, document)) in placements.iter().zip(documents).enumerate() {
         let path = document.path().as_str();
-        generated.push(namespace.rust_macro_items.remove(path).map(|items| {
-            let facts = document.syntax().clone().with_rust_macro_items(items);
+        let items = namespace.rust_macro_items.remove(path);
+        let root = namespace.rust_package_roots.get(path).and_then(|root| {
+            let name = root.qualified_path().into_iter().next()?;
+            document
+                .syntax()
+                .clone()
+                .with_rust_library_root(&name, document.syntax_source())
+        });
+        let facts = match items {
+            Some(items) => Some(
+                root.unwrap_or_else(|| document.syntax().clone())
+                    .with_rust_macro_items(items),
+            ),
+            None => root,
+        };
+        generated.push(facts.map(|facts| {
             let held = previous.into_iter().chain(own);
             held.filter_map(|prior| prior.files.get(document.path()))
                 .find_map(|held| held.generated_as(document, &facts))

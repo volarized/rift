@@ -2210,13 +2210,29 @@ fn test_rust_modules_declared_by_a_conditional_chain_keep_identities() {
         "/fixture/group/base#read",
         "/fixture/group/base#Item"
     ));
+    check_conditional_chain_sites(&index);
+}
+
+fn check_conditional_chain_sites(index: &WorkspaceIndex) {
     let mut inactive = vec![
         "src/group/alt.rs",
         "src/chain/first.rs",
         "src/chain/second.rs",
         "src/chain/third.rs",
     ];
-    for edge in owned_occurrences(&index) {
+    let mut chain_declarations = 0;
+    for edge in owned_occurrences(index) {
+        // The unconditional mod chain belongs to the crate. Only its children are gated.
+        if edge.target.candidate.owner.as_str() == "rift://symbol/rust/fixture/chain" {
+            assert_eq!(edge.kinds, [EdgeKind::Contains]);
+            assert_eq!(
+                occurrence_owner(&edge).as_str(),
+                "rift://symbol/rust/fixture"
+            );
+            assert_eq!(occurrence_support::path(&edge.source), "src/lib.rs");
+            chain_declarations += 1;
+            continue;
+        }
         let unit = occurrence_support::binding(&edge.source).unit().to_string();
         // Each inactive file still states that Item contains value.
         if let Some(at) = inactive.iter().position(|path| unit.ends_with(path)) {
@@ -2246,6 +2262,7 @@ fn test_rust_modules_declared_by_a_conditional_chain_keep_identities() {
             "endpoint in a branch the configuration does not select: {edge:?}"
         );
     }
+    assert_eq!(chain_declarations, 1);
     assert!(inactive.is_empty(), "{inactive:?}");
 }
 
@@ -2588,32 +2605,29 @@ fn test_rust_paths_through_private_imports_of_a_parent_module() {
                 )
         })
         .collect::<Vec<_>>();
-    let [prefix] = blocked_site_edges.as_slice() else {
-        panic!("only the visible module prefix is established: {blocked_site_edges:?}");
-    };
-    let start = source.find("crate::map::Bucket").expect("outside path") + "crate::".len();
-    let start = u64::try_from(start).expect("qualifier start");
-    assert_eq!(prefix.kinds[0], EdgeKind::Reads);
-    assert!(
-        occurrence_owner(prefix)
-            .as_str()
-            .ends_with("/other#outside")
-    );
-    assert!(
-        prefix
-            .target
-            .candidate
-            .owner
-            .as_str()
-            .ends_with("/fixture/map")
-    );
+    // Both crate and map are visible. Neither the private Bucket nor the import cycle is.
+    let mut reads = blocked_site_edges
+        .iter()
+        .map(|edge| {
+            assert_eq!(edge.kinds[0], EdgeKind::Reads);
+            assert!(occurrence_owner(edge).as_str().ends_with("/other#outside"));
+            let range = occurrence_support::binding(&edge.source).range();
+            (
+                range.start(),
+                range.end(),
+                edge.target.candidate.owner.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    reads.sort_unstable();
+    let start = u64::try_from(source.find("crate::map::Bucket").expect("outside path"))
+        .expect("qualifier start");
     assert_eq!(
-        occurrence_support::binding(&prefix.source).range().start(),
-        start
-    );
-    assert_eq!(
-        occurrence_support::binding(&prefix.source).range().end(),
-        start + 3
+        reads,
+        [
+            (start, start + 5, "rift://symbol/rust/fixture"),
+            (start + 7, start + 10, "rift://symbol/rust/fixture/map"),
+        ]
     );
 }
 
@@ -3057,8 +3071,8 @@ fn test_rust_target_conditions_on_modules_keep_every_row_of_the_active_target() 
             assert_eq!(found, expected, "{condition}");
         }
     }
-    // Only physical containment survives. The mod item in another file
-    // and the implementation of Shape both require module resolution.
+    // Only physical containment survives. The crate contains its own
+    // declarations even when the module or its items are inactive.
     let contains = |module: &str, from: &str, to: &str| {
         let path = format!("rift://symbol/rust/fixture{module}");
         (
@@ -3074,20 +3088,28 @@ fn test_rust_target_conditions_on_modules_keep_every_row_of_the_active_target() 
         ]
     };
     let [area, side] = nested("/m");
-    let inactive_inline = [
+    let file = [area.clone(), side.clone(), contains("", "", "/m")];
+    let inline = [
         contains("/m", "", "#Shape"),
         area,
         contains("/m", "", "#Square"),
         side,
         contains("/m", "", "#helper"),
+        contains("", "", "/m"),
+    ];
+    let [area, side] = nested("");
+    let root = [
+        area,
+        side,
+        contains("", "", "#Shape"),
+        contains("", "", "#Square"),
+        contains("", "", "#helper"),
     ];
     for condition in [other.to_owned(), format!("all(feature = \"std\", {other})")] {
-        let [file, inner, inline, root, items] = conditioned(&condition);
-        assert_eq!(file, nested("/m"), "{condition}");
-        assert_eq!(inner, nested("/m"), "{condition}");
-        assert_eq!(inline, inactive_inline, "{condition}");
-        assert_eq!(root, nested(""), "{condition}");
-        assert_eq!(items, nested(""), "{condition}");
+        let expected: [&[_]; 5] = [&file, &file, &inline, &root, &root];
+        for (found, reference) in conditioned(&condition).into_iter().zip(expected) {
+            assert_eq!(found, reference, "{condition}");
+        }
     }
 }
 
@@ -4909,5 +4931,29 @@ fn test_rust_examples_refused_on_successive_walks_leave_a_sound_example_its_addr
     );
     for address in ["/fixture#root", "/sound#main"] {
         assert!(has_address(&index, address), "missing {address}");
+    }
+}
+
+#[test]
+fn rust_placing_a_crate_root_keeps_the_parsed_declaration_positions() {
+    let (_directory, index) = fixture_index(
+        PLAIN_MANIFEST,
+        &[("src/lib.rs", "pub fn first() {} pub fn last() {}")],
+    );
+    let path = rift_core::ProjectPath::new("src/lib.rs").expect("path");
+    let view = index.symbol_view().expect("view");
+    let root = SymbolAddress::parse("rift://symbol/rust/fixture").expect("root");
+    let (found, total) = view
+        .symbols_by_identity_page(&root, 0, 1)
+        .expect("declarations");
+    assert_eq!(total, 1);
+    assert!(found[0].symbol.is_rust_library_root());
+    for (position, name) in ["first", "last"].iter().enumerate() {
+        let id = SymbolAddress::parse(&format!("rift://symbol/rust/fixture#{name}")).expect("id");
+        assert_eq!(view.symbol_fqdn_at(&path, position), Some(&id));
+        assert_eq!(
+            index.symbol_fqdn_at(&path, position).expect("address"),
+            Some(id)
+        );
     }
 }

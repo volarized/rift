@@ -179,6 +179,18 @@ impl Kinds {
             };
             StaticRustPatternSource::Value(byte_range(value)?)
         };
+        self.pattern_values(element, pattern, value, source, bindings_start, facts)
+    }
+
+    pub(super) fn pattern_values(
+        &self,
+        element: Node<'_>,
+        pattern: Node<'_>,
+        value: StaticRustPatternSource,
+        source: &str,
+        bindings_start: usize,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
         let names = facts.bindings[bindings_start..]
             .iter()
             .filter_map(|binding| {

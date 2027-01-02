@@ -106,6 +106,11 @@ impl Admissions {
 
 impl File<'_> {
     pub(super) fn admission_at(&self, position: u64) -> RustAdmission {
+        // The invocation is authored. The candidate expressions inside a
+        // shadowed standard macro have no meaning in this placement.
+        if self.rust_opaque_argument(position) {
+            return RustAdmission::both(Some(false));
+        }
         let admission = self.item_admission(position);
         self.rust_placement
             .get()

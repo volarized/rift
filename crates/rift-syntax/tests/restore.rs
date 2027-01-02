@@ -2168,13 +2168,17 @@ fn rust_scope_unknown_and_empty_remain_distinct() {
     let document = parsed(ShippedLanguage::Rust, source);
     assert!(document.has_errors());
     let mut invalid = parts(document.facts());
+    // An error in client need not invalidate its enclosing file. The
+    // file still contains the module and cannot claim an empty range list.
+    let restored = SyntaxFacts::from_parts(source, SyntaxLimits::default(), invalid.clone())
+        .expect("the captured scopes with a damaged child restore");
+    assert_eq!(&restored, document.facts());
     invalid.scope.as_mut().expect("original scopes")[0].1 = Some(Vec::new());
     assert_eq!(
         SyntaxFacts::from_parts(source, SyntaxLimits::default(), invalid)
-            .expect_err("parser errors cannot prove complete scope children")
-            .slug()
-            .as_str(),
-        "rift.syntax.facts_structure_invalid"
+            .expect_err("an empty file scope omits the client module")
+            .slug(),
+        errors::syntax::facts_range_invalid::SLUG
     );
     assert!(
         document
@@ -2184,6 +2188,23 @@ fn rust_scope_unknown_and_empty_remain_distinct() {
             .iter()
             .any(|(_, children)| children.is_none())
     );
+}
+
+#[test]
+fn rust_scope_damaged_import_leaves_the_file_and_sibling_known() {
+    let source = "mod client { use core::; } mod other { use core::fmt; }";
+    let document = parsed(ShippedLanguage::Rust, source);
+    let restored =
+        SyntaxFacts::from_parts(source, SyntaxLimits::default(), parts(document.facts()))
+            .expect("restore scopes beside a damaged import");
+    assert_eq!(&restored, document.facts());
+    let counts = restored
+        .scope()
+        .expect("file and module scopes")
+        .iter()
+        .map(|(_, children)| children.as_ref().map(Vec::len))
+        .collect::<Vec<_>>();
+    assert_eq!(counts, [Some(2), None, Some(1)]);
 }
 
 #[test]

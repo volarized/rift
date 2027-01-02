@@ -194,3 +194,25 @@ fn installed_owners_are_local_to_the_importer_and_rule_out_an_unlisted_name() {
         1
     );
 }
+
+#[test]
+fn rust_prelude_reexports_name_the_same_constructor() {
+    for name in [
+        "Vec",
+        "std::vec::Vec",
+        "alloc::vec::Vec",
+        "std::prelude::v1::Vec",
+    ] {
+        let source = format!("extern crate alloc; pub fn run() {{ let _ = {name}::<u8>::new(); }}");
+        let result = resolution(
+            "rust",
+            &[("src/lib.rs", &source)],
+            &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+        );
+        assert!(
+            external_targets(&result).contains("rift://symbol/rust/alloc/vec#Vec/new"),
+            "{name}: {:?}",
+            external_targets(&result)
+        );
+    }
+}
