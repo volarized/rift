@@ -4809,6 +4809,7 @@ impl RiftMcp {
             reads: std::sync::OnceLock::new(),
             changed: tokio::sync::Notify::new(),
             files: Arc::default(),
+            readers: Arc::default(),
             build: std::sync::Mutex::new(None),
             started: std::sync::atomic::AtomicBool::new(false),
         };
@@ -4895,7 +4896,10 @@ impl RiftMcp {
         resolved: &ResolvedWorkspace,
         selection: rift_server::SourceStateSelection,
         documentation: rift_index::SnapshotDocumentation,
-        files: Arc<std::sync::atomic::AtomicUsize>,
+        (files, readers): (
+            Arc<std::sync::atomic::AtomicUsize>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        ),
         position: u64,
         staged: commit_reads::SourceStateKey,
     ) -> Result<commit_reads::CommitBuild, ToolFailure> {
@@ -4918,78 +4922,83 @@ impl RiftMcp {
         let stopping = self.validation.cancellation.clone();
         let policy = Arc::clone(&self.validation.commit_policy);
         let check = self.workspace_check();
+        let turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let borrowed = Arc::clone(&turn);
+        let cancellation = stopping.clone();
+        // The selected publication stays held until its preparation ends.
+        let job: commit_reads::CommitBuild = Box::pin(async move {
+            check()?;
+            let cancelled = || stopping.is_cancelled() || policy.load(Ordering::SeqCst) != position;
+            if stopping.is_cancelled() {
+                return errors::server::read_cancelled().fail();
+            }
+            if cancelled()
+                || configuration_file_state(&root) != configuration
+                || commit_reads::source_key(&root, &selection) != staged
+            {
+                return Err(commit_reads::selection_changed());
+            }
+            let held = match documentation {
+                rift_index::SnapshotDocumentation::LeftOut => publication.at_commit_in_memory(
+                    &selection,
+                    limits,
+                    &visibility,
+                    (&text_inclusion, &languages),
+                    history.clone(),
+                    &cancelled,
+                )?,
+                rift_index::SnapshotDocumentation::Collected => None,
+            };
+            let reads = if let Some(held) = held {
+                Ok(held)
+            } else {
+                let listing = memory.listing();
+                ReadService::source_state_in_turns(
+                    (&root, rift_protocol::identity::SymbolNamespace::Local),
+                    &selection,
+                    limits,
+                    &visibility,
+                    (&text_inclusion, &languages),
+                    history,
+                    (cache, documentation),
+                    (&cancelled, &|| {
+                        files.fetch_add(1, Ordering::Relaxed);
+                    }),
+                    (&|bytes| listing(bytes, 0), &|| {
+                        borrowed.load(Ordering::Relaxed)
+                    }),
+                )
+                .await
+            };
+            let reads = match reads {
+                Err(_)
+                    if !stopping.is_cancelled()
+                        && (cancelled()
+                            || configuration_file_state(&root) != configuration
+                            || commit_reads::source_key(&root, &selection) != staged) =>
+                {
+                    return Err(commit_reads::selection_changed());
+                }
+                result => result?,
+            };
+            if stopping.is_cancelled() {
+                return errors::server::read_cancelled().fail();
+            }
+            check()?;
+            if cancelled()
+                || !root.is_dir()
+                || configuration_file_state(&root) != configuration
+                || commit_reads::source_key(&root, &selection) != staged
+            {
+                return Err(commit_reads::selection_changed());
+            }
+            if let Some(stored) = &stored {
+                reads.attach_history_store(stored);
+            }
+            Ok(Arc::new(reads))
+        });
         Ok(Box::pin(async move {
-            // The selected publication stays held until its preparation ends.
-            lane.run_unawaited("revision workspace read", stopping.clone(), move |_| {
-                check()?;
-                let cancelled =
-                    || stopping.is_cancelled() || policy.load(Ordering::SeqCst) != position;
-                if stopping.is_cancelled() {
-                    return errors::server::read_cancelled().fail();
-                }
-                if cancelled()
-                    || configuration_file_state(&root) != configuration
-                    || commit_reads::source_key(&root, &selection) != staged
-                {
-                    return Err(commit_reads::selection_changed());
-                }
-                let held = match documentation {
-                    rift_index::SnapshotDocumentation::LeftOut => publication.at_commit_in_memory(
-                        &selection,
-                        limits,
-                        &visibility,
-                        (&text_inclusion, &languages),
-                        history.clone(),
-                        &cancelled,
-                    )?,
-                    rift_index::SnapshotDocumentation::Collected => None,
-                };
-                let reads = if let Some(held) = held {
-                    Ok(held)
-                } else {
-                    let listing = memory.listing();
-                    ReadService::at_source_state(
-                        (&root, rift_protocol::identity::SymbolNamespace::Local),
-                        &selection,
-                        limits,
-                        &visibility,
-                        (&text_inclusion, &languages),
-                        history,
-                        (cache, documentation),
-                        (&cancelled, &|| {
-                            files.fetch_add(1, Ordering::Relaxed);
-                        }),
-                        &|bytes| listing(bytes, 0),
-                    )
-                };
-                let reads = match reads {
-                    Err(_)
-                        if !stopping.is_cancelled()
-                            && (cancelled()
-                                || configuration_file_state(&root) != configuration
-                                || commit_reads::source_key(&root, &selection) != staged) =>
-                    {
-                        return Err(commit_reads::selection_changed());
-                    }
-                    result => result?,
-                };
-                if stopping.is_cancelled() {
-                    return errors::server::read_cancelled().fail();
-                }
-                check()?;
-                if cancelled()
-                    || !root.is_dir()
-                    || configuration_file_state(&root) != configuration
-                    || commit_reads::source_key(&root, &selection) != staged
-                {
-                    return Err(commit_reads::selection_changed());
-                }
-                if let Some(stored) = &stored {
-                    reads.attach_history_store(stored);
-                }
-                Ok(Arc::new(reads))
-            })
-            .await
+            lane.revision(cancellation, readers, turn, job).await
         }))
     }
 

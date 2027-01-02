@@ -440,6 +440,35 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
+    /// A read borrows the unspent part of the build's reservation. Live
+    /// bytes stay charged. Only an exclusive build can lend under pressure
+    /// when even the read's working space would exceed the budget.
+    pub(crate) fn lend_batch(&mut self) -> bool {
+        let bytes = rift_search::sparql::COMPUTED_BYTES_MAX as u64;
+        let mut held = self.budget.reservations();
+        let used = (self.budget.used)();
+        let pending = held.observe(used);
+        let Some((_, remaining)) = held.pending.iter_mut().find(|(id, _)| Some(*id) == self.id)
+        else {
+            return false;
+        };
+        let available = self
+            .budget
+            .limit
+            .saturating_sub(used.saturating_add(pending - *remaining));
+        // Growth already charged to this operation need not be reserved a
+        // second time. Transfer the part still available to the paused build.
+        if self.exclusive.is_none() {
+            if available < crate::blocking::WORKER_STACK_BYTES as u64 {
+                return false;
+            }
+            *remaining = bytes.min(available);
+        } else {
+            *remaining = bytes;
+        }
+        true
+    }
+
     /// Return the matching workspace before requesting an answer. Live
     /// growth may already have consumed part of the estimate.
     fn adjust(
@@ -675,6 +704,22 @@ mod tests {
             panic!("oversized request")
         };
         assert!(error.to_string().contains("server.limits.memory"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_build_lends_the_unspent_bytes_after_one_page_of_growth() -> Result<(), RiftError> {
+        static LIVE: AtomicU64 = AtomicU64::new(0);
+        let bytes = rift_search::sparql::COMPUTED_BYTES_MAX as u64;
+        let budget = Arc::new(MemoryBudget::new(bytes).with_usage(|| LIVE.load(Ordering::Acquire)));
+        let mut build = budget.admit(bytes, true).await?;
+        LIVE.store(4096, Ordering::Release);
+        assert!(build.lend_batch());
+        assert!(budget.fits());
+        assert_eq!(budget.reservations().pending[0].1, bytes - 4096);
+        assert_eq!(budget.peak_reservations(), 1);
+        LIVE.store(bytes, Ordering::Release);
+        assert!(!build.lend_batch());
         Ok(())
     }
 }

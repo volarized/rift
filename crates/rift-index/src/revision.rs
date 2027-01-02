@@ -401,13 +401,7 @@ impl WorkspaceIndex {
     ) -> Result<Self, RiftError> {
         refuse_cancelled(signals.0)?;
         let selected = Repository::open(repository.root())?.select_source(state.clone(), None)?;
-        let (listed, _) = selected.inventory_with(&|path| visible.includes(path), &|bytes| {
-            refuse_cancelled(signals.0)?;
-            if bytes > 0 {
-                listing(bytes)?;
-            }
-            Ok(())
-        })?;
+        let listed = list_revision(&selected, visible, signals.0, listing)?;
         Self::from_git_files(
             (selected.repository(), owner),
             // The listing holds every file the policy keeps. No other file is looked up, so a
@@ -418,6 +412,97 @@ impl WorkspaceIndex {
             (selection, signals),
             read,
             (cache, documentation),
+        )
+    }
+
+    /// Build the complete selected tree. A worker borrowing a turn returns
+    /// after one file. Only the captured blob ids and the files already held
+    /// cross turns, never the worker's Git handle.
+    ///
+    /// # Errors
+    /// Returns a selection, source, analysis or cancellation error.
+    pub async fn revision_in_turns(
+        (root, owner): (&Path, rift_protocol::identity::SymbolNamespace),
+        (state, visible): (rift_history::GitSourceState, &RevisionPaths),
+        limits: WorkspaceIndexLimits,
+        (inclusion, languages): (
+            &rift_core::TextFileInclusion,
+            &rift_core::LanguageFileSelections,
+        ),
+        (cache, documentation): (crate::WorkspaceContentCache, crate::SnapshotDocumentation),
+        (cancelled, file_read): (&(impl Fn() -> bool + Sync), &(impl Fn() + Sync)),
+        (listing, borrowed): (
+            &(impl Fn(usize) -> Result<(), RiftError> + Sync),
+            &(impl Fn() -> bool + Sync),
+        ),
+    ) -> Result<Self, RiftError> {
+        super::workspace::validate_project_owner(&owner)?;
+        refuse_cancelled(cancelled)?;
+        // Git lists both the index and a commit in path order, once per path.
+        let listed = {
+            let selected = Repository::open(root)?.select_source(state, None)?;
+            list_revision(&selected, visible, cancelled, listing)?
+        };
+        let language = std::sync::Arc::new(crate::WorkspaceLanguagePolicy::build(
+            root, languages, inclusion,
+        )?);
+        let selected = selected_paths(&listed, &|_| true)?;
+        let mut start = 0;
+        let mut contents = IndexContents::default();
+        let mut bytes = 0;
+        while start < listed.len() {
+            let loan = borrowed();
+            let end = if loan { start + 1 } else { listed.len() };
+            {
+                let repository = Repository::open(root)?;
+                hold_revision_files(
+                    &mut contents,
+                    &mut bytes,
+                    listed[start..end].iter().cloned(),
+                    (&language, limits, &cache),
+                    &mut |file, limit| {
+                        let bytes = repository.blob_bytes(file, limit)?;
+                        file_read();
+                        Ok(Some(bytes))
+                    },
+                    (cancelled, cancelled),
+                )?;
+            }
+            start = end;
+            if loan {
+                tokio::task::yield_now().await;
+            }
+        }
+        refuse_cancelled(cancelled)?;
+        // The entire visible inventory is already held. Validate the same
+        // module requests as a partial read, with no second file pass.
+        let inventory = listed
+            .iter()
+            .map(|file| (file.path(), file))
+            .collect::<BTreeMap<_, _>>();
+        contents.module_source_paths(
+            &owner,
+            limits,
+            (
+                &|path| !cancelled() && inventory.contains_key(path),
+                &|folder| refuse_cancelled(cancelled).map(|()| listed_names(&inventory, folder)),
+            ),
+            &selected,
+        )?;
+        refuse_cancelled(cancelled)?;
+        Self::from_parts_cancellable(
+            (root.to_owned(), owner),
+            contents,
+            revision_composition()?,
+            limits,
+            language,
+            inclusion.clone(),
+            (
+                cache,
+                crate::workspace::IndexLineage::detached(),
+                crate::workspace::ReadProof::default(),
+            ),
+            (None, documentation, cancelled),
         )
     }
 
@@ -581,6 +666,22 @@ impl WorkspaceIndex {
             (None, documentation, ended),
         )
     }
+}
+
+fn list_revision(
+    selected: &GitSourceSelection,
+    visible: &RevisionPaths,
+    cancelled: &dyn Fn() -> bool,
+    listing: &dyn Fn(usize) -> Result<(), RiftError>,
+) -> Result<Vec<TreeFile>, RiftError> {
+    let (listed, _) = selected.inventory_with(&|path| visible.includes(path), &|bytes| {
+        refuse_cancelled(cancelled)?;
+        if bytes > 0 {
+            listing(bytes)?;
+        }
+        Ok(())
+    })?;
+    Ok(listed)
 }
 
 /// Ends a build its caller cancelled. A caller that gives way to other work pauses inside

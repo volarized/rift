@@ -124,6 +124,73 @@ pub(crate) fn shared_uses(
 type WorkerPermit = rift_tracing::Held<tokio::sync::OwnedSemaphorePermit>;
 pub(crate) type Admission = (WorkerPermit, crate::memory::Reservation);
 
+// A commit read can be waiting for memory before it reaches the worker
+// queue. Only ready CPU work can borrow a build's place. A blocking
+// coordinator might itself be waiting for that build to finish.
+type Loan =
+    dyn Fn(&mut crate::memory::Reservation) -> Option<Box<dyn FnOnce() + Send>> + Send + Sync;
+
+struct Borrower {
+    readers: Option<Arc<AtomicUsize>>,
+    start: Box<Loan>,
+}
+
+#[derive(Default)]
+struct WaitingReads {
+    ready: std::sync::atomic::AtomicBool,
+    reads: std::sync::Mutex<std::collections::VecDeque<std::sync::Weak<Borrower>>>,
+}
+
+impl WaitingReads {
+    fn offer(&self, read: &Arc<Borrower>) {
+        let mut reads = self
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reads.retain(|entry| entry.strong_count() > 0);
+        reads.push_back(Arc::downgrade(read));
+        self.ready.store(true, Ordering::Release);
+    }
+
+    fn take(&self, memory: &mut crate::memory::Reservation) -> Option<Box<dyn FnOnce() + Send>> {
+        let mut reads = self
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reads.retain(|entry| entry.strong_count() > 0);
+        self.ready.store(!reads.is_empty(), Ordering::Release);
+        let (index, read) = reads.iter().enumerate().find_map(|(index, next)| {
+            let read = next.upgrade()?;
+            if read
+                .readers
+                .as_ref()
+                .is_some_and(|count| count.load(Ordering::Acquire) == 0)
+            {
+                return None;
+            }
+            Some((index, read))
+        })?;
+        let job = (read.start)(memory)?;
+        reads.remove(index);
+        self.ready.store(!reads.is_empty(), Ordering::Release);
+        Some(job)
+    }
+}
+
+fn under_budget<Kind: LaneKind, T>(
+    cancellation: &CancellationToken,
+    work: impl FnOnce(&CancellationToken) -> T,
+) -> T {
+    let token = cancellation.clone();
+    let bytes = if Kind::LARGE {
+        rift_search::sparql::COMPUTED_BYTES_MAX
+    } else {
+        WORKER_STACK_BYTES
+    };
+    let budget = rift_analysis::ResolutionBudget::new(bytes, move || token.is_cancelled());
+    budget.enter(|| work(cancellation))
+}
+
 /// `worker_pool.permit.count`: each lane's worker permits, by `worker_pool.lane` = `read`
 /// or `collection` and `worker_pool.permit.state` = `available` or `used`, read when the
 /// meter collects.
@@ -343,6 +410,7 @@ pub(crate) struct Lane<Kind> {
     memory: Arc<crate::memory::MemoryBudget>,
     pub(crate) rayon_pool: Arc<ThreadPool>,
     builds: Option<Arc<BuildPool>>,
+    waiting: Arc<WaitingReads>,
     /// The collection gate a wait for one of the lane's permits withholds turns from, and
     /// which counts the runs that answer a request: the read lane's, none on the collection
     /// lane.
@@ -388,6 +456,7 @@ impl<Kind> Clone for Lane<Kind> {
             memory: Arc::clone(&self.memory),
             rayon_pool: Arc::clone(&self.rayon_pool),
             builds: self.builds.clone(),
+            waiting: Arc::clone(&self.waiting),
             withholds: self.withholds.clone(),
             kind: PhantomData,
         }
@@ -423,6 +492,7 @@ impl<Kind: LaneKind> Lane<Kind> {
             memory: Arc::clone(memory),
             rayon_pool: Arc::clone(pool),
             builds: None,
+            waiting: Arc::default(),
             withholds,
             kind: PhantomData,
         }
@@ -497,25 +567,10 @@ impl<Kind: LaneKind> Lane<Kind> {
             .try_with(CancellationToken::child_token)
             .unwrap_or_default();
         let _ends_with_the_caller = awaited.clone().drop_guard();
-        within_request(operation, async {
-            let (permit, memory) = self
-                .admit_batch(
-                    operation,
-                    true,
-                    &awaited,
-                    Box::pin(self.admitted(operation, &awaited)),
-                )
-                .await?;
-            let reading = self.withholds.as_ref().map(CollectionGate::reading);
-            self.run_guarded(
-                (reading, permit, memory),
-                operation,
-                Execution::Compute,
-                awaited,
-                move |token, _| work(token),
-            )
-            .await
-        })
+        within_request(
+            operation,
+            self.large_read(operation, awaited, true, None, move |token, _| work(token)),
+        )
         .await
     }
 
@@ -636,15 +691,8 @@ impl<Kind: LaneKind> Lane<Kind> {
         Output: Send + 'static,
     {
         let permit = self.admit(operation, &cancellation).await?;
-        let reading = self.withholds.as_ref().map(CollectionGate::reading);
-        self.run_guarded(
-            (reading, permit),
-            operation,
-            Execution::Compute,
-            cancellation,
-            move |token, _| work(token),
-        )
-        .await
+        self.run_compute(permit, operation, cancellation, work)
+            .await
     }
 
     /// As [`Self::run_with_cancellation`], for work no request waits on: it waits for its
@@ -658,6 +706,16 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
+        if self.withholds.is_some() {
+            return Box::pin(self.large_read(
+                operation,
+                cancellation,
+                false,
+                None,
+                move |token, _| work(token),
+            ))
+            .await;
+        }
         let permit = self
             .admit_batch(
                 operation,
@@ -666,12 +724,175 @@ impl<Kind: LaneKind> Lane<Kind> {
                 Box::pin(self.readmitted(operation, &cancellation)),
             )
             .await?;
+        self.run_compute(permit, operation, cancellation, work)
+            .await
+    }
+
+    /// A file turn lends the same large reservation to one read on this
+    /// worker. A parallel branch can offer a turn but cannot lend it twice.
+    /// No worker waits for admission, another worker or a blocking thread.
+    fn run_compute<Output: Send + 'static>(
+        &self,
+        (worker, memory): Admission,
+        operation: &'static str,
+        cancellation: CancellationToken,
+        work: impl FnOnce(&CancellationToken) -> Result<Output, RiftError> + Send + 'static,
+    ) -> impl Future<Output = Result<Output, RiftError>> + Send {
+        let reading = self.withholds.as_ref().map(CollectionGate::reading);
+        let builds = self.builds.clone();
+        let waiting = Arc::clone(&self.waiting);
         self.run_guarded(
-            permit,
+            (reading, worker),
             operation,
             Execution::Compute,
             cancellation,
-            move |token, _| work(token),
+            move |token, _| {
+                let Some(builds) = builds else {
+                    let _memory = memory;
+                    return work(token);
+                };
+                let memory = std::sync::Mutex::new(memory);
+                let between = builds.file_turn(move || {
+                    if waiting.ready.load(Ordering::Acquire)
+                        && let Ok(mut held) = memory.try_lock()
+                        && let Some(read) = waiting.take(&mut held)
+                    {
+                        builds::run_step(builds::Step::Read, read);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                rift_index::with_read_turns(Some(between), || work(token))
+            },
+        )
+    }
+
+    /// One loan advances a shared revision by one file. The preparation
+    /// stays queued for normal admission even if the last reader leaves.
+    pub(crate) async fn revision<Output: Send + 'static>(
+        &self,
+        cancellation: CancellationToken,
+        readers: Arc<AtomicUsize>,
+        borrowed: Arc<std::sync::atomic::AtomicBool>,
+        mut job: futures_util::future::BoxFuture<'static, Result<Output, RiftError>>,
+    ) -> Result<Output, RiftError> {
+        use futures_util::FutureExt as _;
+
+        loop {
+            let loan = Arc::clone(&borrowed);
+            let (next, answer) = self
+                .large_read(
+                    "revision workspace read",
+                    cancellation.clone(),
+                    false,
+                    Some(Arc::clone(&readers)),
+                    move |_, lent| {
+                        loan.store(lent, Ordering::Relaxed);
+                        let answer = job.as_mut().now_or_never();
+                        Ok((job, answer))
+                    },
+                )
+                .await?;
+            if let Some(result) = answer {
+                return result;
+            }
+            job = next;
+        }
+    }
+
+    async fn large_read<Output: Send + 'static>(
+        &self,
+        operation: &'static str,
+        cancellation: CancellationToken,
+        awaited: bool,
+        readers: Option<Arc<AtomicUsize>>,
+        work: impl FnOnce(&CancellationToken, bool) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError> {
+        use futures_util::FutureExt as _;
+
+        let gate = self.withholds.as_ref().filter(|_| awaited);
+        let mut reserve = Box::pin(self.reserve(operation, true, &cancellation));
+        let (memory, work) = if let Some(result) = reserve.as_mut().now_or_never() {
+            (result?, work)
+        } else {
+            // Normal admission and the build compete for one closure.
+            // Dropping the future withdraws its weak entry from the queue.
+            let (send, mut started) = tokio::sync::oneshot::channel();
+            let pending = Arc::new(std::sync::Mutex::new(Some((work, send))));
+            let offered = Arc::clone(&pending);
+            let operations = Arc::clone(&self.operations);
+            let counting = gate.cloned();
+            let stop = cancellation.clone();
+            let span = rift_tracing::Span::current();
+            let borrower = Arc::new(Borrower {
+                readers,
+                start: Box::new(move |memory| {
+                    let permit = rift_tracing::lock(Kind::LOCK)
+                        .try_acquire(|| Arc::clone(&operations).try_acquire_owned())
+                        .ok()?;
+                    let mut pending = offered
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let (_, send) = pending.as_ref()?;
+                    if send.is_closed() || !memory.lend_batch() {
+                        return None;
+                    }
+                    let (work, send) = pending.take()?;
+                    drop(pending);
+                    let reading = counting.as_ref().map(CollectionGate::reading);
+                    let token = stop.clone();
+                    let parent = span.clone();
+                    let (run, answer) = worker_job(move || {
+                        let _held = (permit, reading);
+                        if token.is_cancelled() {
+                            return errors::server::read_cancelled().fail();
+                        }
+                        parent
+                            .in_scope(|| under_budget::<Kind, _>(&token, |token| work(token, true)))
+                    });
+                    send.send(answer).ok()?;
+                    Some(Box::new(run))
+                }),
+            });
+            self.waiting.offer(&borrower);
+            let failed = |_| {
+                errors::server::read_task()
+                    .operation(operation)
+                    .detail("worker panicked")
+                    .error()
+            };
+            let result = tokio::select! {
+                answer = &mut started => {
+                    drop(reserve);
+                    return answer.map_err(failed)?.await.map_err(failed)?;
+                },
+                result = &mut reserve => result,
+            };
+            drop(borrower);
+            let remaining = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let Some((work, _)) = remaining else {
+                drop(result);
+                return started.await.map_err(failed)?.await.map_err(failed)?;
+            };
+            (result?, work)
+        };
+        drop(reserve);
+        let permit = if awaited {
+            self.admitted(operation, &cancellation).await?
+        } else {
+            self.readmitted(operation, &cancellation).await?
+        };
+        let reading = gate.map(CollectionGate::reading);
+        self.run_guarded(
+            (reading, permit, memory),
+            operation,
+            Execution::Compute,
+            cancellation,
+            move |token, _| work(token, false),
         )
         .await
     }
@@ -995,16 +1216,7 @@ impl<Kind: LaneKind> Lane<Kind> {
                     }
                     parent.in_scope(|| {
                         rift_tracing::debug!(work = operation, "worker execution started");
-                        let token = cancellation.clone();
-                        let bytes = if Kind::LARGE {
-                            rift_search::sparql::COMPUTED_BYTES_MAX
-                        } else {
-                            WORKER_STACK_BYTES
-                        };
-                        let budget = rift_analysis::ResolutionBudget::new(bytes, move || {
-                            token.is_cancelled()
-                        });
-                        budget.enter(|| work(&cancellation, &pool))
+                        under_budget::<Kind, _>(&cancellation, |token| work(token, &pool))
                     })
                 };
                 let mut answer = std::pin::pin!(async move {
@@ -1291,6 +1503,7 @@ impl WorkerLanes {
         let read = ReadLane::new(workers, Some(gate.clone()), &pool, &gate.memory);
         let mut collection = CollectionLane::new(workers, None, &pool, &gate.memory);
         collection.builds = Some(Arc::clone(&builds));
+        collection.waiting = Arc::clone(&read.waiting);
         let validation = ValidationLane::new(1, None, &pool, &gate.memory);
         let memory = Arc::clone(&gate.memory);
         let admissions = Arc::clone(&gate.memory);
@@ -2804,6 +3017,79 @@ mod tests {
     #[tokio::test]
     async fn two_busy_workers_answer_a_read_between_captured_files() -> TestResult {
         read_between_files(&parser_lanes(2, || 0)?, true).await
+    }
+
+    #[tokio::test]
+    async fn a_commit_read_borrows_the_only_large_reservation_between_files() -> TestResult {
+        use futures_util::FutureExt as _;
+        use std::sync::atomic::AtomicUsize;
+
+        // Both a shared reservation that fills the budget and an exclusive
+        // one obtained under pressure must be available to a waiting read.
+        for lanes in [
+            parser_lanes(2, || {
+                PARSER_LIMIT - rift_search::sparql::COMPUTED_BYTES_MAX as u64
+            })?,
+            parser_lanes(1, || PARSER_LIMIT)?,
+        ] {
+            let permits = lanes.read.operations.available_permits();
+            let collection = lanes.collection.clone();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let completed = Arc::clone(&reads);
+            let (started, first) = tokio::sync::oneshot::channel();
+            let (resume, next) = std::sync::mpsc::channel();
+            let build = tokio::spawn(async move {
+                collection
+                    .run("file batches", move || {
+                        let _ = started.send(());
+                        next.recv_timeout(FILE_WATCHDOG).expect("resume first file");
+                        Ok(std::array::from_fn::<_, 2, _>(|_| {
+                            rift_index::read_turn();
+                            completed.load(Ordering::Acquire)
+                        }))
+                    })
+                    .await
+            });
+            first.await?;
+            let stop = super::CancellationToken::new();
+            {
+                let mut withdrawn = Box::pin(lanes.read.run_unawaited(
+                    "withdrawn read",
+                    stop.clone(),
+                    |_| -> Result<(), super::RiftError> { panic!("withdrawn read ran") },
+                ));
+                assert!(withdrawn.as_mut().now_or_never().is_none());
+            }
+            let count = Arc::clone(&reads);
+            let workers = Arc::clone(&lanes.read.operations);
+            let mut commit = Box::pin(lanes.read.run_unawaited(
+                "revision workspace read",
+                stop,
+                move |_| {
+                    count.fetch_add(1, Ordering::Release);
+                    Ok(workers.available_permits())
+                },
+            ));
+            let mut other = Box::pin(lanes.read.run_large_while_awaited(
+                "edge publications",
+                move |_| {
+                    reads.fetch_add(1, Ordering::Release);
+                    Ok(())
+                },
+            ));
+            assert!(commit.as_mut().now_or_never().is_none());
+            assert!(other.as_mut().now_or_never().is_none());
+            assert_eq!(lanes.read.operations.available_permits(), permits);
+            resume.send(())?;
+            let order = build.await??;
+            assert_eq!(order, [1, 2], "one waiting read per file");
+            assert_eq!(commit.await?, permits - 1);
+            other.await?;
+            assert_eq!(lanes.memory.peak_reservations(), 1);
+            assert_eq!(lanes.read.operations.available_permits(), permits);
+            assert!(!lanes.memory.has_competing_work());
+        }
+        Ok(())
     }
 
     const FILE_WATCHDOG: Duration = Duration::from_secs(60);
